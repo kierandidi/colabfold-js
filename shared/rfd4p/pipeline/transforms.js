@@ -909,6 +909,11 @@ export function unindexFlaggedTokens(atoms, { isInference = true } = {}) {
       if (!cIdx[i] && indexGroups[i] === gid) memberIdxs.push(i);
     }
     const motif = sliceAtoms(atoms, memberIdxs);
+    // upstream's `assert motif.is_polymer.all(), "Cannot unindex non-polymers!"`: a ligand or an ion in an
+    // unindexed group is refused. Without it such a job was designed, the ligand's atoms grafted by the insertion
+    // head as a motif residue's would be (`atomized_must_be_indexed` cannot catch it, upstream's or this port's:
+    // an atomised token's 36 unfilled atom37 slots are padded true, so its `any` is true however it is indexed)
+    if (!motif.is_polymer.every(Boolean)) throw new Error('Cannot unindex non-polymers!');
 
     const motifChains = [...new Set(motif.chain_iid)];
     for (const cid of motifChains) {
