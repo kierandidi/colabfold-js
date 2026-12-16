@@ -317,7 +317,7 @@ export const ALPHAFOLD3 = Object.freeze({
   modifiedAsOneToken: false,
   // which chains are copies of one entity: "letters" alone, their "kind" too, or "residues" - a modification too
   // (colabfold-cpp f452061)
-  entityKey: null,
+  entityKey: "residues",
   qblockAtomKeys: false,
   paddedAtomKeys: false,
   diffusionNoResidual: false,
@@ -735,7 +735,7 @@ export const OPENDDE = Object.freeze({
   modifiedAsOneToken: false,
   // which chains are copies of one entity: "letters" alone, their "kind" too, or "residues" - a modification too
   // (colabfold-cpp f452061)
-  entityKey: null,
+  entityKey: "residues",
   qblockAtomKeys: false,
   paddedAtomKeys: true,
   diffusionNoResidual: false,
@@ -875,7 +875,7 @@ export const PROTENIX2 = Object.freeze({
   modifiedAsOneToken: false,
   // which chains are copies of one entity: "letters" alone, their "kind" too, or "residues" - a modification too
   // (colabfold-cpp f452061)
-  entityKey: null,
+  entityKey: "residues",
   qblockAtomKeys: false,
   paddedAtomKeys: true,
   diffusionNoResidual: false,
@@ -1647,7 +1647,7 @@ export const ROSETTAFOLD3 = Object.freeze({
   modifiedAsOneToken: false,
   // which chains are copies of one entity: "letters" alone, their "kind" too, or "residues" - a modification too
   // (colabfold-cpp f452061)
-  entityKey: null,
+  entityKey: "residues",
   qblockAtomKeys: false,
   paddedAtomKeys: true,
   diffusionNoResidual: true,
@@ -1785,7 +1785,7 @@ export const CHAI1 = Object.freeze({
   modifiedAsOneToken: false,
   // which chains are copies of one entity: "letters" alone, their "kind" too, or "residues" - a modification too
   // (colabfold-cpp f452061)
-  entityKey: null,
+  entityKey: "residues",
   qblockAtomKeys: false,
   paddedAtomKeys: true,
   diffusionNoResidual: true,

@@ -1,6 +1,6 @@
 // Boltz-2's stored reference conformers in their RAW frame - conformer 0 of each standard residue and nucleotide, the
 // heavy atoms Boltz-2 keeps (its `mols/`, MIT). GENERATED from af3-any-model's src/alphafold3/constants/boltz2_conformers.py
-// (79edb5e) - do not edit; gen-native-featuriser-tables.mjs carries it into the native featuriser.
+// (79edb5e) - do not edit. colabfold-cpp holds the same table, and LocalFold's tools/check-native-tables.mjs holds this copy to it.
 //
 // Why a family needs a raw frame at all: Boltz-2 centres and rotates each conformer group in `range(max(ref_space_uid))`
 // (its featurizerv2.py), which skips the LAST group, so the final residue keeps the stored conformer's own frame. That

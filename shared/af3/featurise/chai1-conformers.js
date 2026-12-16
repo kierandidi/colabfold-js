@@ -1,7 +1,7 @@
 // Chai-1's reference conformers of the standard residues and nucleotides - chai-lab's `conformers_v1.apkl` (Chai
 // Discovery, Apache-2.0), heavy atoms in chai's own atom names and frame. GENERATED from af3-any-model's
-// src/alphafold3/constants/chai1_conformers.py (9e7446b) - do not edit; gen-native-featuriser-tables.mjs carries it
-// into the native featuriser.
+// src/alphafold3/constants/chai1_conformers.py (9e7446b) - do not edit. colabfold-cpp holds the same table, and
+// LocalFold's tools/check-native-tables.mjs holds this copy to it.
 //
 // chai-1 reads these for every standard residue unchanged, where AlphaFold 3 takes the CCD's ideal coordinates; the
 // position goes straight into a Linear, so it is not pose-invariant (af3-any-model: ubiquitin pLDDT 81.6 -> 86.7, native

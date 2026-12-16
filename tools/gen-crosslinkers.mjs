@@ -3,7 +3,7 @@
 //   python -m alphafold3.common.crosslinks --export crosslinkers.json      (in af3-any-model)
 //   node tools/gen-crosslinkers.mjs crosslinkers.json [af3-any-model commit]
 //
-// 🔴 GENERATED, NOT TRANSCRIBED, for the reason gen-native-featuriser-tables.mjs gives: the bridge components
+// 🔴 GENERATED, NOT TRANSCRIBED (as colabfold-cpp's crosslinkers.inc is, by its featurise/gen_crosslinkers.py): the bridge components
 // (atoms, names, ideal geometry), which atom each end bonds and the per-residue diazirine atom are data
 // af3-any-model and both featurisers here must agree on exactly. That module (src/alphafold3/common/crosslinks.py)
 // is the source; this one is copied from it, never edited.
