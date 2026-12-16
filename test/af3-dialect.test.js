@@ -137,6 +137,7 @@ describe("the dialect table", () => {
       // the rest - and writing 0 everywhere was worth 2.07e-2 on the trunk's
       // `z_after_template` seam against af3-any-model. See docs/AF3.md.
       "emptyTemplateAatype",
+      "entityKey",
       // 🔴 ITS MSA AS GENUINE PROTENIX BUILDS IT - species pairing and msa_pair_as_unpair (OpenDDE's MSA code is
       // Protenix's line for line): shared/af3/featurise/family-msa.js applyProtenixMsa
       "familyMsa",
@@ -181,8 +182,11 @@ describe("the dialect table", () => {
     // reference conformer (centred, a uniform rotation, N(0, 1) per axis) - "normal", which this port took as no
     // branch at all until 2026-12-05 (af3-kitchen-sink's pLDDT 68.2 -> 83.8 with it).
     assert.equal(ALPHAFOLD3.translateConformers, "normal");
+    // ...and which chains are copies of one entity is a rule every family has: stock AF3's is "residues" (its
+    // sequence, modifications included - colabfold-cpp f452061)
+    assert.equal(ALPHAFOLD3.entityKey, "residues");
     for (const [flag, value] of Object.entries(ALPHAFOLD3)) {
-      if (flag === "translateConformers") continue;
+      if (flag === "translateConformers" || flag === "entityKey") continue;
       if (typeof value === "boolean") {
         assert.equal(value, false, `${flag} is not false for stock AF3`);
       } else {
