@@ -49,6 +49,20 @@ export function residueIndexWithChainBreaks(totalLength, chainLengths) {
 }
 
 /**
+ * Join one row's per-chain parts. A trailing lowercase run is an insertion
+ * BEFORE the next aligned column, so left on a part that another chain follows
+ * it would count as the next chain's first deletion: it is trimmed at each join,
+ * and only there (a part's leading insertions and the last part's tail stay).
+ * colabfold-cpp msa.h trimTrailingInsertions, byte for byte.
+ *
+ * @param {readonly string[]} parts
+ * @returns {string}
+ */
+function joinChainParts(parts) {
+  return parts.map((part, k) => (k + 1 < parts.length ? part.replace(/[a-z]+$/, "") : part)).join("");
+}
+
+/**
  * Assemble per-chain A3Ms into ColabFold-style unpaired complex rows.
  *
  * The first row contains every chain. Each remaining row occupies one chain
@@ -84,7 +98,8 @@ export function mergeUnpairedChainA3ms(a3mTexts) {
     // (one chain's own query row IS the joined one, so it is not written twice)
     for (let row = alignments.length > 1 ? 0 : 1; row < alignment.rawSequences.length; row += 1) {
       lines.push(`>chain_${chain + 1}|${alignment.descriptions[row]}`);
-      lines.push(`${"-".repeat(left)}${alignment.rawSequences[row]}${"-".repeat(right)}`);
+      const raw = right > 0 ? alignment.rawSequences[row].replace(/[a-z]+$/, "") : alignment.rawSequences[row];
+      lines.push(`${"-".repeat(left)}${raw}${"-".repeat(right)}`);
     }
   }
   return `${lines.join("\n")}\n`;
@@ -175,7 +190,7 @@ export function mergeRowAlignedChainA3ms(a3mTexts, { anyLetter = false } = {}) {
       .map((alignment, chain) => (row < alignment.depth
         ? `${chain + 1}:${alignment.descriptions[row]}` : `${chain + 1}:-`))
       .join(" ");
-    lines.push(`>${label}`, parts.join(""));
+    lines.push(`>${label}`, joinChainParts(parts));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -322,7 +337,7 @@ export function mergeChainA3ms(a3mTexts) {
       const parts = lengths.map((length, chain) => (
         member.has(chain) ? alignment.rawSequences[row] : "-".repeat(length)
       ));
-      lines.push(`>chain_${label}|${alignment.descriptions[row]}`, parts.join(""));
+      lines.push(`>chain_${label}|${alignment.descriptions[row]}`, joinChainParts(parts));
     }
   }
   return `${lines.join("\n")}\n`;
@@ -535,7 +550,7 @@ export function pairA3msBySpecies(a3mTexts, { anyLetter = false, pairable = unde
     if (lines.length > 0 && !/[A-Z]/.test(parts.join(""))) continue;
     const label = lines.length === 0 ? "query" : row
       .map((index, chain) => `${chain + 1}:${index < 0 ? "-" : alignments[chain].descriptions[index]}`).join(" ");
-    lines.push(`>${label}`, parts.join(""));
+    lines.push(`>${label}`, joinChainParts(parts));
   }
   return `${lines.join("\n")}\n`;
 }
