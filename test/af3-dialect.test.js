@@ -15,6 +15,7 @@
  * backwards, and the resulting fold is wrong in a way nothing else in this
  * repository would report.
  */
+import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
@@ -391,4 +392,16 @@ it("featuriserDialect carries every featuriser convention", () => {
     assert.ok(!carried.includes(field), `featuriserDialect should not carry ${field}`);
   }
   assert.deepEqual(featuriserDialect(undefined), {});
+});
+
+it("IntelliFold2 reads explicit polymer links like Boltz-2", () => {
+  const ends = [1, 2].map((residue) => ({ asym: 0, residue, atom: "SG" }));
+  for (const [from, to] of [ends, ends.slice().reverse()]) {
+    const matrix = (name) => af3BatchFromA3m("CC", null, {
+      ...featuriserDialect(dialectFor(name)), bonds: [{ from, to }],
+    }).batch.bondMatrix;
+    assert.deepEqual(matrix("intellifold2"), new Float32Array([0, 1, 1, 0]));
+    assert.deepEqual(matrix("intellifold2"), matrix("boltz2"));
+    assert.equal(matrix("alphafold3"), undefined);
+  }
 });

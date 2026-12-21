@@ -236,7 +236,7 @@ export function distogram(positions, tokens) {
  * @returns {{rotations: Float32Array, translations: Float32Array,
  *            mask: Float32Array}} [tokens, 9] row-major, [tokens, 3], [tokens]
  */
-export function backboneFrames(aatype, positions, mask, tokens, layout = AF3_DENSE) {
+export function backboneFrames(aatype, positions, mask, tokens, layout = AF3_DENSE, frameEpsilon = 0) {
   const table = layoutFor(layout);
   const rotations = new Float32Array(tokens * 9);
   const translations = new Float32Array(tokens * 3);
@@ -253,11 +253,11 @@ export function backboneFrames(aatype, positions, mask, tokens, layout = AF3_DEN
                 at(token, c, 2) - at(token, b, 2)];
     const v2 = [at(token, a, 0) - at(token, b, 0), at(token, a, 1) - at(token, b, 1),
                 at(token, a, 2) - at(token, b, 2)];
-    const n1 = Math.hypot(e1[0], e1[1], e1[2]) || 1;
+    const n1 = Math.hypot(e1[0], e1[1], e1[2]) + frameEpsilon || 1;
     for (let axis = 0; axis < 3; axis += 1) e1[axis] /= n1;
     const dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
     const e2 = [v2[0] - dot * e1[0], v2[1] - dot * e1[1], v2[2] - dot * e1[2]];
-    const n2 = Math.hypot(e2[0], e2[1], e2[2]) || 1;
+    const n2 = Math.hypot(e2[0], e2[1], e2[2]) + frameEpsilon || 1;
     for (let axis = 0; axis < 3; axis += 1) e2[axis] /= n2;
     const e3 = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
                 e1[0] * e2[1] - e1[1] * e2[0]];
@@ -325,7 +325,10 @@ export function templateGeometry(template, multichainMask2d, tokens, layout = AF
 
   const beta = pseudoBeta(aatype, positions, atomMask, tokens, layout);
   const dgram = distogram(beta.positions, tokens);
-  const frames = backboneFrames(aatype, positions, atomMask, tokens, layout);
+  // IntelliFold v2.0.4 adds epsilon after both axis norms and the final
+  // vector norm. Other models clamp only the final denominator.
+  const epsilon = options.frameEpsilon ?? 0;
+  const frames = backboneFrames(aatype, positions, atomMask, tokens, layout, epsilon);
 
   const pseudoBetaMask2d = new Float32Array(tokens * tokens);
   const backboneMask2d = new Float32Array(tokens * tokens);
@@ -355,7 +358,8 @@ export function templateGeometry(template, multichainMask2d, tokens, layout = AF
       // whole diagonal is NaN and the NaN reaches the pair representation
       // through a weight, which turns the entire fold into NaN two blocks
       // later with nothing pointing back here.
-      const norm = Math.max(Math.sqrt(x * x + y * y + z * z), 1e-6);
+      const length = Math.sqrt(x * x + y * y + z * z);
+      const norm = epsilon ? length + epsilon : Math.max(length, 1e-6);
       unitVector[pair * 3] = (x / norm) * backbone;
       unitVector[pair * 3 + 1] = (y / norm) * backbone;
       unitVector[pair * 3 + 2] = (z / norm) * backbone;

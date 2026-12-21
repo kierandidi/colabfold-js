@@ -1313,7 +1313,7 @@ export const INTELLIFOLD2 = Object.freeze({
   targetFeatAtomOnly: false,
   centreRefConformers: false,
   rawLastConformer: false,
-  declaredPolymerBonds: null,
+  declaredPolymerBonds: "all",
   nativeNonproteinMsa: false,
   emptyTemplateAatype: null,
   templateGapWhereNoAtoms: false,
@@ -2069,7 +2069,8 @@ export function singleCondPaddingWgsl(padding) {
 /** The template reader's policy a dialect implies (fold/input/template-source.js buildTemplate, template-input.js). */
 export function templatePolicyFor(dialect) {
   if (dialect === undefined || dialect === null) return {};
-  return { ...(dialect.templateModified ? { modified: dialect.templateModified } : {}),
+  return { ...(dialect === INTELLIFOLD2 ? { frameEpsilon: 1e-6 } : {}),
+           ...(dialect.templateModified ? { modified: dialect.templateModified } : {}),
            ...(dialect.templateAltlocFirst === true ? { altloc: "first" } : {}),
            ...(dialect.templateResolvedOnly !== true ? { wholeSequence: true } : {}) };
 }

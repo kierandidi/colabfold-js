@@ -780,6 +780,7 @@ export class Af3TemplateEmbedderGpu {
         // af3-any-model returns rms 0.0000 there.
         const covered = !(dialect.templateVisibilityByCoverage === true
           && (template === undefined || template === null));
+        const policy = templatePolicyFor(dialect);
         slotBuffers.push({
           repeat: keep(this.allocator.upload(
             `af3-template.repeat.${slot}`,
@@ -792,7 +793,7 @@ export class Af3TemplateEmbedderGpu {
             `af3-template.geometry.${slot}`,
             template !== undefined && template !== null
               ? packTemplateGeometry(
-                templateGeometry(geometrySlot(template, templatePolicyFor(dialect)), chainMaskFor(template), tokens), tokens)
+                templateGeometry(geometrySlot(template, policy), chainMaskFor(template), tokens, undefined, policy), tokens)
               : empty,
             storage)),
           // 🔴 THE FUSED EMBEDDER'S 108 COLUMNS. For an EMPTY slot they are
