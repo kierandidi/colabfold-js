@@ -366,15 +366,28 @@ export function templateGeometry(template, multichainMask2d, tokens, layout = AF
     }
   }
 
-  // 🔴 CHAI-1's DISTOGRAM IS ITS OWN (af3-any-model template_modules.py, from chai-lab's TemplateDistogramGenerator):
-  // 38 classes from how many of linspace(3.25, 50.75, 38)[1:] the distance (+1e-10) is past, and a MASK class 38
-  // wherever the pair is not covered - a one-hot there, where AF3 feeds an all-zero row
+  // chai-lab 0.6.1 TemplateHit.indices_query includes internal gaps and
+  // trims the ends. LoadedTemplate gives a missing beta within that span
+  // distance 100 (class 37). align_2d leaves each flank at zero.
   if (options.chai === true) {
+    const covered = coverageOf(template, tokens, layout);
+    const aligned = new Uint8Array(tokens);
+    for (let i = 0; i < tokens; i += 1) {
+      let left = false;
+      let right = false;
+      for (let j = 0; j < tokens; j += 1) {
+        if (!covered[j] || !multichainMask2d[i * tokens + j]) continue;
+        if (j <= i) left = true;
+        if (j >= i) right = true;
+      }
+      if (left && right) aligned[i] = 1;
+    }
     const out = new Float32Array(tokens * tokens * DGRAM_BINS);
     for (let i = 0; i < tokens; i += 1) {
       for (let j = 0; j < tokens; j += 1) {
         const pair = i * tokens + j;
-        let cls = 38;
+        // TemplateDistogramGenerator reserves 38 for different chains.
+        let cls = !multichainMask2d[pair] ? 38 : (aligned[i] && aligned[j] ? 37 : 0);
         if (pseudoBetaMask2d[pair] > 0) {
           let sq = 1e-10;
           for (let k = 0; k < 3; k += 1) {

@@ -319,7 +319,6 @@ describe("the AF2 atom37 layout", () => {
   });
 });
 
-
 describe("Template frame epsilon families", () => {
   it("reproduces 1e-6 directions for IntelliFold2, OpenDDE, Protenix2 and Mol-1 and leaves AF3 unchanged", () => {
     const slot = template([
@@ -347,5 +346,31 @@ describe("Template frame epsilon families", () => {
     expect(Math.abs(read("alphafold3")[4] - 0.32144690) < 1e-7).toBe(true);
     slot.atomMask[0] = 0;
     expect(read("intellifold2").every((x) => x === 0)).toBe(true);
+  });
+});
+
+describe("Chai-1 template distances", () => {
+  it("separates missing beta atoms and internal gaps from flanking and cross-chain pairs", () => {
+    const n = 6;
+    const missing = residue({});
+    const backbone = aligned([0, 0, 0]);
+    const full = aligned([0, 0, 0], [0, 0, 0]);
+    const slot = template([missing, backbone, missing, full, missing, full], [21, 0, 21, 0, 21, 0]);
+    const same = multichainMaskFor([1, 1, 1, 1, 1, 2], n);
+    const f = templateGeometry(slot, same, n, AF3_DENSE, { chai: true });
+    const bin = (i, j) => {
+      const start = (i * n + j) * DGRAM_BINS;
+      const row = f.distogram.subarray(start, start + DGRAM_BINS);
+      expect(row.reduce((a, b) => a + b)).toBe(1);
+      return row.indexOf(1);
+    };
+    expect(f.pseudoBetaMask2d[n + 3]).toBe(0);
+    expect(f.backboneMask2d[n + 3]).toBe(1);
+    expect(bin(1, 3)).toBe(37);
+    expect(bin(2, 3)).toBe(37);
+    expect(bin(0, 3)).toBe(0);
+    expect(bin(4, 3)).toBe(0);
+    expect(bin(3, 3)).toBe(0);
+    for (let i = 0; i < 5; ++i) expect(bin(i, 5)).toBe(38);
   });
 });
