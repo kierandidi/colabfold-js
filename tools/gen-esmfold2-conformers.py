@@ -1,10 +1,14 @@
-"""Write shared/af3/featurise/esmfold2-conformers.js and print colabfold-cuda's tables.inc entry: the reference
-conformer ESMFold2 gives every standard residue and nucleotide - the "Computed" conformer (else "Ideal") of each mol in
-biohub's ccd.pkl, as esm's conformers.py get_ccd_conformer picks it (RemoveHs, sanitize=False), heavy atoms by name,
-raw frame.
+"""Write the JS ESMFold2 conformers and print colabfold-cpp's tables.inc entry.
 
-    python tools/gen-esmfold2-conformers.py <ccd.pkl from hf biohub/ESMFold2> > esmfold2-tables.inc"""
+Use the heavy atoms in the same raw frame as esm 3.5.1 get_ccd_conformer.
+The checked-in tables use biohub/ESMFold2 ccd.pkl at revision
+8fc3ff471022fdce52c77030685eb775de0c00a3 with SHA-256
+9ff44b1927c6b9198e38ffe0928706827a09a350c15530beeeabebfa88038fc5.
+
+    python tools/gen-esmfold2-conformers.py ccd.pkl > esmfold2-tables.inc
+"""
 import json, pickle, sys, pathlib
+import numpy as np
 from rdkit import Chem
 CODES = ["ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER",
          "THR", "TRP", "TYR", "VAL", "A", "G", "C", "U", "DA", "DG", "DC", "DT"]
@@ -16,7 +20,13 @@ LIGANDS = ["NAG", "NDG", "MAN", "BMA", "FUC", "FUL", "GAL", "GLA", "GLC", "BGC",
            "PO4", "TRS", "EPE", "MES", "DMS", "UMP", "U5P", "C5P", "UDP", "UTP", "CTP", "BCL", "CLA", "RET", "OLC"]
 ccd = pickle.load(open(sys.argv[1], "rb"))
 CODES += [c for c in LIGANDS if c in ccd]
-f = lambda v: repr(float(f"{v:.6g}"))
+
+
+# Biohub get_ccd_conformer returns float32. Nine significant digits preserve
+# each of those values through both the JavaScript and C++ decimal readers.
+def f(v):
+    return format(np.float32(v), ".9g")
+
 def pick(m):
     for want in ("Computed", "Ideal"):
         for i, c in enumerate(m.GetConformers()):
