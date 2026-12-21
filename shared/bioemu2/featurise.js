@@ -480,15 +480,16 @@ function msaFeatures(chainInfo, residueOfAtom, tokenOfAtom, T, maxSeqs = MAX_SEQ
   };
   const distinct = new Set(seqs.values());
   const heteromeric = distinct.size > 1;
-  const pairedGiven = heteromeric && protein.every((i) => chainInfo[i].chain.pairedMsa);
   const nChains = chainInfo.length;
   const msas = new Map();
   const pairing = [];
   const isPaired = [];
   const all = (value) => Array.from({ length: nChains }, () => value);
-  if (pairedGiven) {
-    const pairedRows = new Map(protein.map((i) => [i, a3mRows(chainInfo[i].chain.pairedMsa)
-      .slice(0, MAX_PAIRED_SEQS + 1).slice(1).filter((r) => r.replaceAll("-", "")).slice(0, MAX_PAIRED_SEQS)]));
+  if (heteromeric) {
+    const pairedRows = new Map(protein.map((i) => [i, chainInfo[i].chain.pairedMsa
+      ? a3mRows(chainInfo[i].chain.pairedMsa)
+        .slice(0, MAX_PAIRED_SEQS + 1).slice(1).filter((r) => r.replaceAll("-", "")).slice(0, MAX_PAIRED_SEQS)
+      : []]));
     const unpaired = new Map(protein.map((i) => [i, unpairedRows(i).slice(0, maxSeqs)]));
     const depth = Math.min(Math.min(...protein.map((i) => pairedRows.get(i).length)), maxSeqs - 1);
     for (const i of protein) {
