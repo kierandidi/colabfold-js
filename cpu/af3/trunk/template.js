@@ -27,6 +27,7 @@
  * because they are arithmetic over coordinates and can be checked before any
  * embedding is involved; `tools/oracle/check_af3_template.js` does both.
  */
+import { templatePolicyFor } from "../../../shared/af3/dialect.js";
 import {
   gridSelfAttention, layerNorm, linear, transition, triangleMultiplication,
 } from "./pairformer.js";
@@ -330,7 +331,8 @@ export function templateEmbedding(input, weights, dialect) {
     // themselves two of the features - so an empty slot skips the work rather
     // than computing zeros.
     if (template !== undefined && template !== null) {
-      const geometry = templateGeometry(template, chainMaskFor(template), tokens);
+      const geometry = templateGeometry(template, chainMaskFor(template), tokens,
+        undefined, templatePolicyFor(dialect));
       for (let index = 0; index < pairs; index += 1) {
         const base = index * CHANNELS;
         for (let bin = 0; bin < DGRAM_BINS; bin += 1) {

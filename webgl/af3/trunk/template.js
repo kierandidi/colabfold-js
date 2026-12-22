@@ -227,7 +227,7 @@ export function slotGeometry(input) {
   })();
   // (OpenBind-0: a modified residue measured from its CB and backbone frame - geometrySlot)
   return packTemplateGeometry(/** @type {any} */ (
-    templateGeometry(geometrySlot(template, input.policy), chainMask, tokens)), tokens);
+    templateGeometry(geometrySlot(template, input.policy), chainMask, tokens, undefined, input.policy ?? undefined)), tokens);
 }
 
 /**
