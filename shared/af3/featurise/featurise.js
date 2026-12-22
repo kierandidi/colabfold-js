@@ -805,7 +805,8 @@ export function featuriseProtein(sequence, options = {}) {
       // 🔴 AND NO HOLES: genuine Boltz-2 lists a residue's kept atoms in order (it has no slot table), so a removed
       // leaving atom leaves no gap - a mid-chain phosphoserine is N,CA,CB,OG,C,O,P,O1P,O2P,O3P (af3-any-model colab,
       // e2a2246, measured against stock Boltz 2.2.1; this held the component slot, OXT's empty, until 2026-10-20).
-      const slotOf = (one, at) => at;
+      const slotOf = (one, at) => (mseOneToken && options.modifiedAsOneToken !== true && one.componentSlot !== undefined
+        ? one.componentSlot : at);
       for (let atom = 0; atom < modification.atoms.length; atom += 1) {
         const source = modification.atoms[atom];
         // 🔴 THE COMPONENT'S OWN SLOT, NOT A COMPACTED ONE. A removed leaving
@@ -848,7 +849,8 @@ export function featuriseProtein(sequence, options = {}) {
       } else {
         const cb = modification.atoms.findIndex((one) => one.name === "CB");
         const ca = modification.atoms.findIndex((one) => one.name === "CA");
-        pseudoBetaSlot[token] = cb >= 0 ? cb : (ca >= 0 ? ca : 0);
+        pseudoBetaSlot[token] = cb >= 0 ? slotOf(modification.atoms[cb], cb)
+          : (ca >= 0 ? slotOf(modification.atoms[ca], ca) : 0);
       }
       for (let slot = 0; slot < DENSE; slot += 1) refSpaceUid[token * DENSE + slot] = uid;
       token += 1;
