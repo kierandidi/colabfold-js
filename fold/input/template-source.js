@@ -33,6 +33,86 @@ import { parseCIFPolySeq, parseCIFAtoms } from "../../shared/input/mmcif-atoms.j
 
 const RCSB = "https://files.rcsb.org/download";
 const AFDB_API = "https://alphafold.ebi.ac.uk/api/prediction";
+const PREFILTER_CUTOFF = "2021-09-30";
+const RANK_MIN_SCORE = 0.1;
+
+function hitLetterFor(monId, hitLetter) {
+  if (hitLetter === "parent") return residueCode(monId);
+  if (monId === "MSE") return "M";
+  return isStandardAmino(monId) ? (ONE_LETTER[monId] ?? "X") : "X";
+}
+
+/**
+ * Full template protein SEQRES one-letter sequence and oldest revision date
+ * (YYYY-MM-DD, or "" when absent), mirroring JAX `template_policy.template_seqres`.
+ *
+ * @param {string} text raw mmCIF or PDB text
+ * @param {{residues: object[], polySeq?: [number, string][]}} structure
+ * @param {"X"|"parent"} [hitLetter]
+ * @returns {{seqres: string, date: string}}
+ */
+export function templateSeqres(text, structure, hitLetter = "X") {
+  let seqres;
+  if (Array.isArray(structure.polySeq) && structure.polySeq.length > 0) {
+    const sorted = [...structure.polySeq].sort((a, b) => a[0] - b[0]);
+    seqres = sorted.map(([, monId]) => hitLetterFor(monId, hitLetter)).join("");
+  } else {
+    seqres = structure.residues.map((residue) => hitLetterFor(residue.resName ?? "", hitLetter)).join("");
+  }
+  const revKey = "_pdbx_audit_revision_history";
+  const revAt = text.indexOf(revKey);
+  let date = "";
+  if (revAt >= 0) {
+    const dates = text.slice(revAt + revKey.length, revAt + revKey.length + 4000).match(/\d{4}-\d{2}-\d{2}/g);
+    if (dates !== null && dates.length > 0) {
+      dates.sort();
+      date = dates[0];
+    }
+  }
+  return { seqres, date };
+}
+
+/**
+ * Needleman-Wunsch global alignment (match +1, mismatch -1, gap -1) of `a` onto `b`,
+ * returning `[i, j]` index pairs in ascending `i` order (mirrors JAX `template_policy.global_align`).
+ *
+ * @param {string} a query sequence
+ * @param {string} b template SEQRES sequence
+ * @returns {[number, number][]}
+ */
+export function globalAlign(a, b) {
+  const n = a.length, m = b.length;
+  const width = m + 1;
+  const score = new Int32Array((n + 1) * width);
+  for (let i = 1; i <= n; i += 1) score[i * width] = -i;
+  for (let j = 1; j <= m; j += 1) score[j] = -j;
+  for (let i = 1; i <= n; i += 1) {
+    const ai = a.charCodeAt(i - 1);
+    const row = i * width, prev = (i - 1) * width;
+    for (let j = 1; j <= m; j += 1) {
+      const diag = score[prev + j - 1] + (ai === b.charCodeAt(j - 1) ? 1 : -1);
+      const up = score[prev + j] - 1;
+      const left = score[row + j - 1] - 1;
+      score[row + j] = diag >= up ? (diag >= left ? diag : left) : (up >= left ? up : left);
+    }
+  }
+  const pairs = [];
+  let i = n, j = m;
+  while (i > 0 && j > 0) {
+    const step = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 1 : -1;
+    if (score[i * width + j] === score[(i - 1) * width + j - 1] + step) {
+      pairs.push([i - 1, j - 1]);
+      i -= 1;
+      j -= 1;
+    } else if (score[i * width + j] === score[(i - 1) * width + j] - 1) {
+      i -= 1;
+    } else {
+      j -= 1;
+    }
+  }
+  pairs.reverse();
+  return pairs;
+}
 
 /**
  * What a source string names.
@@ -258,14 +338,17 @@ export function buildTemplate(options) {
   // the RCSB and AlphaFold DB give fixed-column PDB and the MMseqs2 template
   // endpoint gives mmCIF. Guessing from the URL would be one more thing to
   // keep in step with the fetch.
+  // Exact coordinate targets bypass the model's external-template policy (JAX template_policy.py:99-101).
+  const coordinateTarget = options.coordinateTarget === true;
+  const policy = coordinateTarget ? { wholeSequence: options.policy?.wholeSequence === true } : (options.policy ?? {});
   // (AlphaFold 2's layout reads an arginine as the file has it - finishResidue)
-  const readPolicy = { ...(options.policy ?? {}), ...(options.layout === "atom37" ? { arginines: false } : {}) };
+  const readPolicy = { ...policy, ...(options.layout === "atom37" ? { arginines: false } : {}) };
   const structure = /^\s*(data_|#|loop_|_)/m.test(options.text.slice(0, 4096))
     && options.text.includes("_atom_site.")
     ? residuesFromCif(options.text, options.chain, readPolicy)
     : chainResidues(options.text, options.chain, readPolicy);
   // (chai-1 drops a hit holding any residue outside its standard codes - MSE among them - before featurising)
-  if (options.policy?.modified === "drop_hit"
+  if (policy.modified === "drop_hit"
       && structure.residues.some((residue) => residue.resName !== undefined && residue.resName !== "UNK"
                                  && !isStandardAmino(residue.resName))) {
     return null;
@@ -275,17 +358,67 @@ export function buildTemplate(options) {
       ? "that structure has no protein chain this can read"
       : `that structure has no chain ${options.chain}`);
   }
+  const query = options.query ?? "";
+  let mapping = options.mapping;
+  let rankScore;
+  if (!coordinateTarget && query.length > 0
+      && (policy.prefilter === true || policy.realign === "whole_chain" || policy.rank === true)) {
+    const { seqres, date } = templateSeqres(options.text, structure, policy.hitLetter ?? "X");
+    let qmap;
+    if (mapping !== undefined) {
+      qmap = new Map(mapping);
+    } else {
+      const aligned = mapToQuery(structure, query).map;
+      qmap = new Map();
+      for (const [qi, ri] of aligned) {
+        const res = structure.residues[ri];
+        qmap.set(qi, Number.isInteger(res?.labelSeq) ? res.labelSeq - 1 : ri);
+      }
+    }
+    if (policy.prefilter === true) {
+      const hitIndices = [...qmap.values()].sort((a, b) => a - b);
+      let hit = "";
+      for (const j of hitIndices) if (j >= 0 && j < seqres.length) hit += seqres[j];
+      if (date !== "" && date > PREFILTER_CUTOFF) return null;
+      if (qmap.size / query.length <= 0.1 || hit.length < 10) return null;
+      if (query.includes(hit) && hit.length / query.length > 0.95) return null;
+    }
+    if (policy.realign === "whole_chain") {
+      qmap = new Map(globalAlign(query, seqres));
+      mapping = [...qmap.entries()];
+    }
+    if (policy.prefilter === true) {
+      const keys = [...qmap.keys()].sort((a, b) => a - b);
+      let processed = "";
+      for (const i of keys) {
+        const j = qmap.get(i);
+        if (j >= 0 && j < seqres.length) processed += seqres[j];
+      }
+      if (options.seen !== undefined) {
+        if (options.seen.has(processed)) return null;
+        options.seen.add(processed);
+      }
+    }
+    if (policy.rank === true) {
+      let ident = 0;
+      for (const [i, j] of qmap) {
+        if (j >= 0 && j < seqres.length && query[i] === seqres[j]) ident += 1;
+      }
+      rankScore = (ident * qmap.size) / (query.length * query.length);
+      if (rankScore < RANK_MIN_SCORE) return null;
+    }
+  }
   // an explicit mapping (a job's queryIndices / templateIndices) in place of the alignment
-  const { map, sequence, identical } = options.mapping
-    ? explicitMap(options.mapping, structure, options.query ?? "")
-    : mapToQuery(structure, options.query ?? "");
+  const { map, sequence, identical } = mapping !== undefined
+    ? explicitMap(mapping, structure, query)
+    : mapToQuery(structure, query);
   const kept = filterByConfidence(map, structure, options.minConfidence ?? 0,
                                   (residue) => residue.confidence);
-  const chainLength = (options.query ?? "").length || structure.residues.length;
+  const chainLength = query.length || structure.residues.length;
   const buildSlot = options.layout === "atom37" ? templateSlotAtom37 : templateSlot;
   const slot = buildSlot({
     structure, tokens: options.tokens, map: kept,
-    offset: options.offset ?? 0, tokenOf: options.tokenOf, policy: options.policy ?? {},
+    offset: options.offset ?? 0, tokenOf: options.tokenOf, policy,
   });
   if (slot.covered === 0) {
     throw new Error("that template covers none of the chain"
@@ -323,6 +456,7 @@ export function buildTemplate(options) {
   return {
     slot,
     sequence,
+    ...(rankScore === undefined ? {} : { rankScore }),
     coverage: {
       residues: slot.covered,
       of: chainLength,
@@ -402,15 +536,16 @@ export function residuesFromCif(text, chain, policy = {}) {
     if (!residue.atoms.has(atom.name)) residue.atoms.set(atom.name, [atom.x, atom.y, atom.z]);
   }
   order.forEach((residue) => finishResidue(residue, { arginines: policy.arginines !== false }));
+  const entity = atoms.find((atom) => atom.chain === wanted && atom.entity !== "")?.entity;
+  const polySeq = entity !== undefined && text.includes("_entity_poly_seq.")
+    ? parseCIFPolySeq(text).get(entity) : undefined;
   // (AF3, policy.wholeSequence: the chain's unresolved residues too, from its entity's _entity_poly_seq - each with its
   // restype and no atoms, numbered by label_seq_id so a job's templateIndices reach it; the resolved residues keep their
   // order. cpp templates.h residuesFromCif is the twin.)
   if (policy.wholeSequence === true && order.length > 0 && order.every((residue) => Number.isInteger(residue.labelSeq))) {
-    const entity = atoms.find((atom) => atom.chain === wanted && atom.entity !== "")?.entity;
-    const sequence = entity === undefined ? undefined : parseCIFPolySeq(text).get(entity);
-    if (sequence !== undefined) {
+    if (polySeq !== undefined) {
       const have = new Set(order.map((residue) => residue.labelSeq));
-      for (const [num, monId] of sequence) {
+      for (const [num, monId] of polySeq) {
         if (have.has(num)) continue;
         order.push({ number: `seqres:${num}`, labelSeq: num, code: residueCode(monId), resName: monId,
                      atoms: new Map(), confidence: 0, atomCount: 0 });
@@ -422,6 +557,7 @@ export function residuesFromCif(text, chain, policy = {}) {
     chain: wanted,
     residues: order,
     sequence: order.map((residue) => residue.code).join(""),
+    ...(polySeq === undefined ? {} : { polySeq }),
     // (an mmCIF that lists no sequence: how many residues its chain has, which a templateIndex counts - else 0)
     counted: rank.get(wanted)?.size ?? 0,
   };

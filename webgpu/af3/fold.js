@@ -32,6 +32,7 @@ const HOST_PAIR_MAX_BYTES = 1024 * 1024 * 1024;
 import { distanceChange, expectedDistances, relativeChange, shouldStopRecycling }
   from "../../shared/af3/feature-convergence.js";
 import { af3ContactClasses } from "../../shared/af3/featurise/contact-classes.js";
+import { unknownMaskOf } from "../../shared/af3/featurise/template-input.js";
 import { perAtomConditioning } from "../../cpu/af3/diffusion/atom-conditioning.js";
 import { atomCrossAttentionEncoder, targetFeatures } from "../../cpu/af3/diffusion/atom-encoder.js";
 import { Af3AtomEncoderGpu } from "./diffusion/atom-encoder.js";
@@ -1055,6 +1056,7 @@ async function foldHolding(device, batch, weights, options, held) {
       // ...and the chain ids, which the template embedder masks its geometry
       // by. See the note at its call site in trunk.js.
       asymId: batch.asymId,
+      ...(weights.trunk.dialect?.unknownMasked === true ? { unknownMask: unknownMaskOf(batch) } : {}),
       // 🔴 THE SLOTS ARE OVER TOKENS, NOT RESIDUES, and a fold with a ligand or
       // a modified residue has more of the first than the second. They are
       // built against `tokens` by fold/input/template-source.js for that reason;

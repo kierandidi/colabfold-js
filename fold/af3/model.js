@@ -656,32 +656,61 @@ export async function foldAf3(options) {
     const chain = batch.chainOfResidue?.[residue] ?? 0;
     (residuesOfChain[chain] ??= []).push(residue);
   }
+  const templatePolicy = templatePolicyFor(options.weights.trunk.dialect);
   const templateSlots = options.templateSlots ?? (templateSources.length === 0
     ? undefined
-    : packTemplateSlots(templateSources.map((template) => buildTemplate({
-      text: template.text,
-      chain: template.chainId,
-      query: sequence.split(":")[template.chain] ?? "",
-      tokens: batch.tokens,
-      minConfidence: template.minConfidence ?? 0,
-      spanChains: template.spanChains === true,
-      ...(template.mapping === undefined ? {} : { mapping: template.mapping }),
-      tokenOf: (residue) => tokenOfResidue[(residuesOfChain[template.chain] ?? [])[residue]
-        ?? -1] ?? -1,
-      // (how this model reads a template's modified residues and altlocs: templatePolicyFor)
-      policy: templatePolicyFor(options.weights.trunk.dialect),
-      // (rf3: an atomised residue's tokens each on its own atom - buildTemplate's atomizedCenters)
-      ...(options.weights.trunk.dialect?.rosettafold3TemplateFeatures === true
-        ? { atomizedCenters: batch.modifiedSpans ?? [] } : {}),
-    })).map((built, at) => {
-      if (built === null) return null;
-      // (every other family: an atomised residue's tokens share its template row - shareAtomisedTemplate)
-      if (options.weights.trunk.dialect?.rosettafold3TemplateFeatures !== true && batch.residueOfToken !== undefined) {
-        shareAtomisedTemplate(built.slot, batch.residueOfToken);
+    : (() => {
+      const seenByChain = new Map();
+      const targetsByChain = new Map();
+      const externalByChain = new Map();
+      const chainOrder = [];
+      for (const template of templateSources) {
+        if (!seenByChain.has(template.chain)) {
+          seenByChain.set(template.chain, new Set());
+          targetsByChain.set(template.chain, []);
+          externalByChain.set(template.chain, []);
+          chainOrder.push(template.chain);
+        }
+        const built = buildTemplate({
+          text: template.text,
+          chain: template.chainId,
+          query: sequence.split(":")[template.chain] ?? "",
+          tokens: batch.tokens,
+          minConfidence: template.minConfidence ?? 0,
+          spanChains: template.spanChains === true,
+          coordinateTarget: template.coordinateTarget === true,
+          seen: seenByChain.get(template.chain),
+          ...(template.mapping === undefined ? {} : { mapping: template.mapping }),
+          tokenOf: (residue) => tokenOfResidue[(residuesOfChain[template.chain] ?? [])[residue]
+            ?? -1] ?? -1,
+          // (how this model reads a template's modified residues and altlocs: templatePolicyFor)
+          policy: templatePolicy,
+          // (rf3: an atomised residue's tokens each on its own atom - buildTemplate's atomizedCenters)
+          ...(options.weights.trunk.dialect?.rosettafold3TemplateFeatures === true
+            ? { atomizedCenters: batch.modifiedSpans ?? [] } : {}),
+        });
+        if (built === null) continue;
+        // (every other family: an atomised residue's tokens share its template row - shareAtomisedTemplate)
+        if (options.weights.trunk.dialect?.rosettafold3TemplateFeatures !== true && batch.residueOfToken !== undefined) {
+          shareAtomisedTemplate(built.slot, batch.residueOfToken);
+        }
+        const bucket = template.coordinateTarget === true
+          ? targetsByChain.get(template.chain) : externalByChain.get(template.chain);
+        bucket.push({ chain: template.chain, slot: built.slot, coverage: built.coverage, rankScore: built.rankScore ?? 0 });
       }
-      templateCoverage.push(built.coverage);
-      return { chain: templateSources[at].chain, slot: built.slot };
-    }).filter((one) => one !== null)));
+      const ordered = [];
+      for (const chain of chainOrder) {
+        const external = externalByChain.get(chain);
+        if (templatePolicy.rank === true && external.length > 1) {
+          external.sort((a, b) => b.rankScore - a.rankScore);
+        }
+        for (const entry of [...targetsByChain.get(chain), ...external]) {
+          templateCoverage.push(entry.coverage);
+          ordered.push({ chain: entry.chain, slot: entry.slot });
+        }
+      }
+      return ordered.length === 0 ? undefined : packTemplateSlots(ordered);
+    })());
 
   // 🔴 THE BATCH, BEFORE THE FOLD RATHER THAN AFTER IT. It is returned below
   // too, and that is too late for anything the TRUNK produces: the contact map

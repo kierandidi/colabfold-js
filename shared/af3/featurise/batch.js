@@ -8,8 +8,36 @@
 import { af3MsaFromA3m } from "./msa-features.js";
 import { featuriseProtein } from "./featurise.js";
 import { applyChaiMsa, chaiTables } from "./chai-msa.js";
-import { applyBoltzMsa, applyProtenixMsa, applyRf3Msa, boltzChainMsa, perChainTexts } from "./family-msa.js";
+import { applyBoltzMsa, applyProtenixMsa, applyRf3Msa, boltzChainMsa, perChainTexts, protenixMsaDnaUnknown } from "./family-msa.js";
 import { applyConstraints } from "./constraints.js";
+import { unknownMaskedTokens } from "./template-input.js";
+
+/**
+ * OpenDDE-v2 (`unknownMasked`): clear MSA identity at masked unknown polymer positions
+ * (every row GAP except row 0 keeping its unknown, profile rebuilt from that column, zero deletions;
+ * mirrors colabfold-cpp af3_export.h clearUnknownMsa).
+ */
+function clearUnknownMsa(batch, masked) {
+  if (masked.length === 0) return;
+  const T = batch.tokens;
+  const RESTYPES = batch.profile.length / T;
+  for (const t of masked) {
+    const count = new Float32Array(RESTYPES);
+    let weight = 0;
+    for (let row = 0; row < batch.sequences; row += 1) {
+      const at = row * T + t;
+      batch.msa[at] = row === 0 ? batch.aatype[t] : 21;
+      batch.deletionMatrix[at] = 0;
+      if (batch.msaMask[at]) {
+        count[batch.msa[at]] += 1;
+        weight += 1;
+      }
+    }
+    const denom = Math.max(weight, 1);
+    for (let k = 0; k < RESTYPES; k += 1) batch.profile[t * RESTYPES + k] = count[k] / denom;
+    batch.deletionMean[t] = 0;
+  }
+}
 
 /**
  * A sequence plus an A3M, as the batch AF3's graph is actually fed.
@@ -116,6 +144,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       ...(options.mainMsaCap === undefined || options.mainMsaCap === null ? {} : { mainMsaCap: options.mainMsaCap }),
       // (protenix and OpenDDE: each protein chain's paired rows in its unpaired MSA, deduplicated - pairedIntoUnpaired)
       ...(options.protenixUnpairedMsa === true ? { protenixUnpairedMsa: true } : {}),
+      ...(options.dedupUnpairedMsa === true ? { dedupUnpairedMsa: true } : {}),
       ...(options.rf3ProfileMsa === true ? { rf3ProfileMsa: true } : {}),
       ...(options.if2ProfileMsa === true ? { if2ProfileMsa: true } : {}),
       // AF3's pairing rule: more than one unique protein sequence (features.py need_msa_pairing)
@@ -134,9 +163,11 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     ...(options.ligands === undefined ? {} : { ligands: options.canonicalSmilesNames === true
       ? options.ligands.map(canonicallyNamedLigand) : options.ligands }),
     // (UNK on an X, as a job made from an mmCIF may list it, modifies nothing: the labs' code reads it as the plain X -
-    // unless a bond names its CB or CG, which an X may lack; colabfold-cpp af02576)
+    // unless a bond names its CB or CG, which an X may lack; colabfold-cpp af02576.
+    // Under opendde_v2 unknownMasked, an explicit UNK modification stays modified so it is not masked as an unmasked X.)
     ...(options.modifications === undefined ? {} : { modifications: options.modifications.filter((mod) => !(
-      mod.code === "UNK" && sequence.split(":").filter((chain) => chain !== "")[mod.chain]?.[mod.position - 1] === "X"
+      options.unknownMasked !== true
+      && mod.code === "UNK" && sequence.split(":").filter((chain) => chain !== "")[mod.chain]?.[mod.position - 1] === "X"
       && !(bonds ?? []).some((bond) => [bond.from, bond.to].some((end) =>
         end.asym === mod.chain && end.residue === mod.position && (end.atom === "CB" || end.atom === "CG"))))) }),
     // 🔴 THE BONDS A JOB DECLARED. `bondedAtomPairs` in AlphaFold 3's format;
@@ -219,6 +250,9 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     // reference's 74 - the featuriser had the branch and never saw the flag.
     ...(options.modifiedAsOneToken === undefined
       ? {} : { modifiedAsOneToken: options.modifiedAsOneToken }),
+    ...(options.mseToMet === undefined ? {} : { mseToMet: options.mseToMet }),
+    ...(options.atomizeMse === undefined ? {} : { atomizeMse: options.atomizeMse }),
+    ...(options.userCcdParent === undefined ? {} : { userCcdParent: options.userCcdParent }),
     ...(options.ccdRestype === undefined ? {} : { ccdRestype: options.ccdRestype }),
     // 🔴 DROP_ATOMS: four families carry no terminal OXT and no 5' OP3. The
     // featuriser's switch is `terminalAtoms`, which ESMFold2 already used; this
@@ -299,6 +333,14 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       batch.profile.fill(0, t * restypes, (t + 1) * restypes);
       batch.profile[t * restypes + batch.aatype[t]] = 1;
     }
+  }
+  if (options.unknownMasked === true) {
+    clearUnknownMsa(batch, unknownMaskedTokens(batch));
+  }
+  // Protenix, Mol-1 and both OpenDDE releases remap DNA unknown (class 30) to
+  // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30.
+  if (familyMsa === "protenix") {
+    protenixMsaDnaUnknown(batch);
   }
   // 🔴 THE JOB'S POCKET AND CONTACT CONSTRAINTS, built on the finished batch as the family's own featuriser builds them,
   // or refused by a family trained on neither (constraints.js). `constraints` are resolved: asym numbers, not letters.

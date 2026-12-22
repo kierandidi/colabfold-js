@@ -646,3 +646,19 @@ export function applyProtenixMsa(b, chains) {
   }
   return true;
 }
+
+/**
+ * Protenix, Mol-1 and OpenDDE read the DNA unknown from the otherwise unused
+ * MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30
+ * (colabfold-cpp protenix_pool.h:236-242).
+ */
+export function protenixMsaDnaUnknown(b) {
+  const T = b.tokens;
+  for (let t = 0; t < T; t += 1) {
+    if (!b.isDna?.[t]) continue;
+    for (let r = 0; r < b.sequences; r += 1) {
+      const at = r * T + t;
+      if (b.msa[at] === 30) b.msa[at] = 31;
+    }
+  }
+}

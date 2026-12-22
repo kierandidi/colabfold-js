@@ -89,7 +89,7 @@ const FUSED_ORDER = [
 const TEMPLATE_EMBED_ROWS = 4;
 
 import { fusedTemplateFeatures, emptyTemplateColumns, SPARSE_PAD, sparseTemplateFeatures, fusedTemplateFeaturesSparse } from "../../../shared/af3/featurise/template-fused-features.js";
-import { geometrySlot, protenixSlotPadding } from "../../../shared/af3/featurise/template-input.js";
+import { geometrySlot, maskUnknownTemplateSlot, protenixSlotPadding } from "../../../shared/af3/featurise/template-input.js";
 import { templatePolicyFor } from "../../../shared/af3/dialect.js";
 export { fusedTemplateFeatures, emptyTemplateColumns, SPARSE_PAD, sparseTemplateFeatures, fusedTemplateFeaturesSparse } from "../../../shared/af3/featurise/template-fused-features.js";
 
@@ -488,6 +488,10 @@ export class Af3TemplateEmbedderGpu {
       let at = 0;
       slots = given.map((one) => (one === undefined || one === null ? one : padded[at++]));
     }
+    const unknownMask = dialect?.unknownMasked === true ? input.unknownMask : undefined;
+    if (unknownMask !== undefined) {
+      slots = slots.map((one) => (one === undefined || one === null ? one : maskUnknownTemplateSlot(one, unknownMask)));
+    }
     if (slots.length > templates) {
       throw new RangeError(`${slots.length} templates for ${templates} slots`);
     }
@@ -733,8 +737,11 @@ export class Af3TemplateEmbedderGpu {
       // needed no template to appear. Where there is no gap the split does not
       // happen and this is the one pass it always was.
       const gap = dialect.emptyTemplateAatype ?? null;
-      // (openbind0: every empty slot GAP, not the first alone - templateGapWhereNoAtoms)
+      // (openbind0: every empty slot GAP, not the first alone - templateGapWhereNoAtoms;
+      //  opendde_v2: every empty slot GAP when no template is supplied - emptyTemplateGapAll)
       if (emptySlots > 0 && dialect.templateGapWhereNoAtoms === true) {
+        passes.push({ template: undefined, repeat: emptySlots, emptyAatype: 21 });
+      } else if (emptySlots === templates && dialect.emptyTemplateGapAll === true) {
         passes.push({ template: undefined, repeat: emptySlots, emptyAatype: 21 });
       } else if (emptySlots > 0 && gap !== null
                  && (emptySlots === templates || dialect.protenixTemplateSlots !== true)) {
@@ -771,6 +778,11 @@ export class Af3TemplateEmbedderGpu {
             const coveredChains = new Set();
             for (let t = 0; t < tokens; t += 1) if (template.aatype[t] !== 21) coveredChains.add(input.asymId[t]);
             for (let t = 0; t < tokens; t += 1) if (!coveredChains.has(input.asymId[t])) aatypeData[t] = 0;
+          }
+        }
+        if (unknownMask !== undefined) {
+          for (let t = 0; t < tokens; t += 1) {
+            if (unknownMask[t] === 2) aatypeData[t] = 20;
           }
         }
         // 🔴 AN EMPTY SLOT'S WEIGHT IS ZERO UNDER TEMPLATE_VISIBILITY_BY_COVERAGE.

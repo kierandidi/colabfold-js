@@ -363,6 +363,15 @@ export const ALPHAFOLD3 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: false,
+  atomizeMse: false,
+  dedupUnpairedMsa: false,
+  templatePrefilter: false,
+  templateHitLetter: null,
+  templateRealignWholeChain: false,
+  templateRank: false,
 });
 
 /**
@@ -536,6 +545,15 @@ export const OPENBIND0 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: false,
+  atomizeMse: true,
+  dedupUnpairedMsa: false,
+  templatePrefilter: false,
+  templateHitLetter: "parent",
+  templateRealignWholeChain: true,
+  templateRank: true,
 });
 
 
@@ -776,6 +794,15 @@ export const OPENDDE = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: true,
+  atomizeMse: false,
+  dedupUnpairedMsa: true,
+  templatePrefilter: true,
+  templateHitLetter: "X",
+  templateRealignWholeChain: true,
+  templateRank: false,
 });
 
 /**
@@ -1024,6 +1051,15 @@ export const PROTENIX2 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: true,
+  atomizeMse: false,
+  dedupUnpairedMsa: true,
+  templatePrefilter: true,
+  templateHitLetter: "X",
+  templateRealignWholeChain: true,
+  templateRank: false,
 });
 
 /**
@@ -1285,6 +1321,15 @@ export const BOLTZ2 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: true,
+  atomizeMse: false,
+  dedupUnpairedMsa: false,
+  templatePrefilter: false,
+  templateHitLetter: null,
+  templateRealignWholeChain: true,
+  templateRank: false,
 });
 
 /**
@@ -1453,6 +1498,15 @@ export const INTELLIFOLD2 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: true,
+  atomizeMse: false,
+  dedupUnpairedMsa: false,
+  templatePrefilter: true,
+  templateHitLetter: "parent",
+  templateRealignWholeChain: false,
+  templateRank: false,
 });
 
 /**
@@ -1701,6 +1755,15 @@ export const ROSETTAFOLD3 = Object.freeze({
   chaiTemplates: false,
   recycleFromInit: false,
   mlpDistogram: false,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: false,
+  atomizeMse: true,
+  dedupUnpairedMsa: false,
+  templatePrefilter: false,
+  templateHitLetter: null,
+  templateRealignWholeChain: false,
+  templateRank: false,
 });
 
 
@@ -1841,6 +1904,15 @@ export const CHAI1 = Object.freeze({
   chaiTemplates: true,
   recycleFromInit: true,
   mlpDistogram: true,
+  emptyTemplateGapAll: false,
+  unknownMasked: false,
+  mseToMet: false,
+  atomizeMse: true,
+  dedupUnpairedMsa: false,
+  templatePrefilter: false,
+  templateHitLetter: null,
+  templateRealignWholeChain: false,
+  templateRank: false,
 });
 
 /**
@@ -1873,12 +1945,25 @@ export const MOL1 = Object.freeze({
   rebuildCterminalOxygens: true,
 });
 
+/**
+ * OpenDDE-v2 (OpenDDE 2.0.0): OpenDDE's network with all-GAP dummy templates
+ * when no template is supplied and unknown polymer residues treated as masked
+ * design positions (mirrors colabfold-cpp featurise/variants.h).
+ */
+export const OPENDDE_V2 = Object.freeze({
+  ...OPENDDE,
+  emptyTemplateGapAll: true,
+  unknownMasked: true,
+  ccdUnknownResidue: false,
+});
+
 export const DIALECTS = Object.freeze({
   protenix2: PROTENIX2,
   boltz2: BOLTZ2,
   alphafold3: ALPHAFOLD3,
   openbind0: OPENBIND0,
   opendde: OPENDDE,
+  opendde_v2: OPENDDE_V2,
   intellifold2: INTELLIFOLD2,
   rosettafold3: ROSETTAFOLD3,
   chai1: CHAI1,
@@ -1987,13 +2072,19 @@ export function featuriserDialect(dialect) {
     // (the Protenix lineage's MSA alphabet keeps unknown DNA (DN) apart from unknown RNA: its one-hot slot 31 - batch.js)
     dnaUnknownMsaSlot: dialect.protenixDnClass === true,
     // (OpenDDE with no alignment: make_dummy_feature's query row and profile are the restype itself - batch.js)
-    restypeQueryWithoutMsa: dialect === OPENDDE,
+    restypeQueryWithoutMsa: dialect === OPENDDE || dialect === OPENDDE_V2,
+    unknownMasked: dialect.unknownMasked,
+    // (stock AF3 looks up modified residue parents only in its compiled CCD table, never reading userCCD's parent)
+    userCcdParent: dialect !== ALPHAFOLD3,
     nativeNonproteinMsa: dialect.nativeNonproteinMsa,
     atomizedElementNames: dialect.atomizedElementNames,
     atomizedUnknownRestype: dialect.atomizedUnknownRestype,
     atomizedUnknownMsa: dialect.atomizedUnknownMsa,
     atomizedBackboneBonds: dialect.atomizedBackboneBonds,
     modifiedAsOneToken: dialect.modifiedAsOneToken,
+    mseToMet: dialect.mseToMet,
+    atomizeMse: dialect.atomizeMse,
+    dedupUnpairedMsa: dialect.dedupUnpairedMsa,
     chaiMsaFeatures: dialect.chaiMsaFeatures,
     familyMsa: dialect.familyMsa,
     constraintFamily: dialect.constraintFamily,
@@ -2126,5 +2217,9 @@ export function templatePolicyFor(dialect) {
   return { ...(frameEpsilon ? { frameEpsilon: 1e-6 } : {}),
            ...(dialect.templateModified ? { modified: dialect.templateModified } : {}),
            ...(dialect.templateAltlocFirst === true ? { altloc: "first" } : {}),
-           ...(dialect.templateResolvedOnly !== true ? { wholeSequence: true } : {}) };
+           ...(dialect.templateResolvedOnly !== true ? { wholeSequence: true } : {}),
+           ...(dialect.templatePrefilter === true ? { prefilter: true } : {}),
+           ...(dialect.templateHitLetter ? { hitLetter: dialect.templateHitLetter } : {}),
+           ...(dialect.templateRealignWholeChain === true ? { realign: "whole_chain" } : {}),
+           ...(dialect.templateRank === true ? { rank: true } : {}) };
 }

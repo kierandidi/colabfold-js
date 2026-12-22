@@ -447,6 +447,57 @@ export function protenixSlotPadding(slots, asymId) {
   });
 }
 
+/**
+ * OpenDDE-v2 (`dialect.unknownMasked`): per-token mask for unknown polymer positions
+ * (UNK 20 on protein, N/DN 30 on RNA/DNA; not ligands or modified residues).
+ * 0 = unmasked, 1 = nucleic masked, 2 = protein masked.
+ */
+export function unknownMaskOf(batch) {
+  const tokens = batch.tokens ?? batch.aatype.length;
+  const out = new Uint8Array(tokens);
+  for (let t = 0; t < tokens; t += 1) {
+    if (batch.isLigand?.[t] || batch.isModified?.[t] || (batch.seqMask && batch.seqMask[t] === 0)) continue;
+    const nucleic = Boolean(batch.isRna?.[t] || batch.isDna?.[t]);
+    if (nucleic) {
+      if (batch.aatype[t] === 30) out[t] = 1;
+    } else if (batch.aatype[t] === 20) {
+      out[t] = 2;
+    }
+  }
+  return out;
+}
+
+/** Token indices masked under `dialect.unknownMasked` (colabfold-cpp af3_export.h unknownMaskedTokens). */
+export function unknownMaskedTokens(batch) {
+  const mask = unknownMaskOf(batch);
+  const out = [];
+  for (let t = 0; t < mask.length; t += 1) if (mask[t] > 0) out.push(t);
+  return out;
+}
+
+/**
+ * OpenDDE-v2 (`dialect.unknownMasked`): zero template atoms at every masked position and set template restype
+ * to UNK (20) at protein masked positions. Returns a copy without mutating `slot`.
+ */
+export function maskUnknownTemplateSlot(slot, mask) {
+  if (!mask) return slot;
+  const tokens = slot.aatype.length;
+  const dense = slot.atomMask.length / tokens;
+  let any = false;
+  for (let t = 0; t < tokens; t += 1) if (mask[t] > 0) { any = true; break; }
+  if (!any) return slot;
+  const aatype = Int32Array.from(slot.aatype);
+  const atomMask = Float32Array.from(slot.atomMask);
+  const atomPositions = Float32Array.from(slot.atomPositions);
+  for (let t = 0; t < tokens; t += 1) {
+    if (mask[t] === 0) continue;
+    atomMask.fill(0, t * dense, (t + 1) * dense);
+    atomPositions.fill(0, t * dense * 3, (t + 1) * dense * 3);
+    if (mask[t] === 2) aatype[t] = 20;
+  }
+  return { ...slot, aatype, atomMask, atomPositions };
+}
+
 export function mergeTemplateSlots(slots) {
   if (slots.length === 0) throw new Error("no template slots to merge");
   if (slots.length === 1) return slots[0];

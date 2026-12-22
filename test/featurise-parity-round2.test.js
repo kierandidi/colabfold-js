@@ -15,10 +15,12 @@
  */
 import { describe, expect, it } from "./harness.js";
 import { templateEmbedding } from "../cpu/af3/trunk/template.js";
-import { jobFromJson } from "../fold/input/job-json.js";
+import { expandEntities, modificationProblem } from "../fold/input/entities.js";
+import { jobFromJson, jobInputJson, liftJobTemplates } from "../fold/input/job-json.js";
+import { buildTemplate, globalAlign, templateSeqres } from "../fold/input/template-source.js";
 import {
-  ALPHAFOLD3, BOLTZ2, CHAI1, MOL1, OPENDDE, PROTENIX2, ROSETTAFOLD3,
-  featuriserDialect,
+  ALPHAFOLD3, BOLTZ2, CHAI1, INTELLIFOLD2, MOL1, OPENBIND0, OPENDDE, OPENDDE_V2,
+  PROTENIX2, ROSETTAFOLD3, featuriserDialect, templatePolicyFor,
 } from "../shared/af3/dialect.js";
 import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import {
@@ -26,6 +28,7 @@ import {
 } from "../shared/af3/featurise/ccd-component.js";
 import { applyRf3Msa } from "../shared/af3/featurise/family-msa.js";
 import { featuriseProtein } from "../shared/af3/featurise/featurise.js";
+import { af3MsaFromA3m } from "../shared/af3/featurise/msa-features.js";
 import { ESMFOLD2_CONFORMERS } from "../shared/af3/featurise/esmfold2-conformers.js";
 import { STANDARD_COMPONENTS } from "../shared/af3/featurise/standard-components.js";
 import { bioemu2JobFromAf3Json, ccdTemplate, featuriseBioemu2 } from "../shared/bioemu2/featurise.js";
@@ -549,7 +552,7 @@ describe("Bug 9: Dialect parity (dedupeSelfMsa, OpenDDE single-seq, freeResidue)
 });
 
 describe("Bug 10: job-json.js and BioEmu2 typed bonds, topology stripping, single-atom CCD, ion aliases, numbering", () => {
-  it("validates bondedAtomTypes/Orders, drops metalc bonds, and validates modelResidueNumbering in jobFromJson", () => {
+  it("validates bondedAtomTypes/Orders, preserves metalc bondType, and validates modelResidueNumbering in jobFromJson", () => {
     const raw = {
       name: "typed_bonds",
       dialect: "alphafold3",
@@ -569,7 +572,15 @@ describe("Bug 10: job-json.js and BioEmu2 typed bonds, topology stripping, singl
     };
     const parsed = jobFromJson(JSON.stringify(raw));
     const bondRows = parsed.entities.filter((e) => e.type === "bond");
-    expect(bondRows).toHaveLength(1);
+    expect(bondRows).toHaveLength(2);
+    expect(bondRows[0].bondType).toBe(undefined);
+    expect(bondRows[1].bondType).toBe("metalc");
+    const expanded = expandEntities(parsed.entities);
+    expect(expanded.bonds).toHaveLength(2);
+    expect(expanded.bonds[0].type).toBe(undefined);
+    expect(expanded.bonds[1].type).toBe("metalc");
+    const roundtripped = JSON.parse(jobInputJson({ name: "rt", seed: 1, entities: parsed.entities }));
+    expect(roundtripped.bondedAtomTypes).toEqual(["covale", "metalc"]);
     expect(parsed.modelResidueNumbers).toEqual({ 1: [5, 6, 12] });
 
     expect(() => jobFromJson(JSON.stringify({ ...raw, bondedAtomTypes: ["covale"] })))
@@ -621,5 +632,436 @@ describe("Bug 10: job-json.js and BioEmu2 typed bonds, topology stripping, singl
     expect(features.entity_id[3]).toBe(features.entity_id[4]);
     expect(features.sym_id[3]).toBe(0);
     expect(features.sym_id[4]).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3-way parity Round-2 fixes (Fixes 1..8)
+// ---------------------------------------------------------------------------
+
+const MINI_MSE = {
+  code: "MSE",
+  type: "L-PEPTIDE LINKING",
+  parent: "MET",
+  atoms: [
+    { name: "N", element: 7, charge: 0, leaving: false, x: -1.4, y: 0.0, z: 0.0 },
+    { name: "CA", element: 6, charge: 0, leaving: false, x: 0.0, y: 0.0, z: 0.0 },
+    { name: "C", element: 6, charge: 0, leaving: false, x: 1.5, y: 0.0, z: 0.0 },
+    { name: "O", element: 8, charge: 0, leaving: false, x: 2.0, y: 1.1, z: 0.0 },
+    { name: "CB", element: 6, charge: 0, leaving: false, x: -0.5, y: -1.4, z: 0.0 },
+    { name: "CG", element: 6, charge: 0, leaving: false, x: -0.5, y: -2.4, z: 1.1 },
+    { name: "SE", element: 34, charge: 0, leaving: false, x: -1.2, y: -3.9, z: 0.5 },
+    { name: "CE", element: 6, charge: 0, leaving: false, x: -2.8, y: -3.3, z: -0.2 },
+    { name: "OXT", element: 8, charge: 0, leaving: true, x: 2.2, y: -1.0, z: 0.0 },
+  ],
+  bonds: [
+    { from: 0, to: 1, order: 1 }, { from: 1, to: 2, order: 1 }, { from: 2, to: 3, order: 2 },
+    { from: 1, to: 4, order: 1 }, { from: 4, to: 5, order: 1 }, { from: 5, to: 6, order: 1 },
+    { from: 6, to: 7, order: 1 }, { from: 2, to: 8, order: 1 },
+  ],
+};
+
+const MINI_ZN = {
+  code: "ZN",
+  type: "NON-POLYMER",
+  atoms: [{ name: "ZN", element: 30, charge: 2, leaving: false, x: 0, y: 0, z: 0 }],
+  bonds: [],
+};
+
+const MINI_CUSTOM_MOD_CIF = `data_XYZ
+_chem_comp.id XYZ
+_chem_comp.type "L-PEPTIDE LINKING"
+_chem_comp.mon_nstd_parent_comp_id SER
+_chem_comp.one_letter_code S
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.charge
+_chem_comp_atom.pdbx_leaving_atom_flag
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+XYZ N N 0 N -1.4 0.0 0.0
+XYZ CA C 0 N 0.0 0.0 0.0
+XYZ C C 0 N 1.5 0.0 0.0
+XYZ O O 0 N 2.0 1.1 0.0
+XYZ CB C 0 N -0.5 -1.4 0.0
+XYZ OG O 0 N -1.2 -1.8 1.0
+XYZ OXT O 0 Y 2.2 -1.0 0.0
+loop_
+_chem_comp_bond.comp_id
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+XYZ N CA SING
+XYZ CA C SING
+XYZ C O DOUB
+XYZ CA CB SING
+XYZ CB OG SING
+XYZ C OXT SING
+`;
+
+function miniTemplateCif(resNames, revisionDate = "2015-06-01") {
+  const polySeq = resNames.map((name, i) => `1 n ${name} ${i + 1}`).join("\n");
+  const atoms = [];
+  let atomId = 1;
+  for (let i = 0; i < resNames.length; i += 1) {
+    const x = i * 3.8;
+    const name = resNames[i];
+    atoms.push(`ATOM ${atomId++} N N . ${name} A 1 ${i + 1} ? ${(x - 1.2).toFixed(3)} 0.000 0.000 1.00 90.00 ${i + 1} A 1`);
+    atoms.push(`ATOM ${atomId++} C CA . ${name} A 1 ${i + 1} ? ${x.toFixed(3)} 0.000 0.000 1.00 90.00 ${i + 1} A 1`);
+    atoms.push(`ATOM ${atomId++} C C . ${name} A 1 ${i + 1} ? ${(x + 1.2).toFixed(3)} 0.000 0.000 1.00 90.00 ${i + 1} A 1`);
+    if (name !== "GLY") {
+      atoms.push(`ATOM ${atomId++} C CB . ${name} A 1 ${i + 1} ? ${x.toFixed(3)} 1.500 0.000 1.00 90.00 ${i + 1} A 1`);
+    }
+  }
+  return `data_tpl
+_pdbx_audit_revision_history.revision_date ${revisionDate}
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.hetero
+_entity_poly_seq.mon_id
+_entity_poly_seq.num
+${polySeq}
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+${atoms.join("\n")}
+`;
+}
+
+describe("Round-2 3-way parity fixes (Fixes 1-8)", () => {
+  it("Fix 1: OPENDDE_V2 masks unknown polymer MSA/profile and fills all 4 empty template slots with GAP (21)", () => {
+    const a3m = ">q\nAXG\n>h1\nACG\n>h2\nADG\n";
+    const { batch } = af3BatchFromA3m("AXG", a3m, { ...featuriserDialect(OPENDDE_V2), seed: 1 });
+    // X at token 1 keeps row 0 = UNK (20), rows >= 1 = GAP (31), deletionMean = 0
+    expect(batch.aatype[1]).toBe(20);
+    expect(batch.msa[1]).toBe(20);
+    const T = batch.tokens;
+    const rows = batch.msa.length / T;
+    for (let r = 1; r < rows; r += 1) {
+      expect(batch.msa[r * T + 1]).toBe(21);
+    }
+    expect(batch.deletionMean[1]).toBe(0);
+    expect(batch.profile[1 * 31 + 20]).toBe(1 / rows);
+    expect(batch.profile[1 * 31 + 21]).toBe((rows - 1) / rows);
+    // Position 0 (known A) still reflects homologs
+    expect(batch.msa[T + 0]).toBe(0);
+
+    // CPU template embedder: OPENDDE_V2 fills all 4 empty slots with GAP=21 while OPENDDE fills only slot 0
+    const C = 64, Q = 4, R = 31;
+    const w2 = new Float32Array(R * C);
+    w2[0 * C + 0] = 10;    // row 0 -> channel 0
+    w2[21 * C + 1] = 10;   // row 21 (GAP) -> channel 1
+    const weights = {
+      channels: C, queryChannels: Q, blocks: [],
+      queryEmbeddingNormScale: new Float32Array(Q).fill(1),
+      queryEmbeddingNormOffset: new Float32Array(Q),
+      templatePairEmbedding8: new Float32Array(Q * C),
+      templatePairEmbedding0: new Float32Array(39 * C),
+      templatePairEmbedding1: new Float32Array(C),
+      templatePairEmbedding2: w2,
+      templatePairEmbedding3: new Float32Array(R * C),
+      templatePairEmbedding4: new Float32Array(C),
+      templatePairEmbedding5: new Float32Array(C),
+      templatePairEmbedding6: new Float32Array(C),
+      templatePairEmbedding7: new Float32Array(C),
+      outputLayerNormScale: new Float32Array(C).fill(1),
+      outputLayerNormOffset: new Float32Array(C),
+      outputLinear: new Float32Array(C * Q),
+    };
+    const runEmpty = (dialect) => {
+      const slotsSeen = [];
+      templateEmbedding({
+        pair: new Float32Array(4 * Q),
+        pairMask: new Float32Array(4).fill(1),
+        multichainMask2d: new Float32Array([1, 1, 1, 1]),
+        asymId: new Int32Array([1, 1]),
+        templates: 4,
+        tokens: 2,
+        onSlot: (_slot, embedded) => { slotsSeen.push([embedded[0], embedded[1]]); },
+      }, weights, dialect);
+      return slotsSeen;
+    };
+    const v1Slots = runEmpty(OPENDDE);
+    const v2Slots = runEmpty(OPENDDE_V2);
+    expect(v1Slots[0][1]).toBeGreaterThan(v1Slots[0][0]); // slot 0 = GAP (21)
+    expect(v1Slots[1][0]).toBeGreaterThan(v1Slots[1][1]); // slot 1 = row 0 on OPENDDE
+    for (let s = 0; s < 4; s += 1) {
+      expect(v2Slots[s][1]).toBeGreaterThan(v2Slots[s][0]); // all 4 slots = GAP (21) on OPENDDE_V2
+    }
+  });
+
+  it("Fix 2: MSE matrix handles mseToMet (with SE->SD bond remap), atomizeMse, and stock AF3 one-token MSE", () => {
+    expect(modificationProblem({ code: "MSE", position: 2 }, 3)).toBe(null);
+
+    const activeElements = (b) => {
+      const out = [];
+      for (let i = 0; i < b.refMask.length; i += 1) if (b.refMask[i] !== 0) out.push(b.refElement[i]);
+      return out;
+    };
+
+    // 1. mseToMet (Protenix2 / Boltz2 / OpenDDE): 1 token, MET atoms (SD element 16), SE bond remapped to SD
+    const metMode = featuriseProtein("AMG", {
+      ...featuriserDialect(PROTENIX2),
+      ligands: [MINI_ZN],
+      modifications: [{ chain: 0, position: 2, ...MINI_MSE }],
+      bonds: [{ from: { asym: 0, residue: 2, atom: "SE" }, to: { asym: 1, residue: 1, atom: "ZN" } }],
+    });
+    expect(metMode.tokens).toBe(4);
+    expect(metMode.aatype[1]).toBe(12); // MET
+    expect(metMode.isLigand[1]).toBe(0);
+    expect(activeElements(metMode).includes(34)).toBe(false); // no Se
+    expect(activeElements(metMode).includes(16)).toBe(true);  // S (SD)
+    // Bond was resolved (SE -> SD)
+    expect(metMode.bondMatrix[1 * metMode.tokens + 3]).toBe(1);
+
+    // 2. atomizeMse (RF3 / OpenBind-0 / Chai-1): atomized into 8 heavy atoms (internal OXT stripped)
+    const rf3Mode = featuriseProtein("AMG", {
+      ...featuriserDialect(ROSETTAFOLD3),
+      modifications: [{ chain: 0, position: 2, ...MINI_MSE }],
+    });
+    expect(rf3Mode.tokens).toBe(2 + 8);
+    expect(rf3Mode.aatype[1]).toBe(20); // UNK under RF3 atomizedUnknownRestype
+    expect(activeElements(rf3Mode).includes(34)).toBe(true);
+
+    const chaiMode = featuriseProtein("AMG", {
+      ...featuriserDialect(CHAI1),
+      modifications: [{ chain: 0, position: 2, ...MINI_MSE }],
+    });
+    expect(chaiMode.tokens).toBe(2 + 8);
+    expect(chaiMode.aatype[1]).toBe(20); // UNK under Chai-1 atomizedUnknownRestype
+    expect(activeElements(chaiMode).includes(34)).toBe(true);
+
+    // 3. Stock AF3: 1 token, MET aatype, keeps SE atom, keeps C-terminal OXT on terminal MSE
+    const af3Mode = featuriseProtein("AM", {
+      ...featuriserDialect(ALPHAFOLD3),
+      modifications: [{ chain: 0, position: 2, ...MINI_MSE }],
+    });
+    expect(af3Mode.tokens).toBe(2);
+    expect(af3Mode.aatype[1]).toBe(12); // MET
+    expect(activeElements(af3Mode).includes(34)).toBe(true); // Se preserved
+    // 5 atoms for ALA + 9 atoms for C-terminal MSE (with OXT) = 14
+    expect(activeElements(af3Mode).length).toBe(14);
+  });
+
+  it("Fix 3: dedupUnpairedMsa deduplicates duplicate unpaired rows for Protenix-family dialects and af3QueryOnlyPairing follows dedupeSelfMsa", () => {
+    expect(featuriserDialect(PROTENIX2).af3QueryOnlyPairing).toBe(true);
+    expect(featuriserDialect(MOL1).af3QueryOnlyPairing).toBe(true);
+    expect(featuriserDialect(ALPHAFOLD3).af3QueryOnlyPairing).toBe(true);
+    expect(featuriserDialect(OPENDDE).af3QueryOnlyPairing).toBe(false);
+    expect(featuriserDialect(OPENDDE_V2).af3QueryOnlyPairing).toBe(false);
+
+    const a3m = ">q\nACDEF\n>h1\nACDEG\n>h1_dup\nACDEG\n>h2\nACDEH\n";
+    const af3Msa = af3MsaFromA3m(a3m, { dedupUnpairedMsa: false });
+    const protenixMsa = af3MsaFromA3m(a3m, { dedupUnpairedMsa: true });
+    expect(af3Msa.msa.length).toBe(4);
+    expect(protenixMsa.msa.length).toBe(3);
+  });
+
+  it("Fix 4: ALPHAFOLD3 gates off userCCD parent lookup for unlisted mods while keeping MODIFIED_PARENTS and non-AF3 behavior", () => {
+    const customMod = { ...parseCcdComponent(MINI_CUSTOM_MOD_CIF, "XYZ"), userCcd: true };
+    expect(customMod.parent).toBe("SER");
+
+    const af3Batch = featuriseProtein("ASG", {
+      ...featuriserDialect(ALPHAFOLD3),
+      modifications: [{ chain: 0, position: 2, ...customMod }],
+    });
+    // Under stock AF3, unlisted userCCD mod falls back to UNK (20) rather than userCCD parent SER (15)
+    expect(af3Batch.aatype[1]).toBe(20);
+
+    // Known MODIFIED_PARENTS code (SEP) still resolves to SER (15) even when coming from userCCD
+    const sepFromUserCcd = { ...customMod, code: "SEP" };
+    const af3Sep = featuriseProtein("ASG", {
+      ...featuriserDialect(ALPHAFOLD3),
+      modifications: [{ chain: 0, position: 2, ...sepFromUserCcd }],
+    });
+    expect(af3Sep.aatype[1]).toBe(15);
+
+    const if2Batch = featuriseProtein("ASG", {
+      ...featuriserDialect(INTELLIFOLD2),
+      modifications: [{ chain: 0, position: 2, ...customMod }],
+    });
+    // Non-AF3 dialects still use userCCD parent -> SER (15)
+    expect(if2Batch.aatype[1]).toBe(15);
+  });
+
+  it("Fix 5: protenixMsaDnaUnknown maps DNA unknown 30 -> 31 in msa for Protenix-family dialects while leaving profile intact", () => {
+    const { batch: protenixDna } = af3BatchFromA3m("ANT", "", {
+      ...featuriserDialect(PROTENIX2),
+      chainKinds: ["dna"],
+      seed: 1,
+    });
+    expect(protenixDna.aatype[1]).toBe(30);
+    expect(protenixDna.msa[1]).toBe(31);
+    expect(protenixDna.profile[1 * 31 + 30]).toBe(1);
+
+    const { batch: af3Dna } = af3BatchFromA3m("ANT", "", {
+      ...featuriserDialect(ALPHAFOLD3),
+      chainKinds: ["dna"],
+      seed: 1,
+    });
+    expect(af3Dna.msa[1]).toBe(30);
+  });
+
+  it("Fix 6: metalc bonds exclude covalent leaving-atom stripping & bondMatrix while RF3 atomizes metal-bonded residues", () => {
+    const metalBond = [{ from: { asym: 0, residue: 2, atom: "SG" }, to: { asym: 1, residue: 1, atom: "ZN" }, type: "metalc" }];
+
+    // Stock AF3: no bondMatrix edge, CYS not atomized
+    const af3 = featuriseProtein("ACG", {
+      ...featuriserDialect(ALPHAFOLD3),
+      ligands: [MINI_ZN],
+      bonds: metalBond,
+    });
+    expect(af3.tokens).toBe(4);
+    expect(af3.bondMatrix).toBe(undefined);
+
+    // RF3: CYS (6 heavy atoms) IS atomized via metalc and assigned to ZN's pn_unit (asymId/entityId)
+    const rf3 = featuriseProtein("ACG", {
+      ...featuriserDialect(ROSETTAFOLD3),
+      ligands: [MINI_ZN],
+      bonds: metalBond,
+      chainIds: ["A", "B"],
+    });
+    expect(rf3.tokens).toBe(2 + 6 + 1);
+    // No covalent declaredBondMatrix or ZN-to-CYS bondMatrix edge for metalc
+    expect(rf3.declaredBondMatrix).toBe(undefined);
+    const znTok = rf3.tokens - 1;
+    for (let t = 0; t < znTok; t += 1) {
+      expect(rf3.bondMatrix[znTok * rf3.tokens + t]).toBe(0);
+      expect(rf3.bondMatrix[t * rf3.tokens + znTok]).toBe(0);
+    }
+    // Atomized CYS tokens joined ZN's asymId
+    expect(rf3.asymId[1]).toBe(rf3.asymId[znTok]);
+  });
+
+  it("Fix 7: template prefilter, hitLetter, realign='whole_chain', rank, and coordinateTarget bypass match JAX template_policy", () => {
+    const res12 = ["ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU", "MET", "ASN"];
+    const query12 = "ACDEFGHIKLMN";
+    // 1. Date cutoff (> 2021-09-30 rejected by prefilter)
+    const postCutoff = miniTemplateCif(res12, "2022-01-15");
+    expect(buildTemplate({
+      text: postCutoff,
+      query: "ACDEFGHIKLAA",
+      tokens: 12,
+      mapping: Array.from({ length: 10 }, (_, i) => [i, i]),
+      policy: templatePolicyFor(PROTENIX2),
+    })).toBe(null);
+
+    // 2. Self-hit filter (hit in query && len(hit)/len(query) > 0.95) rejected by prefilter
+    const oldExact = miniTemplateCif(res12, "2019-05-01");
+    expect(buildTemplate({
+      text: oldExact,
+      query: query12,
+      tokens: 12,
+      mapping: Array.from({ length: 12 }, (_, i) => [i, i]),
+      policy: templatePolicyFor(PROTENIX2),
+    })).toBe(null);
+
+    // 3. coordinateTarget bypasses prefilter/date cutoff/self-hit
+    const targetBuilt = buildTemplate({
+      text: postCutoff,
+      query: query12,
+      tokens: 12,
+      mapping: Array.from({ length: 12 }, (_, i) => [i, i]),
+      coordinateTarget: true,
+      policy: templatePolicyFor(PROTENIX2),
+    });
+    expect(targetBuilt !== null).toBe(true);
+    expect(targetBuilt.coverage.residues).toBe(12);
+
+    // 4. realign="whole_chain" (Boltz2 / OpenBind-0) expands a partial 5-res JSON mapping to all 12 residues
+    const boltzBuilt = buildTemplate({
+      text: oldExact,
+      query: query12,
+      tokens: 12,
+      mapping: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]],
+      policy: templatePolicyFor(BOLTZ2),
+    });
+    expect(boltzBuilt.coverage.residues).toBe(12);
+
+    // 5. rank (OpenBind-0): computes score and rejects low-identity templates (< 0.1)
+    const openbindGood = buildTemplate({
+      text: oldExact,
+      query: query12,
+      tokens: 12,
+      policy: templatePolicyFor(OPENBIND0),
+    });
+    expect(openbindGood.rankScore).toBe(1);
+    const openbindBad = buildTemplate({
+      text: oldExact,
+      query: "WWWWWWWWWWWW",
+      tokens: 12,
+      policy: templatePolicyFor(OPENBIND0),
+    });
+    expect(openbindBad).toBe(null);
+
+    // 6. hitLetter ("X" vs "parent") and MSE -> "M"
+    const modCif = miniTemplateCif(["ALA", "MSE", "SEP"], "2018-01-01");
+    expect(templateSeqres(modCif, { residues: [], polySeq: [[1, "ALA"], [2, "MSE"], [3, "SEP"]] }, "X").seqres)
+      .toBe("AMX");
+    expect(templateSeqres(modCif, { residues: [], polySeq: [[1, "ALA"], [2, "MSE"], [3, "SEP"]] }, "parent").seqres)
+      .toBe("AMS");
+    expect(globalAlign("ACDEF", "ACXEF").length).toBe(5);
+
+    // 7. Per-chain seen dedup drops duplicate processed hit under prefilter
+    const seen = new Set();
+    const partialQuery = "ACDEFGHIKLWW"; // 10/12 = 0.833 (passes self-hit > 0.95 check)
+    const first = buildTemplate({
+      text: oldExact, query: partialQuery, tokens: 12,
+      mapping: Array.from({ length: 10 }, (_, i) => [i, i]),
+      policy: templatePolicyFor(PROTENIX2), seen,
+    });
+    const dup = buildTemplate({
+      text: oldExact, query: partialQuery, tokens: 12,
+      mapping: Array.from({ length: 10 }, (_, i) => [i, i]),
+      policy: templatePolicyFor(PROTENIX2), seen,
+    });
+    expect(first !== null).toBe(true);
+    expect(dup).toBe(null);
+  });
+
+  it("Fix 8: sorts chains in AF3 reverse-spreadsheet mmCIF order (A..Z, AA, BA, ..., AB) in jobFromJson and liftJobTemplates", () => {
+    const raw = {
+      name: "chain_order",
+      dialect: "alphafold3",
+      version: 2,
+      modelSeeds: [1],
+      sequences: [
+        { protein: { id: "AB", sequence: "AAAA" } },
+        { protein: { id: "BA", sequence: "CCCC" } },
+        { protein: { id: "AA", sequence: "DDDD", templates: [{ mmcif: "data_x\n", coordinateTarget: true }] } },
+        { protein: { id: "A", sequence: "EEEE" } },
+        { ligand: { id: "Z", ccdCodes: ["ZN"] } },
+        { ligand: { id: "M", ccdCodes: ["MG"] } },
+        { ligand: { id: "F", ccdCodes: ["FE"] } },
+        { ligand: { id: "H", ccdCodes: ["HEM"] } },
+      ],
+    };
+    const lifted = liftJobTemplates(JSON.parse(JSON.stringify(raw)));
+    // Polymer order: A (0), AA (1), BA (2), AB (3) -> AA's template lands on chain 1 with coordinateTarget
+    expect(lifted[0][0].chain).toBe(1);
+    expect(lifted[0][0].coordinateTarget).toBe(true);
+
+    const parsed = jobFromJson(JSON.stringify(raw));
+    const expanded = expandEntities(parsed.entities);
+    expect(expanded.chainIds).toEqual(["A", "AA", "BA", "AB", "F", "H", "M", "Z"]);
   });
 });

@@ -333,6 +333,7 @@ export class Af3TrunkGpu {
           // to mean "assume one chain", which on a two-chain fold scored relRMS
           // 1.09 against AF3.
           asymId: input.asymId,
+          unknownMask: input.unknownMask,
           multichainMask2d: input.multichainMask2d },
         // 🔴 THE TEMPLATE TERM IS ADDED INTO THE EMBEDDER'S PAIR, on the device
         // now: `pairBuffer` is read as z and updated in place as z + term.

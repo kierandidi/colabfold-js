@@ -316,9 +316,11 @@ export function af3MsaFromA3m(alignment, options = {}) {
   // deduplicates them, and stacks them again - a chain's own query (row zero) counts as its first row.
   const capped = (parsed) => (parsed === null || !(options.mainMsaCap > 0) ? parsed
     : capMainMsa(parsed, options.mainMsaCap, options.chainOfColumn, columnKinds));
+  const deduped = (parsed) => (parsed === null || options.dedupUnpairedMsa !== true ? parsed
+    : capMainMsa(parsed, parsed.depth, options.chainOfColumn, columnKinds));
   const protenix = (parsed) => (options.protenixUnpairedMsa === true
     ? pairedIntoUnpaired(parsed, parse(texts.paired), options.chainOfColumn, columnKinds) : parsed);
-  let unpaired = protenix(capped(parse(texts.unpaired)));
+  let unpaired = deduped(protenix(capped(parse(texts.unpaired))));
   const unpairedAsGiven = unpaired;   // (the profile's rows when no separate profile block: before any dedup, as AF3's)
   // 🔴 OpenBind-0 IS OpenFold3 v0.5.0, AND ITS PAIRED ROWS ARE NOT AF3's: a precomputed (ColabFold) paired alignment is
   // taken AS GIVEN - row-aligned by the server, cropped to max_rows_paired 8,191 with no hit filter - and each chain's
@@ -405,7 +407,7 @@ export function af3MsaFromA3m(alignment, options = {}) {
   // what survives is the natural reading and it is a different feature - on a
   // target with good pairing most of the unpaired block is removed, so most of
   // the profile would be missing from it.
-  let unpairedProfile = (texts.unpairedProfile ? protenix(capped(parse(texts.unpairedProfile))) : null) ?? unpairedAsGiven;
+  let unpairedProfile = (texts.unpairedProfile ? deduped(protenix(capped(parse(texts.unpairedProfile)))) : null) ?? unpairedAsGiven;
   // (rf3: atomworks' MSA is one block a chain - its query, its paired rows, its unpaired rows, none dropped - and its
   // profile is over that block; the rows the model reads stay this port's, the profile's are atomworks')
   if (options.rf3ProfileMsa === true && paired !== null) {

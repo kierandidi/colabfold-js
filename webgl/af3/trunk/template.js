@@ -173,11 +173,18 @@ export function slotCodes(input) {
     // 🔴 THE FIRST EMPTY SLOT, NOT SLOT ZERO: "with a real template in slot 0
     // the featuriser's 'one empty template' is the first unoccupied one".
     const gap = input.emptyTemplateAatype ?? null;
-    // (Protenix's per-chain padding: the GAP slot only when no slot has a template - protenixSlotPadding)
-    const code = input.templateGapWhereNoAtoms === true
+    // (Protenix's per-chain padding: the GAP slot only when no slot has a template - protenixSlotPadding;
+    //  opendde_v2: every empty slot GAP when no template is supplied - emptyTemplateGapAll)
+    const code = input.templateGapWhereNoAtoms === true || (firstEmpty === 0 && input.emptyTemplateGapAll === true)
       ? GAP_RESTYPE
       : (gap !== null && slot === firstEmpty && (firstEmpty === 0 || input.protenixTemplateSlots !== true) ? gap : 0);
-    return out.fill(code);
+    out.fill(code);
+    if (input.unknownMask !== undefined) {
+      for (let token = 0; token < tokens; token += 1) {
+        if (input.unknownMask[token] === 2) out[token] = 20;
+      }
+    }
+    return out;
   }
   const dense = template.atomMask.length / tokens;
   for (let token = 0; token < tokens; token += 1) {
@@ -197,6 +204,11 @@ export function slotCodes(input) {
     const coveredChains = new Set();
     for (let token = 0; token < tokens; token += 1) if (template.aatype[token] !== GAP_RESTYPE) coveredChains.add(input.asymId[token]);
     for (let token = 0; token < tokens; token += 1) if (!coveredChains.has(input.asymId[token])) out[token] = 0;
+  }
+  if (input.unknownMask !== undefined) {
+    for (let token = 0; token < tokens; token += 1) {
+      if (input.unknownMask[token] === 2) out[token] = 20;
+    }
   }
   return out;
 }

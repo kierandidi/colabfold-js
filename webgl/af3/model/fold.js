@@ -64,7 +64,7 @@ import { mcDropoutApplies, mcDropoutKey, mcDropoutThreshold, markPairedCodes } f
 import { chiralCentres, coverageOf, multichainMaskFor } from "../../../shared/af3/featurise/template-features.js";
 import { boltz2ContactTable } from "../../../shared/af3/featurise/constraints.js";
 import { fusedTemplateFeatures } from "../../../shared/af3/featurise/template-fused-features.js";
-import { protenixSlotPadding } from "../../../shared/af3/featurise/template-input.js";
+import { maskUnknownTemplateSlot, protenixSlotPadding, unknownMaskOf } from "../../../shared/af3/featurise/template-input.js";
 import { templatePolicyFor } from "../../../shared/af3/dialect.js";
 import { Execution, memoSource } from "../../runtime/execution.js";
 import { atomCrossAttentionEncoder } from "../diffusion/atom-encoder.js";
@@ -399,6 +399,7 @@ export function fusedTemplatePasses(slots, { tokens, templates, dialect, asymId,
   if (!visibility && emptySlots > 0) {
     const gap = dialect.emptyTemplateAatype ?? null;
     if (dialect.templateGapWhereNoAtoms === true) passes.push(empty(21, emptySlots));
+    else if (given.length === 0 && dialect.emptyTemplateGapAll === true) passes.push(empty(21, emptySlots));
     else if (gap !== null && (given.length === 0 || dialect.protenixTemplateSlots !== true)) {
       passes.push(empty(gap, 1));
       if (emptySlots > 1) passes.push(empty(0, emptySlots - 1));
@@ -801,17 +802,24 @@ export function* foldAf3Steps(execution, call) {
   }
 
   // The template slots, built once: they do not depend on the pass.
-  // (Protenix, Mol-1, OpenDDE: each chain padded with zero slots after its templates - protenixSlotPadding)
-  const templateSlots = weights.dialect?.protenixTemplateSlots === true && call.templateSlots !== undefined
+  // (Protenix, Mol-1, OpenDDE: each chain padded with zero slots after its templates - protenixSlotPadding;
+  //  opendde_v2: unknownMasked zeroes template atoms and masks protein restype to UNK)
+  const unknownMask = weights.dialect?.unknownMasked === true ? unknownMaskOf(batch) : undefined;
+  let templateSlots = weights.dialect?.protenixTemplateSlots === true && call.templateSlots !== undefined
     ? protenixSlotPadding(call.templateSlots, batch.asymId) : call.templateSlots;
+  if (unknownMask !== undefined && templateSlots !== undefined) {
+    templateSlots = templateSlots.map((one) => (one === undefined || one === null ? one : maskUnknownTemplateSlot(one, unknownMask)));
+  }
   const slotInput = (slot) => ({
     template: templateSlots?.[slot] ?? null,
     tokens, slot, firstEmpty: call.templateSlots?.length ?? 0,
     asymId: batch.asymId,
     emptyTemplateAatype: weights.dialect?.emptyTemplateAatype ?? null,
+    emptyTemplateGapAll: weights.dialect?.emptyTemplateGapAll === true,
     templateGapWhereNoAtoms: weights.dialect?.templateGapWhereNoAtoms === true,
     templateUncoveredChainGap: weights.dialect?.templateUncoveredChainGap === true,
     protenixTemplateSlots: weights.dialect?.protenixTemplateSlots === true,
+    unknownMask,
     policy: templatePolicyFor(weights.dialect),
   });
   const hostCodes = Array.from({ length: templates }, (_, slot) => slotCodes(slotInput(slot)));

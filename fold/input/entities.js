@@ -495,11 +495,6 @@ export function modificationProblem(modification, sequence) {
   if (!/^[A-Z0-9]{1,5}$/.test(code)) {
     return "A CCD code is 1-5 letters or digits, like SEP or PTR";
   }
-  if (code === "MSE") {
-    // Better said here than discovered as a wrong token count later.
-    return "MSE is not supported yet: AF3 treats it as methionine rather than "
-      + "as a modified residue";
-  }
   if (!Number.isInteger(modification.position) || modification.position < 1) {
     return "A position is a whole number, counting from 1";
   }
@@ -843,7 +838,8 @@ export function expandEntities(entities) {
       // atomised residue, and featuriseProtein refuses by NAME when it does.
       ...(side.atom === null ? {} : { atom: side.atom }),
     });
-    bonds.push({ from: end(parsed.from), to: end(parsed.to) });
+    bonds.push({ from: end(parsed.from), to: end(parsed.to),
+                 ...(entity.bondType === "metalc" ? { type: "metalc" } : {}) });
   }
   const letterAsym = (letter) => letter.split("").reduce(
     (total, character) => total * 26 + (character.charCodeAt(0) - 64), 0) - 1;

@@ -52,6 +52,7 @@ import { BOLTZ2_CONFORMER_SETS } from "./boltz2-conformer-sets.js";
 import { uniformFrom } from "../random.js";
 import { declaredBondLeaving, declaredLigandLeavingAtoms, glycanO1Leaving, leavingGroups } from "./declared-leaving.js";
 import { polymerResidue, parentLetter, parseCcdComponent, ELEMENT_SYMBOLS } from "./ccd-component.js";
+import { MODIFIED_PARENTS } from "./modified-parents.js";
 import { STANDARD_COMPONENTS } from "./standard-components.js";
 import { nucleicAatypeFor, nucleicConformerFor }
   from "./reference-conformers-nucleic.js";
@@ -316,6 +317,33 @@ export function chiralKeysOf(atoms, bonds, from = 0, count = atoms.length) {
 
 export function featuriseProtein(sequence, options = {}) {
   const chains = sequence.split(":").filter((chain) => chain.length > 0);
+  // MSE -> MET conversion (boltz2, intellifold2, protenix2, mol1, opendde, opendde_v2): replace the residue with
+  // standard MET in-place, drop it from modifications, and remap any bond endpoint SE -> SD at that residue.
+  const mseToMetPositions = new Set();
+  const inputModifications = [];
+  for (const modification of options.modifications ?? []) {
+    if (options.mseToMet === true && modification.code === "MSE"
+        && modification.chain >= 0 && modification.chain < chains.length
+        && modification.position >= 1 && modification.position <= chains[modification.chain].length) {
+      const chain = chains[modification.chain];
+      const at = modification.position - 1;
+      chains[modification.chain] = `${chain.slice(0, at)}M${chain.slice(at + 1)}`;
+      mseToMetPositions.add(`${modification.chain}:${modification.position}`);
+      continue;
+    }
+    inputModifications.push(modification);
+  }
+  const remapMseEnd = (end) => (mseToMetPositions.has(`${end.asym}:${end.residue}`) && end.atom === "SE"
+    ? { ...end, atom: "SD" } : end);
+  const allBonds = mseToMetPositions.size === 0
+    ? (options.bonds ?? [])
+    : (options.bonds ?? []).map((bond) => {
+      const from = remapMseEnd(bond.from), to = remapMseEnd(bond.to);
+      return from === bond.from && to === bond.to ? bond : { ...bond, from, to };
+    });
+  // Coordination bonds ("metalc") are excluded from covalent leaving-atom removal, bond matrices, and non-RF3
+  // atomization, while RF3's atomizeLigandBonded and pn_unit reassignment include them (matching JAX model_features.py).
+  const covalentBonds = allBonds.filter((bond) => bond.type !== "metalc");
   const joined = chains.join("");
   // How many RESIDUES the polymers hold. It used to be the token count too,
   // and stopped being when a modified residue became several tokens.
@@ -330,13 +358,13 @@ export function featuriseProtein(sequence, options = {}) {
   // ligand leaving atoms stay whole for unresolvedMask)
   const chaiModified = options.atomizedUnknownRestype === "chai" || options.terminalAtoms === "nucleic";
   const leaving = options.declaredBondLeavingAtoms === true || chaiModified
-    ? declaredBondLeaving(chains, chains.map((_, k) => options.chainKinds?.[k] ?? "protein"), options.modifications,
-      options.ligands ?? [], options.bonds)
+    ? declaredBondLeaving(chains, chains.map((_, k) => options.chainKinds?.[k] ?? "protein"), inputModifications,
+      options.ligands ?? [], covalentBonds)
     : null;
   // (and AF3's own rule after it: a glycan residue's O1 goes unless it is bonded - glycanO1Leaving)
   const ligands = options.keepLigandLeavingAtoms === true
     ? (options.declaredBondLeavingAtoms === true ? leaving?.ligands : null) ?? options.ligands ?? []
-    : glycanO1Leaving(chains.length, leaving?.ligands ?? options.ligands ?? [], options.bonds);
+    : glycanO1Leaving(chains.length, leaving?.ligands ?? options.ligands ?? [], covalentBonds);
   // Protenix, Mol-1 and OpenDDE tokenise an unbonded standard amino-acid ligand as that residue, one token
   // (featurise.h freeResidue); a bonded one stays atomised so the declared bond still names its atom.
   const freeResidue = (k) => {
@@ -344,7 +372,7 @@ export function featuriseProtein(sequence, options = {}) {
     const ligand = ligands[k];
     if (ligand.residues !== undefined) return false;
     const asymHere = chains.length + k;
-    if ((options.bonds ?? []).some((bond) => bond.from.asym === asymHere || bond.to.asym === asymHere)) return false;
+    if (covalentBonds.some((bond) => bond.from.asym === asymHere || bond.to.asym === asymHere)) return false;
     return ccdRestype(ligand) < UNK_AATYPE && parentLetter(ligand.code, "protein") !== null && ligand.atoms.length <= DENSE;
   };
   const ligandTokens = ligands.reduce((sum, ligand, k) => sum + (freeResidue(k) ? 1 : ligand.atoms.length), 0);
@@ -372,7 +400,7 @@ export function featuriseProtein(sequence, options = {}) {
   const parentAatype = (kind, code) => (kind === "protein"
     ? aatypeFor(code) : (nucleicAatypeFor(kind, code) ?? UNK_AATYPE));
   const modificationOf = new Map();
-  for (const modification of options.modifications ?? []) {
+  for (const modification of inputModifications) {
     modificationOf.set(`${modification.chain}:${modification.position}`, modification);
   }
   // 🔴 rf3 ATOMISES A STANDARD RESIDUE A DECLARED BOND TIES TO A LIGAND (`atomizeLigandBonded`, atomworks'
@@ -390,7 +418,7 @@ export function featuriseProtein(sequence, options = {}) {
     return atom !== undefined && NON_METAL.has(atom.element);
   };
   if (options.atomizeLigandBonded === true || options.atomizedBackboneBonds === "both") {
-    for (const bond of options.bonds ?? []) {
+    for (const bond of options.atomizeLigandBonded === true ? allBonds : covalentBonds) {
       const [poly, ligand] = bond.from.asym < chains.length ? [bond.from, bond.to] : [bond.to, bond.from];
       if (!(poly.asym < chains.length) || !(ligand.asym >= chains.length)) continue;
       if (options.atomizeLigandBonded === true) {
@@ -465,7 +493,7 @@ export function featuriseProtein(sequence, options = {}) {
           }
         }
         // (...and the group at a declared bond, as for a ligand)
-        for (const bond of options.bonds ?? []) {
+        for (const bond of covalentBonds) {
           for (const end of [bond.from, bond.to]) {
             if ((options.declaredBondLeavingAtoms === true || chaiModified)
                 && end.asym === chainIndex && end.residue === at + 1) {
@@ -501,11 +529,17 @@ export function featuriseProtein(sequence, options = {}) {
         : polymerResidue(source, endsHere && !dropsTerminal
           && options.modifiedAsOneToken !== true && !atEnds, protein ? "OXT" : "OP3");
       if (modification !== null && asked.standard === true) modification.standard = true;
+      const mseOneToken = modification !== null && modification.code === "MSE" && options.atomizeMse !== true;
+      // Stock AlphaFold 3 looks up modified residue parents only in its compiled CCD table,
+      // never reading mon_nstd_parent_comp_id from userCCD (returning UNK / N when unlisted).
+      const modLetter = modification === null || options.ccdRestype === true ? null
+        : (options.userCcdParent === false && modification.userCcd === true
+          ? (parentLetter(MODIFIED_PARENTS[modification.code], chainKinds[chainIndex]) ?? (protein ? "X" : "N"))
+          : parentLetter(modification.parent, chainKinds[chainIndex]));
       residues.push({
         // a modified residue's letter is its dictionary parent's (see parseCcdComponent)
         // (...but the Protenix family's query row has the letter typed there: `ccdRestype`, colabfold-cpp dcaf5ec)
-        code: (modification !== null && options.ccdRestype !== true
-               && parentLetter(modification.parent, chainKinds[chainIndex])) || chain[at],
+        code: modLetter ?? chain[at],
         kind: chainKinds[chainIndex],
         // 🔴 THE TERMINAL RULE IS AT THE OTHER END FOR A NUCLEOTIDE. A protein
         // residue takes its extra atom (OXT) at the chain's LAST residue; a
@@ -527,7 +561,8 @@ export function featuriseProtein(sequence, options = {}) {
         // atomises it - one token per atom - and giving boltz2 the atomised
         // form tears the residue apart: SEP's own bonds at ratio 1.813 where
         // the others are 0.73-1.16. See `modifiedAsOneToken` in dialect.js.
-        tokens: modification === null || options.modifiedAsOneToken === true
+        // Stock AF3 also keeps MSE as one token with its SE atom intact.
+        tokens: modification === null || options.modifiedAsOneToken === true || mseOneToken
           ? 1 : modification.atoms.length,
       });
       chainOfResidue.push(chainIndex);
@@ -739,7 +774,8 @@ export function featuriseProtein(sequence, options = {}) {
     // token. The restype is the UNKNOWN one (`atomizedUnknownRestype`, already
     // true for boltz2) and `modifiedSpans` still describes the residue so a
     // writer names it - it is one token wide now rather than ten.
-    if (options.modifiedAsOneToken === true) {
+    const mseOneToken = modification.code === "MSE" && options.atomizeMse !== true;
+    if (options.modifiedAsOneToken === true || mseOneToken) {
       modifiedSpans.push({ from: token, count: 1, code: modification.code,
                            residue, atoms: modification.atoms,
                            bonds: modification.bonds, oneToken: true });
@@ -750,8 +786,10 @@ export function featuriseProtein(sequence, options = {}) {
       // chain's DN reads 30 too, and boltz2's DN row (Boltz's DNA unknown, kept by af3-any-model's converter since
       // 2026-10-18) is added on a DNA token there - methylated DNA folds 0.50-0.78 A from genuine Boltz-2 that way,
       // 0.65-0.92 without the row.
-      aatype[token] = options.atomizedUnknownRestype === true || options.atomizedUnknownRestype === "nucleic"
-        || options.atomizedUnknownRestype === "chai" ? (kind !== "protein" ? UNKNOWN_NUCLEOTIDE : UNK_AATYPE)
+      aatype[token] = options.modifiedAsOneToken === true
+        && (options.atomizedUnknownRestype === true || options.atomizedUnknownRestype === "nucleic"
+            || options.atomizedUnknownRestype === "chai")
+        ? (kind !== "protein" ? UNKNOWN_NUCLEOTIDE : UNK_AATYPE)
         : parentAatype(kind, code);
       residueIndex[token] = number;
       tokenIndex[token] = token + 1;
@@ -803,9 +841,15 @@ export function featuriseProtein(sequence, options = {}) {
       // residue `atom_center=0, atom_disto=0`, so its centre and its distogram atom are the first atom it keeps (a
       // phosphoserine's N). This took CB (a base's C4 / C2) for a while, held to af3-any-model's boltz2 batch, which did
       // until 2026-10-18 and takes the first atom now.
-      let firstHeld = 0;
-      while (firstHeld < DENSE - 1 && !refMask[token * DENSE + firstHeld]) firstHeld += 1;
-      pseudoBetaSlot[token] = firstHeld;
+      if (options.modifiedAsOneToken === true) {
+        let firstHeld = 0;
+        while (firstHeld < DENSE - 1 && !refMask[token * DENSE + firstHeld]) firstHeld += 1;
+        pseudoBetaSlot[token] = firstHeld;
+      } else {
+        const cb = modification.atoms.findIndex((one) => one.name === "CB");
+        const ca = modification.atoms.findIndex((one) => one.name === "CA");
+        pseudoBetaSlot[token] = cb >= 0 ? cb : (ca >= 0 ? ca : 0);
+      }
       for (let slot = 0; slot < DENSE; slot += 1) refSpaceUid[token * DENSE + slot] = uid;
       token += 1;
       continue;
@@ -1161,9 +1205,9 @@ export function featuriseProtein(sequence, options = {}) {
   const declaredBonds = [];
   // chai-1's declared-bond feature (dialect `declaredBondFeature`): every declared bond, whatever the rule above
   // keeps, [from][to] in the job's direction - its own matrix, separate from the token bonds
-  const declaredBondMatrix = options.declaredBondFeature === true && (options.bonds ?? []).length > 0
+  const declaredBondMatrix = options.declaredBondFeature === true && covalentBonds.length > 0
     ? new Float32Array(tokens * tokens) : undefined;
-  for (const [index, bond] of (options.bonds ?? []).entries()) {
+  for (const [index, bond] of covalentBonds.entries()) {
     const where = `bond ${index + 1}`;
     // (resolved first, whichever way the rule goes: an endpoint this batch does not have is refused by name)
     const from = tokenOfEndpoint(bond.from, `${where} from`), to = tokenOfEndpoint(bond.to, `${where} to`);
@@ -1213,10 +1257,10 @@ export function featuriseProtein(sequence, options = {}) {
   // correct_formal_charges_for_specified_atoms, af3-any-model's _declared_bond_charge): the sum of the bond orders it
   // still has - hydrogens included, its leaving group gone - plus the declared bonds, minus its default valence. The
   // amide N of a glycosylated Asn keeps both hydrogens and gains the C1 bond: +1 where the CCD says 0.
-  if (options.declaredBondCharge === true && (options.bonds ?? []).length > 0) {
+  if (options.declaredBondCharge === true && covalentBonds.length > 0) {
     const ORDER = { SING: 1, DOUB: 2, TRIP: 3, QUAD: 4 };
     const counted = new Map();
-    for (const bond of options.bonds) {
+    for (const bond of covalentBonds) {
       for (const end of [bond.from, bond.to]) {
         if (end.atom === undefined || end.atom === null || end.atom === "") continue;
         const key = `${end.asym}\u0000${end.residue}\u0000${end.atom}`;
@@ -1328,8 +1372,10 @@ export function featuriseProtein(sequence, options = {}) {
   // 🔴 boltz2's ONE-TOKEN MODIFIED RESIDUE BONDS TO ITSELF (af3-any-model's _modified_self_bonds, against boltz on SEP
   // and PSU): its tokeniser maps every bond of a non-standard residue onto tokens, so a residue held as one token gets
   // ONE self-bond whose type is its LAST bond between atoms it keeps - z_init's bond terms read it at (t, t)
-  const selfBonds = modifiedSpans.filter((span) => span.oneToken === true && span.bonds.length > 0)
-    .map((span) => ({ token: span.from, order: span.bonds[span.bonds.length - 1].order ?? 1 }));
+  const selfBonds = options.modifiedAsOneToken === true
+    ? modifiedSpans.filter((span) => span.oneToken === true && span.bonds.length > 0)
+      .map((span) => ({ token: span.from, order: span.bonds[span.bonds.length - 1].order ?? 1 }))
+    : [];
   if (bondedGroups.some((group) => group.bonds.length > 0)
       || declaredBonds.length > 0 || selfBonds.length > 0
       || ((options.atomizedBackboneBonds === true || options.atomizedBackboneBonds === "both"
@@ -1484,7 +1530,7 @@ export function featuriseProtein(sequence, options = {}) {
     const base = chains.length, root = ligands.map((_, k) => k);
     const find = (k) => (root[k] === k ? k : (root[k] = find(root[k])));
     let merged = false;
-    for (const bond of options.bonds ?? []) {
+    for (const bond of allBonds) {
       const a = bond.from.asym - base, c = bond.to.asym - base;
       if (a < 0 || c < 0 || a >= ligands.length || c >= ligands.length || a === c) continue;
       const ra = find(a), rc = find(c);
@@ -1589,7 +1635,8 @@ export function featuriseProtein(sequence, options = {}) {
     for (const span of modifiedSpans) {
       // (genuine Boltz-2's one-token residue reads the protein unknown in the alignment's query row - its residue
       // record's type, which its featuriser writes over the query's letter - so its profile is UNK's one-hot)
-      const parent = span.oneToken === true ? UNK_AATYPE : parentAatype(residues[span.residue].kind, residues[span.residue].code);
+      const parent = options.modifiedAsOneToken === true && span.oneToken === true
+        ? UNK_AATYPE : parentAatype(residues[span.residue].kind, residues[span.residue].code);
       for (let at = 0; at < span.count; at += 1) queryRow[span.from + at] = parent;
     }
   }
@@ -1834,13 +1881,15 @@ export function featuriseProtein(sequence, options = {}) {
   // (genuine Boltz-2 profiles a one-token modified residue from a query whose letter it has overwritten with UNK, so a
   // profile that is just the query's - the parent's one-hot - is UNK's; af3-any-model's _mark_modified_residues, the
   // same rule, holds the alignment case to it too)
-  for (const span of modifiedSpans) {
-    if (span.oneToken !== true) continue;
-    const parent = parentAatype(residues[span.residue].kind, residues[span.residue].code);
-    const row = span.from * RESTYPES;
-    let total = 0;
-    for (let k = 0; k < RESTYPES; k += 1) total += profile[row + k];
-    if (profile[row + parent] === 1 && total === 1) { profile[row + parent] = 0; profile[row + UNK_AATYPE] = 1; }
+  if (options.modifiedAsOneToken === true) {
+    for (const span of modifiedSpans) {
+      if (span.oneToken !== true) continue;
+      const parent = parentAatype(residues[span.residue].kind, residues[span.residue].code);
+      const row = span.from * RESTYPES;
+      let total = 0;
+      for (let k = 0; k < RESTYPES; k += 1) total += profile[row + k];
+      if (profile[row + parent] === 1 && total === 1) { profile[row + parent] = 0; profile[row + UNK_AATYPE] = 1; }
+    }
   }
   // 🔴 OpenDDE's AND PROTENIX'S MSA ON A NON-PROTEIN TOKEN (`nativeNonproteinMsa`, af3-any-model's
   // _native_nonprotein_msa): their featuriser fills a ligand's columns with the unknown restype in every row, the query's
@@ -2213,7 +2262,7 @@ export function featuriseProtein(sequence, options = {}) {
   function unresolvedMask() {
     if (options.unresolvedLeavingAtoms !== true) return refMask;
     const mask = Float32Array.from(refMask);
-    const groups = declaredLigandLeavingAtoms(chains.length, ligands, options.bonds);
+    const groups = declaredLigandLeavingAtoms(chains.length, ligands, covalentBonds);
     ligands.forEach((ligand, k) => {
       if (freeResidue(k)) return;
       const base = ligandStart[k];

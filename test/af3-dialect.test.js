@@ -20,8 +20,9 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
 import {
-  ALPHAFOLD3, DIALECTS, OPENBIND0, OPENDDE, dialectFor, featuriserDialect,
-  singleCondPadding, singleCondPaddingWgsl, singleCondSource,
+  ALPHAFOLD3, BOLTZ2, CHAI1, DIALECTS, INTELLIFOLD2, MOL1, OPENBIND0, OPENDDE, OPENDDE_V2,
+  PROTENIX2, ROSETTAFOLD3, dialectFor, featuriserDialect,
+  singleCondPadding, singleCondPaddingWgsl, singleCondSource, templatePolicyFor,
 } from "../shared/af3/dialect.js";
 import { af3Dialect } from "../shared/af3/weights/weights.js";
 import { featuriseProtein } from "../shared/af3/featurise/featurise.js";
@@ -57,7 +58,7 @@ describe("the dialect table", () => {
       // 🔴 OF3's ATOMISED TOKENS AND LEAVING ATOMS (af3-any-model colab's of3 knobs, against its batches): UNK on the
       // restype alone, a link only between two atomised residues, the CCD leaving group at a declared bond and a
       // modified residue's at the chain ends, a ligand otherwise whole - and no DNA in its alignment.
-      "atomizedBackboneBonds", "atomizedUnknownRestype",
+      "atomizeMse", "atomizedBackboneBonds", "atomizedUnknownRestype",
       // 🔴 OPENFOLD3's FEATURISER, three ways AlphaFold 3's is not (af3-any-model b84aa69): an unknown amino acid is
       // the CCD's UNK, the main MSA each chain's first 16384 rows deduplicated, and every (slot, token) without
       // template atoms the GAP restype.
@@ -77,7 +78,8 @@ describe("the dialect table", () => {
       // (its chains one entity on their letters alone, whatever their kind or modifications - colabfold-cpp f452061)
       "entityKey",
       "keepLigandLeavingAtoms", "keysUidFromQueriesLayout", "mainMsaCap", "maskPaddedKeys", "modifiedLeavingAtEnds",
-      "padSingleCondUnknownDna", "perAtomHeadsByRank", "symmetriseBonds", "templateGapWhereNoAtoms", "templateModified",
+      "padSingleCondUnknownDna", "perAtomHeadsByRank", "symmetriseBonds", "templateGapWhereNoAtoms",
+      "templateHitLetter", "templateModified", "templateRank", "templateRealignWholeChain",
       // (this port's template reading for every family but stock AF3, until each is held to its own featuriser)
       "templateResolvedOnly", "templateUncoveredChainGap",
       // 🔴 OpenFold3's centre_random_augmentation on every reference conformer (2026-12-05)
@@ -128,8 +130,9 @@ describe("the dialect table", () => {
       // 🔴 AND THE LEAVING GROUP AT EACH DECLARED BOND DROPPED BEFORE TOKENISING (af3-any-model b61bd1d)
       "declaredBondLeavingAtoms",
       "declaredPolymerBonds",
-      // 🔴 THE QUERY ONCE IN A SELF-MSA, and a ligand UNK in the MSA: protenix's featuriser (af3-any-model's
-      // dedupe_self_msa and native_nonprotein_msa for opendde)
+      // 🔴 THE QUERY ONCE IN A SELF-MSA, deduplicated unpaired MSA rows, and a ligand UNK in the MSA:
+      // protenix's featuriser (af3-any-model's dedupe_self_msa, dedup_unpaired_msa, native_nonprotein_msa)
+      "dedupUnpairedMsa",
       "dedupeSelfMsa",
       "distogramBias",
       // 🔴 THE GAP RESTYPE IN ITS ONE EMPTY TEMPLATE SLOT, which is a VALUE
@@ -150,6 +153,7 @@ describe("the dialect table", () => {
       // 🔴 1,280 MSA ROWS A PASS (its msa_depth, config/data.py), not AF3's 1,024 (2026-12-04)
       "msaDepth",
       "msaUpdateBeforeOuterProduct",
+      "mseToMet",
       "nativeNonproteinMsa",
       "padSingleCondUnknownDna",
       // 🔴 WHERE THE ATOM KEY WINDOW SITS, WHICH IS NOT WHETHER ITS PADDED
@@ -169,10 +173,40 @@ describe("the dialect table", () => {
       "splitPairConditioning",
       "structuralTokens",
       "swapTransposedBias",
-      "symmetriseBonds", "targetDnClass", "templateModified", "templateResolvedOnly", "templateUncoveredChainGap",
+      "symmetriseBonds", "targetDnClass", "templateHitLetter", "templateModified", "templatePrefilter",
+      "templateRealignWholeChain", "templateResolvedOnly", "templateUncoveredChainGap",
       // 🔴 EACH CENTRED CONFORMER MOVED BY U(-1, 1) PER AXIS, protenix's inference augmentation (af3-any-model 345cb11)
       "translateConformers",
     ]);
+  });
+
+  it("registers OPENDDE_V2 with emptyTemplateGapAll, unknownMasked, and ccdUnknownResidue=false", () => {
+    assert.equal(dialectFor("opendde_v2"), OPENDDE_V2);
+    assert.equal(OPENDDE_V2.emptyTemplateGapAll, true);
+    assert.equal(OPENDDE_V2.unknownMasked, true);
+    assert.equal(OPENDDE_V2.ccdUnknownResidue, false);
+    assert.equal(OPENDDE_V2.mseToMet, true);
+    assert.equal(OPENDDE_V2.dedupUnpairedMsa, true);
+    assert.equal(OPENDDE.emptyTemplateGapAll, false);
+    assert.equal(OPENDDE.unknownMasked, false);
+    assert.equal(OPENDDE.ccdUnknownResidue, true);
+    // MSE matrix and template policy flags across families
+    for (const d of [BOLTZ2, INTELLIFOLD2, PROTENIX2, MOL1, OPENDDE, OPENDDE_V2]) {
+      assert.equal(d.mseToMet, true);
+      assert.equal(d.atomizeMse, false);
+    }
+    for (const d of [OPENBIND0, ROSETTAFOLD3, CHAI1]) {
+      assert.equal(d.mseToMet, false);
+      assert.equal(d.atomizeMse, true);
+    }
+    assert.equal(ALPHAFOLD3.mseToMet, false);
+    assert.equal(ALPHAFOLD3.atomizeMse, false);
+    assert.equal(featuriserDialect(ALPHAFOLD3).userCcdParent, false);
+    assert.equal(featuriserDialect(BOLTZ2).userCcdParent, true);
+    assert.equal(templatePolicyFor(PROTENIX2).prefilter, true);
+    assert.equal(templatePolicyFor(PROTENIX2).realign, "whole_chain");
+    assert.equal(templatePolicyFor(OPENBIND0).rank, true);
+    assert.equal(templatePolicyFor(INTELLIFOLD2).hitLetter, "parent");
   });
 
   it("leaves stock AlphaFold 3 with none of them", () => {

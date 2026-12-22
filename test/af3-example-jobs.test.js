@@ -92,10 +92,10 @@ const EXPECTED = {
   // field the format has at once - the last to load, once an alignment carried
   // INLINE could be held (per chain copy, `job.alignments`). Its seed is 10.
   "alphafold_input.json": {
-    // (the SMILES ligand last, as the file lists it and AF3 orders it)
-    loads: ["protein:10x1", "protein:7x1", "dna:7x1", "dna:7x1", "rna:4x1",
+    // Chains sorted in AF3 reverse-spreadsheet mmCIF order (A, C, D, E, AA; then ligands F..Z)
+    loads: ["protein:10x1", "dna:7x1", "dna:7x1", "rna:4x1", "protein:7x1",
             "ligand:ATPx1", "ligand:HEMx2", "ligand:MGx2", "ligand:NAG,FUCx1", "ligand:NAx3", "smiles:1x1",
-            "bond:A1:CA - B1:CAx1", "bond:A1:CA - G1:CHAx1", "bond:K1:O6 - K2:C1x1"],
+            "bond:A1:CA - E1:CAx1", "bond:A1:CA - G1:CHAx1", "bond:K1:O6 - K2:C1x1"],
     seed: 10, alignedChains: 2,
   },
 };
@@ -150,7 +150,7 @@ describe("AlphaFold 3's own example jobs", () => {
     const job = JSON.parse(read("alphafold_input.json"));
     const loaded = jobFromJson(JSON.stringify(job));
     expect(loaded.alignments.unpaired.map((text) => (text ? "text" : text)))
-      .toEqual(["text", null, null, null, "text"]);
+      .toEqual(["text", null, null, "text", null]);
     expect(loaded.alignments.paired.map((text) => (text ? "text" : text)))
       .toEqual(["text", null, null, null, null]);
     const bare = JSON.parse(read("ubiquitin_monomer.json"));

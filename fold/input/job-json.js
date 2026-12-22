@@ -211,12 +211,14 @@ function openDialectJson({ name, seed, entities }) {
   // the reader sorts polymers before ligands, which is the same order
   // `expandEntities` numbers them in.
   const bondedAtomPairs = [];
+  const bondedAtomTypes = [];
   for (const entity of entities ?? []) {
     if (entity.type !== "bond") continue;
     const parsed = parseBond(entity.value);
     if (parsed === null) continue;
     const side = (end) => [end.chain, end.residue, end.atom ?? ""];
     bondedAtomPairs.push([side(parsed.from), side(parsed.to)]);
+    bondedAtomTypes.push(entity.bondType === "metalc" ? "metalc" : "covale");
   }
   // ...and the constraints, af3-any-model's `constraints` (docs/input.md there), with the same letters
   const constraints = [];
@@ -252,6 +254,7 @@ function openDialectJson({ name, seed, entities }) {
     modelSeeds: [Number(seed ?? 0)],
     sequences,
     ...(bondedAtomPairs.length === 0 ? {} : { bondedAtomPairs }),
+    ...(bondedAtomTypes.includes("metalc") ? { bondedAtomTypes } : {}),
     ...(constraints.length === 0 ? {} : { constraints }),
     ...(crosslinks.length === 0 ? {} : { crosslinks }),
     // 🔴 AND THE DIALECT IS NAMED EXPLICITLY, THOUGH THE HEADER ABOVE SAYS THE
@@ -341,7 +344,7 @@ const ALLOWED_KEYS = {
 };
 
 /** The keys a template entry may carry, likewise from folding_input.py. */
-const TEMPLATE_KEYS = ["mmcif", "mmcifPath", "queryIndices", "templateIndices"];
+const TEMPLATE_KEYS = ["mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"];
 
 function checkKeys(body, allowed, where) {
   const unknown = Object.keys(body).filter((key) => !allowed.includes(key));
@@ -476,12 +479,16 @@ function readTemplates(body, where) {
     }
     mapping = q.map((query, k) => [query, t[k]]);
   }
+  if (template.coordinateTarget !== undefined && typeof template.coordinateTarget !== "boolean") {
+    refuse(`${where}: coordinateTarget must be boolean`);
+  }
   const mmcif = template.mmcif;
   if (typeof mmcif !== "string" || mmcif.trim() === "") {
     refuse(`${where}: a template with no mmcif in it`);
   }
   return { kind: "upload", text: mmcif, filename: "template.cif", source: "",
-           ...(mapping === undefined ? {} : { mapping }) };
+           ...(mapping === undefined ? {} : { mapping }),
+           ...(template.coordinateTarget === true ? { coordinateTarget: true } : {}) };
 }
 
 /** One `sequences` entry, as an entity. */
@@ -638,17 +645,49 @@ function checkVersion(job, dialect) {
  * @param {object | object[]} raw the parsed job (or list of jobs, the first read), changed in place
  * @returns {object[][]}
  */
+/**
+ * Reverse-spreadsheet mmCIF chain-ID order (A=1..Z=26, AA=27, BA=28, ..., AB=53),
+ * twin of AlphaFold 3's `mmcif.str_id_to_int_id` / `structure_cleaning.py` `with_sorted_chains`.
+ * Non-letter IDs fall back to Infinity so they keep their relative order after standard IDs.
+ */
+function chainIdRank(id) {
+  if (typeof id !== "string" || id.length === 0) return Number.POSITIVE_INFINITY;
+  let output = 0;
+  let base = 1;
+  for (let i = 0; i < id.length; i += 1) {
+    const code = id.charCodeAt(i) - 64;
+    if (code < 1 || code > 26) return Number.POSITIVE_INFINITY;
+    output += code * base;
+    base *= 26;
+  }
+  return output;
+}
+
+function compareChainRank(left, right) {
+  return left === right ? 0 : (left < right ? -1 : 1);
+}
+
 export function liftJobTemplates(raw) {
   const jobs = Array.isArray(raw) ? raw : [raw];
   const lifted = [];
-  let polymerCopy = 0;
+  const polymers = [];
   for (const entry of jobs[0]?.sequences ?? []) {
     const [kind, body] = Object.entries(entry)[0] ?? [];
     if (!["protein", "rna", "dna"].includes(kind) || body === undefined) continue;
-    const copies = Array.isArray(body.id) ? body.id.length : 1;
+    const ids = Array.isArray(body.id) ? body.id.map(String)
+      : (body.id === undefined || body.id === null ? [] : [String(body.id)]);
+    const rank = ids.length > 0 ? Math.min(...ids.map(chainIdRank)) : Number.POSITIVE_INFINITY;
+    polymers.push({ body, copies: Array.isArray(body.id) ? body.id.length : 1, rank });
+  }
+  polymers.sort((left, right) => compareChainRank(left.rank, right.rank));
+  let polymerCopy = 0;
+  for (const { body, copies } of polymers) {
     for (let c = 0; c < copies; c += 1) {
-      for (const [k, t] of (Array.isArray(body.templates) ? body.templates : []).slice(0, 4).entries()) {
+      for (const [k, t] of (Array.isArray(body.templates) ? body.templates : []).entries()) {
         if (typeof t.mmcif !== "string") throw new Error(`template ${k} of chain ${polymerCopy}: give the mmCIF inline`);
+        if (t.coordinateTarget !== undefined && typeof t.coordinateTarget !== "boolean") {
+          throw new Error(`template ${k} of chain ${polymerCopy}: coordinateTarget must be boolean`);
+        }
         const q = t.queryIndices;
         // AlphaFold < 3.0.4's empty map, `templateIndices: null`, reads as [] (alphafold3 2546145)
         const ti = t.templateIndices === null && Array.isArray(q) && q.length === 0 ? [] : t.templateIndices;
@@ -656,6 +695,7 @@ export function liftJobTemplates(raw) {
           throw new Error(`template ${k} of chain ${polymerCopy}: queryIndices and templateIndices are two lists of one length`);
         }
         (lifted[k] ??= []).push({ text: t.mmcif, chain: polymerCopy, label: `job template ${k}`,
+                                  ...(t.coordinateTarget === true ? { coordinateTarget: true } : {}),
                                   ...(q === undefined ? {} : { mapping: q.map((v, i) => [v, ti[i]]) }) });
       }
       polymerCopy += 1;
@@ -716,13 +756,21 @@ export function jobFromJson(text) {
   checkChainIds(entities);
   // 🔴 POLYMERS BEFORE LIGANDS, because expandEntities numbers chains in list
   // order and the featuriser appends ligand tokens after every polymer token.
-  // A file listing its ligand first is perfectly legal and would otherwise
-  // claim a chain index the polymers still use.
-  // 🔴 AND A SMILES LIGAND IS A LIGAND: keyed on `ligand` alone the sort moved
-  // AF3's kitchen-sink SMILES (its last entry, chain Z) ahead of every CCD
-  // ligand, where AlphaFold 3 keeps the file's order.
+  // Within polymers and within ligands, sort chain IDs and entities in AF3's
+  // reverse-spreadsheet mmCIF order (A..Z, AA, BA, ..., structure_cleaning.py
+  // with_sorted_chains) so asym_id/entity_id/token order match stock AF3.
+  for (const entity of entities) {
+    if (Array.isArray(entity.ids) && entity.ids.length > 1) {
+      entity.ids.sort((a, b) => compareChainRank(chainIdRank(a), chainIdRank(b)));
+    }
+  }
   const isLigand = (entity) => entity.type === "ligand" || entity.type === "smiles";
-  entities.sort((left, right) => Number(isLigand(left)) - Number(isLigand(right)));
+  const entityRank = (entity) => (entity.ids?.length > 0 ? chainIdRank(entity.ids[0]) : Number.POSITIVE_INFINITY);
+  entities.sort((left, right) => {
+    const byKind = Number(isLigand(left)) - Number(isLigand(right));
+    if (byKind !== 0) return byKind;
+    return compareChainRank(entityRank(left), entityRank(right));
+  });
 
   // 🔴 THE BONDS A JOB DECLARES, WHICH THREE OF AlphaFold 3's OWN FOURTEEN
   // EXAMPLES CARRY. `bondedAtomPairs` names each end as
@@ -797,10 +845,10 @@ export function jobFromJson(text) {
       return { asym, residue, atom: String(atom) };  // asym only sorts ligands
     };
     const from = end(pair[0], "from"), to = end(pair[1], "to");
-    // Metal coordination entries are not covalent bonds (folding_input.py covalent_bond_pairs):
-    // exclude them from covalent bond rows so they do not strip leaving atoms or add covalent edges.
-    if (bondTypes !== null && bondTypes[index] === "metalc") continue;
-    bonds.push({ from, to });
+    // Preserve coordination bonds ("metalc") alongside covalent bonds so each model family applies its own rule:
+    // covalent bond matrices / leaving-atom removal exclude metalc, while RoseTTAFold3 atomizes metal-bonded residues.
+    const bondType = bondTypes !== null ? bondTypes[index] : "covale";
+    bonds.push({ from, to, ...(bondType === "metalc" ? { type: "metalc" } : {}) });
   }
   // 🔴 A POLYMER-TO-POLYMER BOND IS EACH MODEL'S OWN RULE, AND SAYING SO IS THE POINT. AlphaFold 3 extracts token
   // bonds only where one side is a ligand (`get_polymer_ligand_and_ligand_ligand_bonds`), so a disulfide between two
@@ -810,10 +858,11 @@ export function jobFromJson(text) {
   const ligandAsyms = new Set([...asymOfId.entries()]
     .filter(([, asym]) => asym >= polymerChains).map(([, asym]) => asym));
   const reaching = bonds;
-  const polymerPolymer = bonds.filter((bond) =>
+  const covalentBonds = bonds.filter((bond) => bond.type !== "metalc");
+  const polymerPolymer = covalentBonds.filter((bond) =>
     !ligandAsyms.has(bond.from.asym) && !ligandAsyms.has(bond.to.asym)).length;
   if (polymerPolymer > 0) {
-    notes.push(`${polymerPolymer} of ${bonds.length} bonded pairs join two polymer residues:`
+    notes.push(`${polymerPolymer} of ${covalentBonds.length} bonded pairs join two polymer residues:`
       + " Boltz-2, IntelliFold-2 and ESMFold2 read them, Protenix and OpenDDE where the residues are not adjacent,"
       + " and the other models do not (as their own featurisers)");
   }
@@ -903,7 +952,8 @@ export function jobFromJson(text) {
     const side = (end) => `${letterOf.get(end.asym) ?? "?"}${end.residue}`
       + (end.atom === undefined || end.atom === "" ? "" : `:${end.atom}`);
     entities.push({ type: "bond", value: `${side(bond.from)} - ${side(bond.to)}`,
-                    copies: 1, modifications: [] });
+                    copies: 1, modifications: [],
+                    ...(bond.type === "metalc" ? { bondType: "metalc" } : {}) });
   }
   // 🔴 THE CONSTRAINTS BECOME ROWS TOO, for the same reasons a bond does, with the page's letters. af3-any-model's
   // `constraints` (folding_input.py _parse_constraint): a pocket or a contact, each with a positive maxDistance;
