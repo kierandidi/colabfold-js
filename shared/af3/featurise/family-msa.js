@@ -397,7 +397,7 @@ export function applyRf3Msa(b, sequences, kinds, paired, unpaired) {
     if (kind !== "protein" && kind !== "rna") return;
     const pp = paired[c] ?? "", up = unpaired[c] ?? "";
     if (fastaRecords(pp).length < 2 && fastaRecords(up).length < 2) return;
-    const key = `${sequence}\u0000${pp}\u0000${up}`;
+    const key = `${kind}\u0000${sequence}\u0000${pp}\u0000${up}`;
     let at = keys.indexOf(key);
     if (at < 0) { keys.push(key); entities.push(rf3EntityMsa(pp, up, sequence, kind === "rna")); at = keys.length - 1; }
     chainEntity.set(c, at);

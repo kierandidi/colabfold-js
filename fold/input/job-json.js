@@ -749,8 +749,34 @@ export function jobFromJson(text) {
     if ((entity.ids ?? []).length === 0) ligandAt += entity.copies;
   }
 
+  const rawPairs = job.bondedAtomPairs ?? [];
+  if (!Array.isArray(rawPairs)) refuse("bondedAtomPairs must be a list");
+  const ALLOWED_BOND_TYPES = new Set(["covale", "metalc"]);
+  const ALLOWED_BOND_ORDERS = new Set(["?", ".", "sing", "doub", "trip", "quad", "arom", "delo", "pi", "poly"]);
+  let bondTypes = null;
+  if (job.bondedAtomTypes !== undefined && job.bondedAtomTypes !== null) {
+    if (!Array.isArray(job.bondedAtomTypes) || job.bondedAtomTypes.length !== rawPairs.length) {
+      refuse("bondedAtomTypes must match bondedAtomPairs");
+    }
+    for (const value of job.bondedAtomTypes) {
+      if (typeof value !== "string" || !ALLOWED_BOND_TYPES.has(value)) {
+        refuse(`unsupported bondedAtomTypes value "${value}" (expected covale or metalc)`);
+      }
+    }
+    bondTypes = job.bondedAtomTypes;
+  }
+  if (job.bondedAtomOrders !== undefined && job.bondedAtomOrders !== null) {
+    if (!Array.isArray(job.bondedAtomOrders) || job.bondedAtomOrders.length !== rawPairs.length) {
+      refuse("bondedAtomOrders must match bondedAtomPairs");
+    }
+    for (const value of job.bondedAtomOrders) {
+      if (typeof value !== "string" || !ALLOWED_BOND_ORDERS.has(value.toLowerCase())) {
+        refuse(`unsupported bondedAtomOrders value "${value}"`);
+      }
+    }
+  }
   const bonds = [];
-  for (const [index, pair] of (job.bondedAtomPairs ?? []).entries()) {
+  for (const [index, pair] of rawPairs.entries()) {
     const where = `bondedAtomPairs[${index}]`;
     if (!Array.isArray(pair) || pair.length !== 2) {
       refuse(`${where}: a bond is two atoms`);
@@ -770,7 +796,11 @@ export function jobFromJson(text) {
       }
       return { asym, residue, atom: String(atom) };  // asym only sorts ligands
     };
-    bonds.push({ from: end(pair[0], "from"), to: end(pair[1], "to") });
+    const from = end(pair[0], "from"), to = end(pair[1], "to");
+    // Metal coordination entries are not covalent bonds (folding_input.py covalent_bond_pairs):
+    // exclude them from covalent bond rows so they do not strip leaving atoms or add covalent edges.
+    if (bondTypes !== null && bondTypes[index] === "metalc") continue;
+    bonds.push({ from, to });
   }
   // 🔴 A POLYMER-TO-POLYMER BOND IS EACH MODEL'S OWN RULE, AND SAYING SO IS THE POINT. AlphaFold 3 extracts token
   // bonds only where one side is a ligand (`get_polymer_ligand_and_ligand_ligand_bonds`), so a disulfide between two
@@ -954,6 +984,39 @@ export function jobFromJson(text) {
         + ` crosslinked (${dropped.join(", ")})`);
     }
   }
+  // Optional modelResidueNumbering (af3_export.h residueNumbers): per-polymer-chain strictly increasing
+  // integers in 1..99999 keyed by 1-based asym index so relative-position features preserve crop gaps.
+  let modelResidueNumbers;
+  if (job.modelResidueNumbering !== undefined && job.modelResidueNumbering !== null) {
+    if (typeof job.modelResidueNumbering !== "object" || Array.isArray(job.modelResidueNumbering)) {
+      refuse("modelResidueNumbering must map chain IDs to residue numbers");
+    }
+    const byAsym = {};
+    let asym = 0;
+    for (const entity of entities) {
+      if (entity.type !== "protein" && entity.type !== "rna" && entity.type !== "dna") continue;
+      const ids = entity.ids ?? [];
+      for (let c = 0; c < entity.copies; c += 1) {
+        asym += 1;
+        const chainId = ids[c];
+        if (chainId === undefined || !(chainId in job.modelResidueNumbering)) continue;
+        const values = job.modelResidueNumbering[chainId];
+        if (!Array.isArray(values) || values.length !== entity.value.length) {
+          refuse(`modelResidueNumbering length differs from sequence for ${chainId}`);
+        }
+        const numbers = [];
+        for (const value of values) {
+          if (!Number.isInteger(value)) refuse("modelResidueNumbering must contain integers");
+          if (value < 1 || value > 99999 || (numbers.length > 0 && value <= numbers[numbers.length - 1])) {
+            refuse("modelResidueNumbering must contain increasing integers in 1..99999");
+          }
+          numbers.push(value);
+        }
+        byAsym[asym] = numbers;
+      }
+    }
+    if (Object.keys(byAsym).length > 0) modelResidueNumbers = byAsym;
+  }
   // ...and the letters go no further - as an ADDRESS. A bond, contact or crosslink above names its chains by page
   // position; the file's ids survive only as `chainIds`, which name the output's chains as AlphaFold 3 names them
   // (expandEntities' chainIds, colabfold-cpp job.h chainIdsByAsym: FoldBench pairs chains by id).
@@ -964,5 +1027,6 @@ export function jobFromJson(text) {
   return { name: typeof job.name === "string" ? job.name : undefined,
            seed, entities, dialect, singleSequence: state.singleSequence, notes,
            ...(alignments === undefined ? {} : { alignments }),
+           ...(modelResidueNumbers === undefined ? {} : { modelResidueNumbers }),
            ...(typeof job.userCCD === "string" && job.userCCD.trim() !== "" ? { userCcd: job.userCCD } : {}) };
 }

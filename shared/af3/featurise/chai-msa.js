@@ -15,6 +15,7 @@
 import { chaiA3mTable, chaiFasta, chaiJoin, chaiParse, chaiServerTable, chaiSourceInt, chaiSplitMerged }
   from "./chai-pool.js";
 import { perChainTexts } from "./family-msa.js";
+import { CHAI_ESM_LETTERS } from "./esm2-input.js";
 
 const PROTEIN = "ARNDCQEGHILKMFPSTWYV";
 const GAP = 21, UNK = 20;
@@ -84,7 +85,7 @@ export function chaiTables(alignment, chains, coversNucleic) {
  * @param coversNucleic the alignment's columns span every polymer chain, not the protein ones alone
  * @returns false, the batch untouched, where no chain has a row but its own query: the caller's no-alignment path
  */
-export function applyChaiMsa(batch, chains, tables, coversNucleic) {
+export function applyChaiMsa(batch, chains, tables, coversNucleic, modifications = []) {
   const { tokens } = batch;
   const RESTYPES = batch.profile.length / tokens;
   const keyIds = new Map();
@@ -104,9 +105,20 @@ export function applyChaiMsa(batch, chains, tables, coversNucleic) {
       const query = chaiTokenise(chain.sequence).tokens.join(",");
       if (rows.some((row) => row.tokens.join(",") !== query)) any = true;
     } else {
-      // chai's single-sequence context: the sequence string (one letter a residue, modified or not) through the
-      // PROTEIN a3m tokeniser - a DNA A/C/G/T reads ALA/CYS/GLY/THR - as the query row, the query's database
-      rows = [chaiTokenise(chain.sequence)];
+      // chai's single-sequence context: the sequence string (one letter a residue, with modified protein residues
+      // mapped through CHAI_ESM_LETTERS) through the PROTEIN a3m tokeniser - a DNA A/C/G/T reads ALA/CYS/GLY/THR -
+      // as the query row, the query's database
+      let seq = chain.sequence;
+      if (chain.kind === "protein" && modifications.length > 0) {
+        const chars = [...seq];
+        for (const mod of modifications) {
+          if (mod.chain === c && mod.position >= 1 && mod.position <= chars.length) {
+            chars[mod.position - 1] = CHAI_ESM_LETTERS[mod.code] ?? "X";
+          }
+        }
+        seq = chars.join("");
+      }
+      rows = [chaiTokenise(seq)];
       parsed = [{ seq: "", source: "query", key: "" }];
     }
     const depth = rows.length, n = depth * width;

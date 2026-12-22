@@ -306,8 +306,19 @@ export function templateEmbedding(input, weights, dialect) {
       return true;
     };
     const oneHot = new Float32Array(tokens * RESTYPES);
+    const coveredChains = template && dialect?.templateUncoveredChainGap !== true && input.asymId !== undefined
+      ? new Set() : null;
+    if (coveredChains !== null) {
+      for (let token = 0; token < tokens; token += 1) {
+        if (template.aatype[token] !== 21) coveredChains.add(input.asymId[token]);
+      }
+    }
     for (let token = 0; token < tokens; token += 1) {
-      const code = template ? (gapWhereNoAtoms && uncovered(token) ? 21 : template.aatype[token]) : emptyCode;
+      const code = template
+        ? (coveredChains !== null && !coveredChains.has(input.asymId[token])
+          ? 0
+          : (gapWhereNoAtoms && uncovered(token) ? 21 : template.aatype[token]))
+        : emptyCode;
       if (code >= 0 && code < RESTYPES) oneHot[token * RESTYPES + code] = 1;
     }
     const row = linear(oneHot, tokens, RESTYPES, CHANNELS,

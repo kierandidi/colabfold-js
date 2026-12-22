@@ -99,23 +99,83 @@ export function loopOf(text, prefix) {
   let fields = [];   // (the row so far: it may run over several lines)
   let inHeader = false;
   let inBody = false;
+  let sawLoop = false;
+  let lastColumn = null;
+  let inText = false;
+  let textLines = [];
   for (const line of lines) {
+    if (inText) {
+      if (line.startsWith(";")) {
+        inText = false;
+        const value = textLines.join("\n");
+        textLines = [];
+        if (inHeader) {
+          if (!sawLoop && lastColumn !== null && !single.has(lastColumn)) {
+            single.set(lastColumn, value);
+            lastColumn = null;
+          } else if (single.size === 0) {
+            fields.push(value);
+            inBody = true;
+            if (fields.length > columns.length) break;
+            if (fields.length === columns.length) { rows.push(fields); fields = []; }
+          }
+        }
+      } else {
+        textLines.push(line);
+      }
+      continue;
+    }
+    if (line.startsWith(";")) {
+      inText = true;
+      textLines = [line.slice(1)];
+      continue;
+    }
     const trimmed = line.trim();
+    if (trimmed === "" || trimmed[0] === "#") continue;
+    const keyword = trimmed.slice(0, 5).toUpperCase();
     if (trimmed.startsWith(`${prefix}.`)) {
       if (inBody) break;              // a second loop with the same prefix
-      const [item, ...value] = trimmed.slice(prefix.length + 1).split(/\s+/);
+      const tokens = cifFields(trimmed.slice(prefix.length + 1));
+      const item = tokens[0];
+      if (lastColumn !== null) sawLoop = true;
       columns.push(item);
-      if (value.length > 0 && value[0][0] !== "#") single.set(item, value.join(" "));
+      const values = [];
+      for (let k = 1; k < tokens.length; k += 1) {
+        if (tokens[k][0] === "#") break;
+        values.push(tokens[k]);
+      }
+      if (values.length > 0) {
+        single.set(item, values.length === 1 ? stripQuotes(values[0]) : values.map(stripQuotes).join(" "));
+        lastColumn = null;
+      } else {
+        lastColumn = item;
+      }
       inHeader = true;
       continue;
     }
-    if (!inHeader || trimmed === "" || trimmed[0] === "#") continue;
-    const keyword = trimmed.slice(0, 5).toUpperCase();
+    if (!inHeader) {
+      if (keyword === "LOOP_") sawLoop = true;
+      else if (trimmed[0] === "_" || keyword === "DATA_") sawLoop = false;
+      continue;
+    }
     if (keyword === "LOOP_") {
-      if (inBody) break;
+      if (inBody || single.size > 0) break;
+      sawLoop = true;
       continue;
     }
     if (trimmed[0] === "_" || keyword === "DATA_") break;
+    if (!sawLoop && lastColumn !== null && !single.has(lastColumn)) {
+      const values = [];
+      for (const field of cifFields(trimmed)) {
+        if (field[0] === "#") break;
+        values.push(field);
+      }
+      if (values.length > 0) {
+        single.set(lastColumn, values.length === 1 ? stripQuotes(values[0]) : values.map(stripQuotes).join(" "));
+        lastColumn = null;
+      }
+      continue;
+    }
     if (single.size > 0) continue;
     for (const field of cifFields(trimmed)) {
       if (field[0] === "#") break;
@@ -129,23 +189,62 @@ export function loopOf(text, prefix) {
     throw new Error(`${prefix} row ${rows.length + 1} does not have one value for each of the ${columns.length} columns`);
   }
   if (rows.length === 0 && single.size > 0) {
-    rows.push(columns.map((item) => stripQuotes(single.get(item) ?? "")));
+    rows.push(columns.map((item) => single.get(item) ?? ""));
   }
   return { columns, rows };
 }
 
+function splitCifBlocks(text) {
+  const blocks = [];
+  let current = null;
+  let inText = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (inText) {
+      if (current !== null) current.push(line);
+      if (line.startsWith(";")) inText = false;
+      continue;
+    }
+    if (line.startsWith(";")) {
+      inText = true;
+      if (current !== null) current.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed[0] === "#") {
+      if (current !== null) current.push(line);
+      continue;
+    }
+    if (/^data_/i.test(trimmed)) {
+      if (current !== null) blocks.push(current.join("\n"));
+      current = [line];
+      continue;
+    }
+    if (current !== null) current.push(line);
+  }
+  if (current !== null) blocks.push(current.join("\n"));
+  return blocks;
+}
+
 /**
- * Parse one component's mmCIF into the fields AF3's featuriser needs.
+ * Map of upper-cased `_chem_comp.id` -> mmCIF block text for a job's `userCCD`.
  *
- * 🔴 HYDROGENS ARE DROPPED. AF3 tokenises a ligand one token per HEAVY atom -
- * a six-token glycerol, not fourteen - and its reference arrays carry no
- * hydrogens at all. Keeping them produces a batch of the wrong length whose
- * every downstream shape is still self-consistent.
- *
- * @returns {{code: string, atoms: {name: string, element: number, charge: number,
- *            x: number, y: number, z: number}[],
- *           bonds: {from: number, to: number, order: number}[]}}
+ * @param {string | undefined | null} text
+ * @returns {Map<string, string>}
  */
+export function userCcdMap(text) {
+  const map = new Map();
+  if (typeof text !== "string" || text.trim() === "") return map;
+  for (const block of splitCifBlocks(text)) {
+    const comp = loopOf(block, "_chem_comp");
+    const col = comp.columns.indexOf("id");
+    const code = col >= 0 ? comp.rows[0]?.[col] : undefined;
+    if (code !== undefined && code !== "" && code !== "?" && code !== ".") {
+      map.set(code.toUpperCase(), block);
+    }
+  }
+  return map;
+}
+
 /**
  * The components a job's `userCCD` defines (each `data_` block one, named by its
  * `_chem_comp.id`, as parseCcdComponent reads it), upper-cased - the codes AlphaFold 3
@@ -155,14 +254,17 @@ export function loopOf(text, prefix) {
  * @returns {string[]}
  */
 export function userCcdCodes(text) {
-  return text.split(/^(?=data_)/m).filter((b) => b.trim().startsWith("data_"))
-    .map((block) => block.match(/_chem_comp\.id\s+(\S+)/)?.[1]?.replace(/['"]/g, ""))
-    .filter((code) => code !== undefined).map((code) => code.toUpperCase());
+  return [...userCcdMap(text).keys()];
 }
 
 export function parseCcdComponent(text) {
-  const code = text.match(/_chem_comp\.id\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  if (code === undefined) throw new Error("this mmCIF has no _chem_comp.id");
+  const compLoop = loopOf(text, "_chem_comp");
+  const compAt = (name) => {
+    const index = compLoop.columns.indexOf(name);
+    return index < 0 ? undefined : compLoop.rows[0]?.[index];
+  };
+  const code = compAt("id");
+  if (code === undefined || code === "") throw new Error("this mmCIF has no _chem_comp.id");
 
   const atomLoop = loopOf(text, "_chem_comp_atom");
   const at = (row, name) => {
@@ -265,16 +367,16 @@ export function parseCcdComponent(text) {
   // component and takes its restype from `mon_nstd_parent_comp_id`, so a modification on a
   // position whose letter is another residue still reads as its own parent - AlphaFold 3's own
   // modified_rna example puts 2'-O-methylguanosine on a C, and its tokens are G's.
-  const named = text.match(/_chem_comp\.mon_nstd_parent_comp_id\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  const parent = named === undefined || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
+  const named = compAt("mon_nstd_parent_comp_id");
+  const parent = named === undefined || named === "" || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
   // 🔴 A GLYCAN IS WHAT THE DICTIONARY'S TYPE SAYS IT IS: AF3's chemical_component_sets_gen.py calls a component a
   // glycan when `_chem_comp.type` has the word "saccharide" in it ("D-saccharide, beta linking"), and drops such a
   // ligand residue's O1 unless O1 is itself bonded (glycanO1Leaving). The value is usually QUOTED, with a comma in it.
-  const type = text.match(/_chem_comp\.type\s+(?:"([^"]*)"|'([^']*)'|(\S+))/);
-  const glycan = type !== null && /\bsaccharide\b/.test((type[1] ?? type[2] ?? type[3]).toLowerCase());
+  const fullType = compAt("type") ?? "";
+  const glycan = /\bsaccharide\b/.test(fullType.toLowerCase());
   // (its one-letter code, which IntelliFold reads through the PROTEIN table whatever the chain: modifiedProteinLetter)
-  const letter = text.match(/_chem_comp\.one_letter_code\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  const oneLetter = letter === undefined || letter === "?" || letter === "." ? null : letter.toUpperCase();
+  const letter = compAt("one_letter_code");
+  const oneLetter = letter === undefined || letter === "" || letter === "?" || letter === "." ? null : letter.toUpperCase();
   // (the whole bond graph, HYDROGENS INCLUDED, for rf3's charge on an atom a declared bond forms on: atomworks counts
   // the bonds it still has, a hydrogen's among them - declaredBondCharge in featurise)
   const graph = {
@@ -286,7 +388,7 @@ export function parseCcdComponent(text) {
   };
   // (its _chem_comp.type as cifValue reads it - the first word, unquoted, upper-cased - for the Protenix family's
   // restype: ccdRestype in featurise.js)
-  const typeWord = text.match(/_chem_comp\.type\s+(\S+)/)?.[1]?.replace(/['"]/g, "").toUpperCase() ?? "";
+  const typeWord = fullType.split(/\s+/)[0]?.toUpperCase() ?? "";
   const ccdType = typeWord === "?" || typeWord === "." ? "" : typeWord;
   return { code, atoms, bonds, parent, glycan, oneLetter, graph, type: ccdType };
 }
@@ -309,6 +411,7 @@ export function ligandChain(components) {
   for (const component of components) {
     const from = atoms.length;
     residues.push({ code: component.code, from, count: component.atoms.length, glycan: component.glycan === true,
+                    userCcd: component.userCcd === true,
                     graph: component.graph, type: component.type ?? "", oneLetter: component.oneLetter ?? null });
     atoms.push(...component.atoms);
     for (const bond of component.bonds) bonds.push({ ...bond, from: bond.from + from, to: bond.to + from });
@@ -360,6 +463,7 @@ export function polymerResidue(component, isTerminal, terminalAtom = "OXT") {
     parent: component.parent ?? null,
     oneLetter: component.oneLetter ?? null,
     type: component.type ?? "",
+    ...(component.userCcd === true ? { userCcd: true } : {}),
     graph: component.graph,
     // 🔴 EACH KEPT ATOM REMEMBERS ITS INDEX IN THE COMPONENT, because a
     // one-token modified residue is laid out by that index and NOT compacted.

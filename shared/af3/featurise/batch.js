@@ -54,6 +54,38 @@ export function canonicallyNamedLigand(component) {
   return { ...component, atoms: component.atoms.map((atom) => (atom.element === 1 ? atom : { ...atom, name: names[k++] })) };
 }
 
+/**
+ * Remap declared bond endpoints targeting SMILES ligands from original parse
+ * atom names (e.g. C1, O2) to canonical-rank names before `canonicallyNamedLigand`
+ * renames the ligand atoms.
+ */
+export function remapCanonicalBonds(bonds, ligands, polymerCount) {
+  if (!Array.isArray(bonds) || bonds.length === 0 || !Array.isArray(ligands)) return bonds;
+  const renameByAsym = new Map();
+  ligands.forEach((ligand, index) => {
+    const names = ligand?.canonicalNames;
+    if (!Array.isArray(names)) return;
+    const map = new Map();
+    let k = 0;
+    for (const atom of ligand.atoms) {
+      if (atom.element === 1) continue;
+      if (k < names.length) map.set(atom.name, names[k]);
+      k += 1;
+    }
+    renameByAsym.set(polymerCount + index, map);
+  });
+  if (renameByAsym.size === 0) return bonds;
+  const remapEnd = (end) => {
+    const map = renameByAsym.get(end.asym);
+    if (map === undefined || end.atom === undefined || !map.has(end.atom)) return end;
+    return { ...end, atom: map.get(end.atom) };
+  };
+  return bonds.map((bond) => {
+    const from = remapEnd(bond.from), to = remapEnd(bond.to);
+    return from === bond.from && to === bond.to ? bond : { ...bond, from, to };
+  });
+}
+
 export function af3BatchFromA3m(sequence, alignment, options = {}) {
   // 🔴 OpenBind-0 (OpenFold3 v0.5.0) REFUSES a job whose own paired alignments are not one row-aligned block: each
   // distinct protein sequence's paired file is cut at 8,191 rows and all must then be one depth (create_paired_from_
@@ -93,6 +125,10 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       chainOfColumn: sequence.split(":").flatMap((chain, index) => (options.msaColumnKinds !== undefined
         || (options.chainKinds?.[index] ?? "protein") === "protein" ? Array(chain.length).fill(index) : [])),
     });
+  const polymerCount = sequence.split(":").filter((chain) => chain !== "").length;
+  const bonds = options.canonicalSmilesNames === true && options.ligands !== undefined
+    ? remapCanonicalBonds(options.bonds, options.ligands, polymerCount)
+    : options.bonds;
   const batch = featuriseProtein(sequence, {
     // (boltz2, intellifold2: a SMILES ligand's atoms named element + RDKit canonical rank - canon-rank.js)
     ...(options.ligands === undefined ? {} : { ligands: options.canonicalSmilesNames === true
@@ -101,13 +137,15 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     // unless a bond names its CB or CG, which an X may lack; colabfold-cpp af02576)
     ...(options.modifications === undefined ? {} : { modifications: options.modifications.filter((mod) => !(
       mod.code === "UNK" && sequence.split(":").filter((chain) => chain !== "")[mod.chain]?.[mod.position - 1] === "X"
-      && !(options.bonds ?? []).some((bond) => [bond.from, bond.to].some((end) =>
+      && !(bonds ?? []).some((bond) => [bond.from, bond.to].some((end) =>
         end.asym === mod.chain && end.residue === mod.position && (end.atom === "CB" || end.atom === "CG"))))) }),
     // 🔴 THE BONDS A JOB DECLARED. `bondedAtomPairs` in AlphaFold 3's format;
     // a key absent from this literal is a key thrown away, which is the note
     // three lines up and the bug that lost `modifications` on the ESMFold2
     // path. See featurise.js's `tokenOfEndpoint`.
-    ...(options.bonds === undefined ? {} : { bonds: options.bonds }),
+    ...(bonds === undefined ? {} : { bonds }),
+    ...(options.modelResidueNumbers === undefined ? {} : { modelResidueNumbers: options.modelResidueNumbers }),
+    ...(options.chainIds === undefined ? {} : { chainIds: options.chainIds }),
     // (the page: refuse a one-token modified residue wider than a token, rather than drop its atoms)
     ...(options.refuseDroppedAtoms === true ? { refuseDroppedAtoms: true } : {}),
     ...(options.symmetriseBonds === undefined
@@ -226,7 +264,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     const coversNucleic = options.msaColumnKinds?.some((kind) => kind !== "protein") === true;
     const chains = sequence.split(":").map((one, index) => ({ sequence: one, kind: options.chainKinds?.[index] ?? "protein" }));
     const present = alignment !== null && alignment !== undefined;
-    if (!present || !applyChaiMsa(batch, chains, chaiTables(alignment, chains, coversNucleic), coversNucleic)) {
+    if (!present || !applyChaiMsa(batch, chains, chaiTables(alignment, chains, coversNucleic), coversNucleic, options.modifications ?? [])) {
       batch.msaMask.fill(0); batch.profile.fill(0); batch.deletionMean.fill(0);
     }
   }
@@ -250,6 +288,16 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       const msas = sequences.map((_, c) => (kinds[c] === "protein" && (texts.unpaired[c] || texts.paired[c])
         ? boltzChainMsa(texts.paired[c], texts.unpaired[c], if2 ? 16384 : 8192) : []));
       applyBoltzMsa(batch, msas, if2);
+    }
+  }
+  // OpenDDE's make_dummy_feature copies the final restype into both the query and profile, including ligands,
+  // when folding without an alignment (af3_export.h:1222).
+  if (options.openddeSingleSeq === true && (alignment === null || alignment === undefined)) {
+    const restypes = batch.profile.length / batch.tokens;
+    for (let t = 0; t < batch.tokens; t += 1) {
+      batch.msa[t] = batch.aatype[t];
+      batch.profile.fill(0, t * restypes, (t + 1) * restypes);
+      batch.profile[t * restypes + batch.aatype[t]] = 1;
     }
   }
   // 🔴 THE JOB'S POCKET AND CONTACT CONSTRAINTS, built on the finished batch as the family's own featuriser builds them,
@@ -276,6 +324,16 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     for (let token = 0; token < batch.tokens; token += 1) {
       if (!batch.isDna[token]) continue;
       for (let row = 0; row < depth; row += 1) if (batch.msa[row * batch.tokens + token] === 30) batch.msa[row * batch.tokens + token] = 31;
+    }
+  }
+  // Apply modelResidueNumbers after MSA/constraints (which index sequence positions 1..L) so relative position encoding
+  // sees crop gaps while alignment columns stay aligned with residues (af3_export.h:557, 1271).
+  if (options.modelResidueNumbers !== undefined && options.modelResidueNumbers !== null) {
+    const asyms = batch.outputAsymId ?? batch.asymId;
+    for (let t = 0; t < batch.tokens; t += 1) {
+      const nums = options.modelResidueNumbers instanceof Map
+        ? options.modelResidueNumbers.get(asyms[t]) : options.modelResidueNumbers[asyms[t]];
+      if (nums !== undefined) batch.residueIndex[t] = nums[batch.residueIndex[t] - 1];
     }
   }
   // 🔴 HOW MANY ROWS A TRUNK PASS READS (AF3's num_msa), drawn afresh each pass from the pool above by the trunk

@@ -32,7 +32,7 @@
  * biases make its response to a zero state non-zero. `lmZeroTokens` is the list
  * of tokens that need that constant instead of a tower output.
  */
-import { canonicallyNamedLigand } from "../af3/featurise/batch.js";
+import { canonicallyNamedLigand, remapCanonicalBonds } from "../af3/featurise/batch.js";
 import { featuriseProtein } from "../af3/featurise/featurise.js";
 
 /** ESM-C's alphabet, which is what the language model is tokenised in. */
@@ -125,10 +125,15 @@ const MOL_TYPE_OF_KIND = { protein: MOL_PROTEIN, dna: MOL_DNA, rna: MOL_RNA };
  */
 export function featuriseForEsmfold2(input, options = {}) {
   const request = typeof input === "string" ? { sequence: input } : input;
+  const polymerCount = request.sequence.split(":").filter((chain) => chain !== "").length;
+  const bonds = request.ligands !== undefined
+    ? remapCanonicalBonds(request.bonds, request.ligands, polymerCount)
+    : request.bonds;
   const batch = featuriseProtein(request.sequence, {
     ...request,
     // a SMILES ligand's atoms named element + RDKit canonical rank, as esm's tokenize_ligand_smiles names them
     ...(request.ligands === undefined ? {} : { ligands: request.ligands.map(canonicallyNamedLigand) }),
+    ...(bonds === undefined ? {} : { bonds }),
     // 🔴 NO OXT AND NO OP3. See the note at the top; measured, this is what
     // takes ubiquitin's first 40 residues from 312 atoms to the 311 the model
     // was handed.
@@ -197,46 +202,6 @@ export function featuriseForEsmfold2(input, options = {}) {
   const refSpaceUid = new Int32Array(atoms);
   const atomToToken = new Int32Array(atoms);
   const mask = new Float32Array(atoms);
-  // 🔴 THE RAGGED-TO-DENSE MAP IS RECORDED HERE OR IT IS RE-DERIVED LATER. AF3's
-  // `toPdb` writes a DENSE batch, so a structure this model predicts has to go
-  // back through this permutation to be written - and re-deriving it at the far
-  // end means a second copy of the packing rule, which is exactly the kind of
-  // thing that agrees for a monomer and not for a ligand.
-  const denseSlot = new Int32Array(atoms).fill(-1);
-  let at = 0;
-  for (let token = 0; token < tokens; token += 1) {
-    for (let slot = 0; slot < dense; slot += 1) {
-      const from = token * dense + slot;
-      if (batch.refMask[from] === 0) continue;
-      // 🔴 AN UNKNOWN NUCLEOTIDE'S BACKBONE SITS AT THE ORIGIN: `esm`'s tokenize_nucleotide gives it its backbone atoms
-      // with `ref_pos = _ZERO_POS` ("No idealized positions for UNK"), and res_type 27 / 32 (below) - where AF3 builds its
-      // CCD backbone
-      const unknownNucleotide = batch.aatype[token] === 30 && (molType[token] === MOL_DNA || molType[token] === MOL_RNA);
-      refPos[at * 3] = unknownNucleotide ? 0 : batch.refPos[from * 3];
-      refPos[at * 3 + 1] = unknownNucleotide ? 0 : batch.refPos[from * 3 + 1];
-      refPos[at * 3 + 2] = unknownNucleotide ? 0 : batch.refPos[from * 3 + 2];
-      refCharge[at] = batch.refCharge[from];
-      refElement[at] = batch.refElement[from];
-      for (let i = 0; i < 4; i += 1) {
-        refAtomNameChars[at * 4 + i] = batch.refAtomNameChars[from * 4 + i];
-      }
-      // 🔴 THE SPACE ID IS A ROTARY FREQUENCY HERE, NOT A LABEL.
-      // `ref_space_uid` drives ten of the sixteen rope pairs, so a constant
-      // offset on it is a phase shift on every atom rather than a renaming -
-      // which is why it is checked against the dump rather than assumed to be
-      // free. AF3 counts these from zero, and so does this model.
-      refSpaceUid[at] = batch.refSpaceUid[from];
-      atomToToken[at] = token;
-      denseSlot[at] = from;
-      mask[at] = 1;
-      at += 1;
-    }
-  }
-
-  // ---- the alphabets.
-  const aatype = new Float32Array(tokens * AATYPE_CLASSES);
-  const residueType = new Int32Array(tokens);
-  const inputIds = new Int32Array(tokens);
   // 🔴 AN ATOMISED RESIDUE IS UNKNOWN TO ESMFold2, NOT ITS PARENT. AF3 gives
   // every one of a modified residue's atom tokens the PARENT restype - a
   // phosphoserine's ten all say SER - and this passed that straight through, so
@@ -264,6 +229,48 @@ export function featuriseForEsmfold2(input, options = {}) {
       atomisedResidue[token] = 1;
     }
   }
+
+  // 🔴 THE RAGGED-TO-DENSE MAP IS RECORDED HERE OR IT IS RE-DERIVED LATER. AF3's
+  // `toPdb` writes a DENSE batch, so a structure this model predicts has to go
+  // back through this permutation to be written - and re-deriving it at the far
+  // end means a second copy of the packing rule, which is exactly the kind of
+  // thing that agrees for a monomer and not for a ligand.
+  const denseSlot = new Int32Array(atoms).fill(-1);
+  let at = 0;
+  for (let token = 0; token < tokens; token += 1) {
+    for (let slot = 0; slot < dense; slot += 1) {
+      const from = token * dense + slot;
+      if (batch.refMask[from] === 0) continue;
+      // 🔴 AN UNKNOWN NUCLEOTIDE'S BACKBONE SITS AT THE ORIGIN: `esm`'s tokenize_nucleotide gives it its backbone atoms
+      // with `ref_pos = _ZERO_POS` ("No idealized positions for UNK"), and res_type 27 / 32 (below) - where AF3 builds its
+      // CCD backbone. An atomised modified nucleotide keeps its own CCD/userCCD coordinates.
+      const unknownNucleotide = !atomisedResidue[token] && batch.aatype[token] === 30
+        && (molType[token] === MOL_DNA || molType[token] === MOL_RNA);
+      refPos[at * 3] = unknownNucleotide ? 0 : batch.refPos[from * 3];
+      refPos[at * 3 + 1] = unknownNucleotide ? 0 : batch.refPos[from * 3 + 1];
+      refPos[at * 3 + 2] = unknownNucleotide ? 0 : batch.refPos[from * 3 + 2];
+      refCharge[at] = batch.refCharge[from];
+      refElement[at] = batch.refElement[from];
+      for (let i = 0; i < 4; i += 1) {
+        refAtomNameChars[at * 4 + i] = batch.refAtomNameChars[from * 4 + i];
+      }
+      // 🔴 THE SPACE ID IS A ROTARY FREQUENCY HERE, NOT A LABEL.
+      // `ref_space_uid` drives ten of the sixteen rope pairs, so a constant
+      // offset on it is a phase shift on every atom rather than a renaming -
+      // which is why it is checked against the dump rather than assumed to be
+      // free. AF3 counts these from zero, and so does this model.
+      refSpaceUid[at] = batch.refSpaceUid[from];
+      atomToToken[at] = token;
+      denseSlot[at] = from;
+      mask[at] = 1;
+      at += 1;
+    }
+  }
+
+  // ---- the alphabets.
+  const aatype = new Float32Array(tokens * AATYPE_CLASSES);
+  const residueType = new Int32Array(tokens);
+  const inputIds = new Int32Array(tokens);
   for (let token = 0; token < tokens; token += 1) {
     // (AF3's unknown nucleotide, 30, is ESMFold2's RNA unknown 27 or DNA unknown 32 - its alphabet has both, where AF3
     // has one; a table over AF3's restype alone cannot say which, so the chain's kind does)
@@ -283,6 +290,17 @@ export function featuriseForEsmfold2(input, options = {}) {
     for (let i = 0; i < values.length; i += 1) out[i] = values[i] - 1;
     return out;
   };
+  const numberedResidues = (() => {
+    const byAsym = request.modelResidueNumbers;
+    if (byAsym === undefined || byAsym === null) return batch.residueIndex;
+    const out = Int32Array.from(batch.residueIndex);
+    const asyms = batch.outputAsymId ?? batch.asymId;
+    for (let t = 0; t < tokens; t += 1) {
+      const nums = byAsym instanceof Map ? byAsym.get(asyms[t]) : byAsym[asyms[t]];
+      if (nums !== undefined) out[t] = nums[batch.residueIndex[t] - 1];
+    }
+    return out;
+  })();
   return {
     tokens, atoms, liveAtoms: live, batch, dense, denseSlot,
     refPos, refCharge, refElement, refAtomNameChars, refSpaceUid, atomToToken, mask,
@@ -294,7 +312,7 @@ export function featuriseForEsmfold2(input, options = {}) {
     // `asym_id` is compared for EQUALITY, so an off-by-one that cancels in the
     // differences would still be right. They are converted anyway, because a
     // feature that means the same thing should look the same.
-    residueIndex: zeroBase(batch.residueIndex),
+    residueIndex: zeroBase(numberedResidues),
     tokenIndex: zeroBase(batch.tokenIndex),
     asymId: zeroBase(batch.asymId),
     entityId: zeroBase(batch.entityId),

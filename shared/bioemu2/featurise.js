@@ -36,7 +36,7 @@
  * conformer is an UNSEEDED ETKDG in the vendor, a random draw: here it is shared/chem's, each atom placed on its
  * SMILES atom.
  */
-import { loopOf, ELEMENT_SYMBOLS } from "../af3/featurise/ccd-component.js";
+import { loopOf, ELEMENT_SYMBOLS, userCcdMap } from "../af3/featurise/ccd-component.js";
 import { STANDARD_COMPONENTS } from "../af3/featurise/standard-components.js";
 import { CROSSLINKER_COMPONENTS, DIAZIRINE_ATOMS, NHS_ATOMS, crosslinker } from "../chem/crosslinkers.js";
 import { THREE_LETTER } from "../af3/structure/pdb.js";
@@ -108,6 +108,7 @@ export function ccdTemplate(text, code, removeLeaving = false) {
     if (removeLeaving && (get(row, "pdbx_leaving_atom_flag") ?? "N") === "Y") return false;
     return true;
   });
+  const singleAtom = keep.filter(Boolean).length === 1;
   const names = [];
   const element = [];
   const charge = [];
@@ -121,10 +122,16 @@ export function ccdTemplate(text, code, removeLeaving = false) {
     element.push(atomicNumber(get(row, "type_symbol") ?? "X"));
     const q = get(row, "charge");
     charge.push(q === undefined || q === "?" || q === "." ? 0 : Number(q));
-    const prefix = ideal ? "pdbx_model_Cartn_" : "model_Cartn_";
-    const point = ["x", "y", "z"].map((axis) => Number(get(row, `${prefix}${axis}${ideal ? "_ideal" : ""}`)));
-    if (!point.every(Number.isFinite)) throw new Error(`${code}: atom ${name} has no usable coordinates`);
-    xyz.push(point);
+    // One retained heavy atom has no internal geometry: centering gives [0, 0, 0]
+    // even when its authored CCD omits both ideal and model coordinates (bioemu2_features.h:112).
+    if (singleAtom) {
+      xyz.push([0, 0, 0]);
+    } else {
+      const prefix = ideal ? "pdbx_model_Cartn_" : "model_Cartn_";
+      const point = ["x", "y", "z"].map((axis) => Number(get(row, `${prefix}${axis}${ideal ? "_ideal" : ""}`)));
+      if (!point.every(Number.isFinite)) throw new Error(`${code}: atom ${name} has no usable coordinates`);
+      xyz.push(point);
+    }
   });
   const mean = [0, 1, 2].map((axis) => xyz.reduce((sum, p) => sum + p[axis], 0) / xyz.length);
   const coords = new Float32Array(xyz.length * 3);
@@ -173,15 +180,34 @@ function isLeavingAtomDonor(text, bondAtomNames) {
     || (names.has(row[b2]) && leaving.has(row[b1])));
 }
 
-function componentText(ccd, code) {
-  // (a crosslinker's bridge is built in, as on the AF3 path: XL-<name> is no CCD entry)
-  const text = STANDARD_COMPONENTS[code] ?? CROSSLINKER_COMPONENTS[code] ?? ccd?.(code);
+function componentText(ccd, code, userCcd = null) {
+  // userCCD overrides built-in standard and crosslinker components, then RCSB ccd lookup.
+  const text = userCcd?.get(code.toUpperCase()) ?? STANDARD_COMPONENTS[code] ?? CROSSLINKER_COMPONENTS[code] ?? ccd?.(code);
   if (text == null) throw new Error(`${code} is not in the CCD`);
   return text;
 }
 
+/** A generated alias for the same monatomic ion is still the same entity (bioemu2_features.py _ion_entity). */
+function ionEntity(code, aliases, resolveCcd) {
+  const parent = aliases?.[code];
+  if (parent === undefined || parent === null) return code;
+  const textA = resolveCcd(code), textB = resolveCcd(parent);
+  if (textA == null || textB == null) return code;
+  const loopA = loopOf(textA, "_chem_comp_atom"), loopB = loopOf(textB, "_chem_comp_atom");
+  if (loopA.rows.length !== 1 || loopB.rows.length !== 1) return code;
+  const get = (loop, field) => {
+    const col = loop.columns.indexOf(field);
+    return col < 0 ? undefined : loop.rows[0][col];
+  };
+  for (const field of ["atom_id", "type_symbol", "charge"]) {
+    const valA = get(loopA, field), valB = get(loopB, field);
+    if (valA === undefined || valA !== valB) return code;
+  }
+  return parent;
+}
+
 /** inference_input_structure_from_{protein,rna,dna}_sequence, with modifications. */
-function polymerResidues(ccd, kind, sequence, modifications) {
+function polymerResidues(ccd, kind, sequence, modifications, userCcd = null) {
   const hasMods = modifications.length > 0;
   const mods = new Map(modifications.map(({ code, position }) => [position, code]));
   const table = { protein: PROT, rna: RNA, dna: DNA }[kind];
@@ -193,19 +219,19 @@ function polymerResidues(ccd, kind, sequence, modifications) {
     let code = mods.get(position) ?? null;
     if (code === null && letter === unknownLetter) code = UNKNOWN_CCD[kind];
     if (code !== null && code !== UNKNOWN_CCD[kind]) {
-      const t = dropAtoms(ccdTemplate(componentText(ccd, code), code), ["OXT", "OP3"]);
+      const t = dropAtoms(ccdTemplate(componentText(ccd, code, userCcd), code), ["OXT", "OP3"]);
       out.push({ t, restype: UNK_PROT, perAtom: true, centre: null, label: code });
       continue;
     }
     if (kind === "protein") {
       const ccdCode = code !== null || THREE[letter] === undefined ? "ALA" : THREE[letter];
-      const t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode), ccdCode), ["OXT"]);
+      const t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode, userCcd), ccdCode), ["OXT"]);
       const restype = code === null ? (table[letter] ?? UNK_PROT) : UNK_PROT;
       out.push({ t, restype, perAtom: false, centre: "CA", label: restype === UNK_PROT ? "UNK" : ccdCode });
     } else {
       let ccdCode = kind === "rna" ? letter : `D${letter}`;
       if (code !== null) ccdCode = UNKNOWN_CCD[kind];
-      const t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode), ccdCode), ["OP3"]);
+      const t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode, userCcd), ccdCode), ["OP3"]);
       const unknown = code !== null || letter === "N";
       const restype = unknown ? table.N : table[letter];
       if (restype === undefined) throw new Error(`BioEmu2: ${letter} is not a ${kind.toUpperCase()} residue`);
@@ -221,8 +247,9 @@ function polymerResidues(ccd, kind, sequence, modifications) {
  * order of first appearance. A ligand with one CCD code and no declared bond is
  * a Ligand; one with several codes or any bond is a Branched entity.
  */
-function entitiesOf(job) {
+function entitiesOf(job, resolveCcd) {
   const bonded = new Set((job.bondedAtomPairs ?? []).flatMap((pair) => pair.map((end) => end[0])));
+  const aliases = job.residueTypeAliases ?? null;
   const entities = [];
   const index = new Map();
   for (const chain of job.chains) {
@@ -231,8 +258,9 @@ function entitiesOf(job) {
       .map((m) => [m.code, m.position]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
     if (["protein", "rna", "dna"].includes(chain.kind)) key = [chain.kind, chain.sequence, mods];
     else if (chain.smiles != null) key = ["smiles", chain.smiles, []];
-    else if (chain.ccdCodes.length === 1 && !bonded.has(chain.id)) key = ["ccd", chain.ccdCodes[0], []];
-    else key = ["branched", chain.ccdCodes, []];
+    else if (chain.ccdCodes.length === 1 && !bonded.has(chain.id)) {
+      key = ["ccd", ionEntity(chain.ccdCodes[0], aliases, resolveCcd), []];
+    } else key = ["branched", chain.ccdCodes, []];
     const text = JSON.stringify(key);
     if (!index.has(text)) { index.set(text, entities.length); entities.push({ key, chains: [] }); }
     entities[index.get(text)].chains.push(chain);
@@ -258,8 +286,11 @@ export function featuriseBioemu2(job, options = {}) {
   const { ccd, mode = "structure", contacts = null, smilesTemplates = {}, maxMsa = MAX_SEQS } = options;
   if (!(Number.isInteger(maxMsa) && maxMsa >= 1)) throw new Error(`BioEmu2 Max MSA ${maxMsa}: want a whole number of rows`);
   if (!(mode in METHOD)) throw new Error(`BioEmu2 mode ${mode}: want structure or equilibrium`);
+  const userCcd = typeof job.userCcd === "string" && job.userCcd.trim() !== "" ? userCcdMap(job.userCcd) : null;
+  const resolveCcd = (code) => userCcd?.get(code.toUpperCase()) ?? STANDARD_COMPONENTS[code] ?? CROSSLINKER_COMPONENTS[code] ?? ccd?.(code);
   const bonds = job.bondedAtomPairs ?? [];
   const atoms = { coords: [], element: [], charge: [], name: [], residue: [], token: [], mol: [], restype: [] };
+  const modelResidue = [];
   const tok = { asym: [], entity: [], sym: [], centre: [] };
   const bondIndex = [];
   const atomKeys = [];
@@ -270,19 +301,20 @@ export function featuriseBioemu2(job, options = {}) {
   let nTokens = 0;
   let nRes = 0;
   const chainOrder = [];
-  entitiesOf(job).forEach(({ key: [kind, payload, mods], chains }, entityId) => {
+  entitiesOf(job, resolveCcd).forEach(({ key: [kind, payload, mods], chains }, entityId) => {
     chains.forEach((chain, symId) => {
       chainOrder.push(chain);
       let residues;
       let mol;
       if (["protein", "rna", "dna"].includes(kind)) {
-        residues = polymerResidues(ccd, kind, payload, mods.map(([code, position]) => ({ code, position })));
+        residues = polymerResidues(ccd, kind, payload, mods.map(([code, position]) => ({ code, position })), userCcd);
         mol = MOL_TYPE[kind];
       } else if (kind === "ccd") {
-        residues = [{ t: ccdTemplate(componentText(ccd, payload), payload), restype: UNK_PROT, perAtom: true,
-                      centre: null, label: payload }];
+        const code = chain.ccdCodes[0];
+        residues = [{ t: ccdTemplate(componentText(ccd, code, userCcd), code), restype: UNK_PROT, perAtom: true,
+                      centre: null, label: code }];
         mol = MOL_TYPE.ligand;
-        ligandCcd[chainOrder.length - 1] = payload;
+        ligandCcd[chainOrder.length - 1] = code;
       } else if (kind === "smiles") {
         const t = smilesTemplates[chain.id];
         if (t === undefined) throw new Error(`BioEmu2: SMILES chain ${chain.id} needs a template`);
@@ -301,16 +333,20 @@ export function featuriseBioemu2(job, options = {}) {
           }
         }
         residues = payload.map((code, i) => {
-          const text = componentText(ccd, code);
+          const text = componentText(ccd, code, userCcd);
           const remove = atomsByRes.has(i) ? isLeavingAtomDonor(text, atomsByRes.get(i)) : false;
           return { t: ccdTemplate(text, code, remove), restype: UNK_PROT, perAtom: true, centre: null, label: code };
         });
         mol = MOL_TYPE.ligand;
       }
       const chainTokenStart = nTokens;
+      const modelNums = job.modelResidueNumbering?.[chain.id] ?? null;
+      const residueOffset = nRes;
       residues.forEach((res, rLocal) => {
         const t = res.t;
         const n = t.names.length;
+        // Preserve chain origin; only explicit within-chain gaps shift model residue indices (bioemu2_export.h:397).
+        const modelIdx = modelNums !== null ? residueOffset + (modelNums[rLocal] - modelNums[0]) : nRes;
         for (let i = 0; i < n; i += 1) {
           labels.push(res.label);
           atoms.coords.push(t.coords[i * 3], t.coords[i * 3 + 1], t.coords[i * 3 + 2]);
@@ -318,6 +354,7 @@ export function featuriseBioemu2(job, options = {}) {
           atoms.charge.push(t.charge[i]);
           atoms.name.push(t.names[i]);
           atoms.residue.push(nRes);
+          modelResidue.push(modelIdx);
           atoms.mol.push(mol);
           atoms.restype.push(res.restype);
           atoms.token.push(res.perAtom ? nTokens + i : nTokens);
@@ -369,7 +406,7 @@ export function featuriseBioemu2(job, options = {}) {
   }
   const features = {
     res_type: Int32Array.from(centre, (c) => atoms.restype[c]),
-    residue_index: Int32Array.from(centre, (c) => atoms.residue[c]),
+    residue_index: Int32Array.from(centre, (c) => modelResidue[c]),
     asym_id: Int32Array.from(tok.asym),
     entity_id: Int32Array.from(tok.entity),
     sym_id: Int32Array.from(tok.sym),
@@ -413,7 +450,8 @@ export function featuriseBioemu2(job, options = {}) {
     coords_cond: new Float32Array(nPad * 3),
   });
   const topology = {
-    names: atoms.name, labels, element: atoms.element, residueIdx: atoms.residue, molType: atoms.mol,
+    names: atoms.name, labels, element: atoms.element, residueIdx: atoms.residue,
+    modelResidueIdx: modelResidue, molType: atoms.mol,
     residueType: atoms.restype, tokenIdxAtAtom: atoms.token,
     atomAsym: atoms.token.map((t) => tok.asym[t]), bondIndex, ligandCcd, nPad,
   };
@@ -656,6 +694,17 @@ function contactFeatures(contacts, chainInfo, residueOfAtom, tokenOfAtom, atomNa
   return { contact_conditioning: out, contact_threshold: threshold };
 }
 
+/** Canonical adjacent polymer backbone link between standard unmodified residues (job.h implicitBackboneLink). */
+function implicitBackboneLink(kind, letterA, letterB, modifiedA, modifiedB, residueA, atomA, residueB, atomB) {
+  if (residueB < residueA) {
+    return implicitBackboneLink(kind, letterB, letterA, modifiedB, modifiedA, residueB, atomB, residueA, atomA);
+  }
+  if (residueB !== residueA + 1 || modifiedA || modifiedB) return false;
+  const letters = kind === "protein" ? "ACDEFGHIKLMNPQRSTVWY" : kind === "rna" ? "ACGU" : kind === "dna" ? "ACGT" : "";
+  if (letters === "" || !letters.includes(letterA) || !letters.includes(letterB)) return false;
+  return kind === "protein" ? atomA === "C" && atomB === "N" : atomA === "O3'" && atomB === "P";
+}
+
 /**
  * An AlphaFold 3 job JSON (either dialect, as tools/oracle reads it) -> the
  * job form featuriseBioemu2 takes. Copies expand: `id: ["A", "B"]` is two
@@ -666,6 +715,9 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
   if (!Array.isArray(json.sequences)) throw new Error("BioEmu2: the job has no sequences");
   // (paths to other files, and constraints, are refused by name rather than folded without - colabfold-cpp 1e38672)
   if ((json.userCCDPath ?? "") !== "") throw new Error("BioEmu2: userCCDPath is not read - inline it as userCCD");
+  if (json.userCCD !== undefined && json.userCCD !== null && typeof json.userCCD !== "string") {
+    throw new Error("BioEmu2: userCCD must be mmCIF text");
+  }
   if (Array.isArray(json.constraints) && json.constraints.length > 0) {
     throw new Error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
   }
@@ -704,9 +756,89 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
   if (pairedPath && !pairedA3mGiven && proteins.size > 1) {     // (only a heteromer has paired rows)
     throw new Error("BioEmu2: pairedMsaPath is not read - inline the alignments instead, or give them with --a3m and --paired-a3m");
   }
-  const bondedAtomPairs = [...(json.bondedAtomPairs ?? [])];
+  if (json._bondsAreTopology !== undefined && typeof json._bondsAreTopology !== "boolean") {
+    throw new Error("BioEmu2: _bondsAreTopology must be boolean");
+  }
+  const isTopology = json._bondsAreTopology === true;
+  const rawPairs = json.bondedAtomPairs ?? [];
+  if (!Array.isArray(rawPairs)) throw new Error("BioEmu2: bondedAtomPairs must be a list");
+  const ALLOWED_TYPES = new Set(["covale", "metalc"]);
+  const ALLOWED_ORDERS = new Set(["?", ".", "sing", "doub", "trip", "quad", "arom", "delo", "pi", "poly"]);
+  const types = json.bondedAtomTypes ?? null;
+  if (types !== null) {
+    if (!Array.isArray(types) || types.length !== rawPairs.length) {
+      throw new Error("BioEmu2: bondedAtomTypes must match bondedAtomPairs");
+    }
+    for (const value of types) {
+      if (typeof value !== "string" || !ALLOWED_TYPES.has(value)) {
+        throw new Error(`BioEmu2: unsupported bondedAtomTypes value "${value}"`);
+      }
+    }
+  }
+  const orders = json.bondedAtomOrders ?? null;
+  if (orders !== null) {
+    if (!Array.isArray(orders) || orders.length !== rawPairs.length) {
+      throw new Error("BioEmu2: bondedAtomOrders must match bondedAtomPairs");
+    }
+    for (const value of orders) {
+      if (typeof value !== "string" || !ALLOWED_ORDERS.has(value.toLowerCase())) {
+        throw new Error(`BioEmu2: unsupported bondedAtomOrders value "${value}"`);
+      }
+    }
+  }
+  const chainById = new Map(chains.map((c) => [c.id, c]));
+  const letterAt = (c, r) => (c?.sequence && r >= 1 && r <= c.sequence.length ? c.sequence[r - 1] : "");
+  const isMod = (c, r) => (c?.modifications ?? []).some((m) => m.position === r);
+  const bondedAtomPairs = [];
+  for (let i = 0; i < rawPairs.length; i += 1) {
+    if (types !== null && types[i] === "metalc") continue;
+    const pair = rawPairs[i];
+    const [a, b] = pair;
+    const single = orders !== null && orders[i].toLowerCase() === "sing" && (types === null || types[i] === "covale");
+    const c = chainById.get(a[0]);
+    if (isTopology && single && a[0] === b[0] && letterAt(c, a[1]) !== "" && letterAt(c, b[1]) !== ""
+        && implicitBackboneLink(c.kind, letterAt(c, a[1]), letterAt(c, b[1]), isMod(c, a[1]), isMod(c, b[1]),
+                                a[1], a[2], b[1], b[2])) continue;
+    bondedAtomPairs.push(pair);
+  }
   crosslinkChains(json.crosslinks ?? [], chains, bondedAtomPairs);
-  return { chains, bondedAtomPairs };
+  let modelResidueNumbering;
+  if (json.modelResidueNumbering !== undefined && json.modelResidueNumbering !== null) {
+    if (typeof json.modelResidueNumbering !== "object" || Array.isArray(json.modelResidueNumbering)) {
+      throw new Error("BioEmu2: modelResidueNumbering must map chain IDs to residue numbers");
+    }
+    const validated = {};
+    for (const chain of chains) {
+      if (!["protein", "rna", "dna"].includes(chain.kind) || !(chain.id in json.modelResidueNumbering)) continue;
+      const values = json.modelResidueNumbering[chain.id];
+      if (!Array.isArray(values) || values.length !== chain.sequence.length) {
+        throw new Error(`BioEmu2: modelResidueNumbering length differs from sequence for ${chain.id}`);
+      }
+      const numbers = [];
+      for (const value of values) {
+        if (!Number.isInteger(value)) throw new Error("BioEmu2: modelResidueNumbering must contain integers");
+        if (value < 1 || value > 99999 || (numbers.length > 0 && value <= numbers[numbers.length - 1])) {
+          throw new Error("BioEmu2: modelResidueNumbering must contain increasing integers in 1..99999");
+        }
+        numbers.push(value);
+      }
+      validated[chain.id] = numbers;
+    }
+    if (Object.keys(validated).length > 0) modelResidueNumbering = validated;
+  }
+  let residueTypeAliases;
+  if (json.residueTypeAliases !== undefined && json.residueTypeAliases !== null) {
+    if (typeof json.residueTypeAliases !== "object" || Array.isArray(json.residueTypeAliases)) {
+      throw new Error("BioEmu2: residueTypeAliases must map alias codes to parent CCD codes");
+    }
+    residueTypeAliases = { ...json.residueTypeAliases };
+  }
+  return {
+    chains, bondedAtomPairs,
+    ...(typeof json.userCCD === "string" && json.userCCD.trim() !== "" ? { userCcd: json.userCCD } : {}),
+    ...(modelResidueNumbering === undefined ? {} : { modelResidueNumbering }),
+    ...(residueTypeAliases === undefined ? {} : { residueTypeAliases }),
+  };
 }
 
 /** A..Z, then AA, AB, ... - a fresh chain id, as the page letters chains (fold/input/entities.js chainLetter). */
