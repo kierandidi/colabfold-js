@@ -941,15 +941,28 @@ describe("Round-2 3-way parity fixes (Fixes 1-8)", () => {
       chainIds: ["A", "B"],
     });
     expect(rf3.tokens).toBe(2 + 6 + 1);
-    // No covalent declaredBondMatrix or ZN-to-CYS bondMatrix edge for metalc
+    // No covalent declaredBondMatrix, and RF3 retains the coordination edge symmetrically in token_bonds
     expect(rf3.declaredBondMatrix).toBe(undefined);
     const znTok = rf3.tokens - 1;
+    let znLinks = 0;
     for (let t = 0; t < znTok; t += 1) {
-      expect(rf3.bondMatrix[znTok * rf3.tokens + t]).toBe(0);
-      expect(rf3.bondMatrix[t * rf3.tokens + znTok]).toBe(0);
+      expect(rf3.bondMatrix[znTok * rf3.tokens + t]).toBe(rf3.bondMatrix[t * rf3.tokens + znTok]);
+      if (rf3.bondMatrix[znTok * rf3.tokens + t] === 1) znLinks += 1;
     }
+    expect(znLinks).toBe(1);
     // Atomized CYS tokens joined ZN's asymId
     expect(rf3.asymId[1]).toBe(rf3.asymId[znTok]);
+  });
+
+  it("Fix 6b: openbind0 keeps both query MSA rows on heteromers without af3QueryOnlyPairing", () => {
+    const ob = featuriserDialect(OPENBIND0);
+    expect(ob.dedupeSelfMsa).toBe(false);
+    expect(ob.af3QueryOnlyPairing).toBe(false);
+    const { batch } = af3BatchFromA3m("ACHCG:AHCGA", null, {
+      chainKinds: ["protein", "protein"],
+      ...ob,
+    });
+    expect(batch.sequences).toBe(2);
   });
 
   it("Fix 7: template prefilter, hitLetter, realign='whole_chain', rank, and coordinateTarget bypass match JAX template_policy", () => {

@@ -1233,6 +1233,25 @@ export function featuriseProtein(sequence, options = {}) {
     if (added && from === to) continue;
     declaredBonds.push({ from, to, order: added ? 5 : bond.order ?? 5, bothWays: added });
   }
+  // RF3 retains coordination ("metalc") edges in token_bonds (model_features.py _add_declared_bonds).
+  if (rule === "ligand") {
+    const isAtomizedEnd = (end) => {
+      if (isLigandEnd(end)) return false;
+      let global = end.residue - 1;
+      for (let before = 0; before < end.asym; before += 1) global += chainLengths[before];
+      return modifiedSpans.some((one) => one.residue === global && one.oneToken !== true);
+    };
+    for (const [index, bond] of allBonds.entries()) {
+      if (bond.type !== "metalc") continue;
+      const where = `metalc bond ${index + 1}`;
+      const from = tokenOfEndpoint(bond.from, `${where} from`), to = tokenOfEndpoint(bond.to, `${where} to`);
+      if (from === to) continue;
+      const fromLigand = isLigandEnd(bond.from), toLigand = isLigandEnd(bond.to);
+      if ((fromLigand && toLigand) || isAtomizedEnd(bond.from) || isAtomizedEnd(bond.to)) {
+        declaredBonds.push({ from, to, order: 5, bothWays: true });
+      }
+    }
+  }
   // ...and protenix, Mol-1 and OpenDDE bond a terminal ACE, NME or NH2 cap to its chain
   // (_add_bonds_to_terminal_residues), and keep that as a token bond, declared or not (colabfold-cpp d1d3a30)
   if (options.ccdRestype === true) {
