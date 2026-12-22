@@ -11,6 +11,7 @@ import { describe, expect, it } from "./harness.js";
 import {
   ESM_BOS, ESM_EOS, ESM_MASK, ESM_PAD, featuriseForEsmfold2, maskLanguageModelInput,
 } from "../shared/esmfold2/featurise.js";
+import { ESMFOLD2_CONFORMERS } from "../shared/af3/featurise/esmfold2-conformers.js";
 import { uniforms } from "../cpu/esmfold2/sampler.js";
 
 /** The packed run the tower is handed: [BOS] A [EOS BOS] B [EOS]. */
@@ -81,14 +82,10 @@ describe("the language model's input masking", () => {
  *
  * 🔴 THE TWO NUMBERS ARE THE VENDOR'S OWN, read off its atomised branch rather
  * than guessed: `TokenInfo(res_type=PROTEIN_UNK_RES_TYPE, input_id=DNA_RNA_LIGAND_INPUT_ID)`
- * - 22 and 24.
- *
- * 🔴 AND 24 IS NOT WHAT THE RESTYPE TABLE WOULD GIVE, which is the subtle half.
- * `AATYPE_TO_ESM_ID` maps the unknown restype to `<unk>` (3) deliberately: an
- * `X` in a sequence is a residue nobody identified, and the tower was trained
- * to see `<unk>` there. An atomised residue is a row of single ATOMS and the
- * tower sees a ligand's token. Two unknowns, two ids - so the fix cannot be a
- * single lookup and the note on that table stays true of its own case.
+ * - 22 and 24. Both biohub's `esm` (`prepare_input.py`) and Synthyra's `FastPLMs`
+ * (`esmfold2_prepare_input.py`) also return 24 (`DNA_RNA_LIGAND_INPUT_ID`, ESM-C's
+ * `'X'` token) for an unknown residue `'X'` in a protein sequence because `"UNK"` is
+ * not in `PROTEIN_3TO1` (which contains only the 20 standard amino acids).
  *
  * Found by comparing against the vendor after a user reported the fold; the
  * same cause and the same fix as sokrypton/alphafold3's `96d1958` on its side.
@@ -164,5 +161,22 @@ describe("an atomised residue's restype and language-model id", () => {
     // a row that had gone wrong some other way.
     expect([...f.residueType]).toEqual([9, 22, 22, 22, 17, 18, 8]);
     expect([...f.inputIds]).toEqual([6, 24, 24, 24, 8, 11, 9]);
+  });
+
+  it("maps unknown protein residue X to ESM-C token 24 matching stock ESMFold2", () => {
+    // Both biohub esm (prepare_input.py) and Synthyra FastPLMs (esmfold2_prepare_input.py)
+    // look up "UNK" in PROTEIN_3TO1 (20 standard residues only), miss, and return
+    // DNA_RNA_LIGAND_INPUT_ID (24, the ESM-C 'X' token) rather than <unk> (3).
+    const f = featuriseForEsmfold2({
+      sequence: "ACXDE", chainKinds: ["protein"], ligands: [], modifications: [],
+    });
+    expect([...f.residueType]).toEqual([2, 6, 22, 5, 8]);
+    expect([...f.inputIds]).toEqual([5, 23, 24, 13, 9]);
+  });
+
+  it("provides the Biohub ccd.pkl UNK conformer in ESMFOLD2_CONFORMERS", () => {
+    expect(Boolean(ESMFOLD2_CONFORMERS.UNK)).toBe(true);
+    expect(Object.keys(ESMFOLD2_CONFORMERS.UNK)).toEqual(["N", "CA", "C", "O", "CB", "CG", "OXT"]);
+    expect(ESMFOLD2_CONFORMERS.UNK.CA).toEqual([0.350335, 0.079629, 0.344775]);
   });
 });

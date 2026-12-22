@@ -94,11 +94,10 @@ export const AATYPE_TO_ESM_ID = (() => {
   for (const [aatype, letter] of Object.entries(letters)) {
     table[Number(aatype)] = index.get(letter);
   }
-  // 🔴 AN UNKNOWN RESIDUE IS `<unk>` AND NOT `X`. ESMFold2's own table has
-  // `"X": 3`, which is `<unk>`, while the ESM alphabet's letter `X` is 24 - the
-  // same 24 it uses for a ligand. The two are a token apart and both are
-  // "unknown"; one of them is the token the tower was trained to see there.
-  table[UNKNOWN_AATYPE] = ESM_UNK;
+  // Both biohub esm (prepare_input.py) and Synthyra FastPLMs (esmfold2_prepare_input.py)
+  // look up "UNK" in PROTEIN_3TO1 (which contains only the 20 standard amino acids) and
+  // return DNA_RNA_LIGAND_INPUT_ID (24, ESM-C's 'X' token) rather than <unk> (3).
+  // `table` is already filled with ESM_NON_PROTEIN (24), so UNKNOWN_AATYPE stays 24.
   return table;
 })();
 
