@@ -3,6 +3,7 @@
  * sparse - out of webgpu/af3/trunk/template.js (which re-exports them): featurisation, which the CUDA port's
  * exporter and the page both build from, so it does not live beside the WebGPU embedder.
  */
+import { templatePolicyFor } from "../dialect.js";
 import { DGRAM_BINS, boltz2TemplateFeatures, rosettafold3TemplateFeatures, templateGeometry } from "./template-features.js";
 
 /**
@@ -67,7 +68,7 @@ export function fusedTemplateFeatures(template, tokens, width, dialect,
         + " widths, and guessing the bin count is guessing the model");
     }
     const { distogramBins, restypes } = columnsFor;
-    const geometry = templateGeometry(template, multichainMask2d, tokens);
+    const geometry = templateGeometry(template, multichainMask2d, tokens, undefined, templatePolicyFor(dialect));
     if (distogramBins !== DGRAM_BINS) {
       throw new Error(`this dialect wants ${distogramBins} distogram bins and`
         + ` templateGeometry computes ${DGRAM_BINS}: the bin edges are not the`

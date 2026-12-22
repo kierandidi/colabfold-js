@@ -1,4 +1,5 @@
 import { dialectFor, templatePolicyFor } from "../shared/af3/dialect.js";
+import { fusedTemplateFeatures } from "../shared/af3/featurise/template-fused-features.js";
 import { describe, expect, it } from "./harness.js";
 import {
   AF2_ATOM37, AF3_DENSE, BACKBONE_SLOTS, DGRAM_BINS, NUM_DENSE, PSEUDO_BETA_SLOT,
@@ -319,19 +320,29 @@ describe("the AF2 atom37 layout", () => {
 });
 
 
-describe("IntelliFold2 template frames", () => {
-  it("reproduces v2.0.4 directions and leaves AF3 frames unchanged", () => {
+describe("Template frame epsilon families", () => {
+  it("reproduces 1e-6 directions for IntelliFold2, OpenDDE, Protenix2 and Mol-1 and leaves AF3 unchanged", () => {
     const slot = template([
       residue({ 0: [17.728, 12.124, 17.884], 1: [17.334, 10.956, 18.691], 2: [15.875, 10.688, 18.871] }),
       residue({ 0: [15.036, 11.747, 18.715], 1: [13.564, 11.573, 18.836], 2: [12.936, 11.227, 17.470] }),
     ], [7, 3]);
-    const read = (name) => templateGeometry(slot, new Float32Array(4).fill(1), 2,
+    const mask = new Float32Array(4).fill(1);
+    const read = (name) => templateGeometry(slot, mask, 2,
       AF3_DENSE, templatePolicyFor(dialectFor(name))).unitVector;
     const expected = [0.93849295, 0.32144618, -0.12610601];
-    const actual = read("intellifold2");
-    for (let k = 0; k < 3; ++k) {
-      expect(Math.abs(actual[k + 3] - expected[k]) < 2e-7).toBe(true);
-      expect(actual[k]).toBe(0);
+    for (const name of ["intellifold2", "opendde", "protenix2", "mol1"]) {
+      const actual = read(name);
+      for (let k = 0; k < 3; ++k) {
+        expect(Math.abs(actual[k + 3] - expected[k]) < 2e-7).toBe(true);
+        expect(actual[k]).toBe(0);
+      }
+    }
+    for (const name of ["protenix2", "mol1"]) {
+      const fused = fusedTemplateFeatures(slot, 2, 108, dialectFor(name), mask);
+      for (let k = 0; k < 3; ++k) {
+        expect(Math.abs(fused[108 + 104 + k] - expected[k]) < 2e-7).toBe(true);
+        expect(fused[104 + k]).toBe(0);
+      }
     }
     expect(Math.abs(read("alphafold3")[4] - 0.32144690) < 1e-7).toBe(true);
     slot.atomMask[0] = 0;

@@ -2069,7 +2069,9 @@ export function singleCondPaddingWgsl(padding) {
 /** The template reader's policy a dialect implies (fold/input/template-source.js buildTemplate, template-input.js). */
 export function templatePolicyFor(dialect) {
   if (dialect === undefined || dialect === null) return {};
-  return { ...(dialect === INTELLIFOLD2 ? { frameEpsilon: 1e-6 } : {}),
+  const frameEpsilon = dialect === INTELLIFOLD2 || dialect === OPENDDE
+    || dialect === PROTENIX2 || dialect === MOL1;
+  return { ...(frameEpsilon ? { frameEpsilon: 1e-6 } : {}),
            ...(dialect.templateModified ? { modified: dialect.templateModified } : {}),
            ...(dialect.templateAltlocFirst === true ? { altloc: "first" } : {}),
            ...(dialect.templateResolvedOnly !== true ? { wholeSequence: true } : {}) };
