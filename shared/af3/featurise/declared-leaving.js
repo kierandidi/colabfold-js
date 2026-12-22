@@ -71,7 +71,8 @@ function withoutAtoms(ligand, drop) {
  * @returns {{ligands: object[], terminalDropped: Set<string>}} the ligands without their leaving groups, and the
  *   "chain:index" (index from 0) of each chain-end residue whose terminal atom goes
  */
-export function declaredBondLeaving(chains, chainKinds, modifications, ligands, bonds) {
+export function declaredBondLeaving(chains, chainKinds, modifications, ligands, bonds,
+    { allLigandLeaving = false } = {}) {
   const count = new Map();
   for (const bond of bonds ?? []) {
     for (const end of [bond.from, bond.to]) {
@@ -91,7 +92,13 @@ export function declaredBondLeaving(chains, chainKinds, modifications, ligands, 
       const parts = ligand.residues ?? [{ from: 0, count: ligand.atoms.length }];
       const part = parts.length === 1 ? parts[0] : parts[residue - 1];
       if (part === undefined) continue;
-      for (const k of leavingGroups(ligand, part.from, part.count, atom, n)) dropOf[asym - chains.length].add(k);
+      if (allLigandLeaving) {
+        for (let k = 0; k < ligand.atoms.length; k += 1) {
+          if (ligand.atoms[k].leaving === true) dropOf[asym - chains.length].add(k);
+        }
+      } else {
+        for (const k of leavingGroups(ligand, part.from, part.count, atom, n)) dropOf[asym - chains.length].add(k);
+      }
       continue;
     }
     const kind = chainKinds[asym] ?? "protein", length = chains[asym]?.length ?? 0;

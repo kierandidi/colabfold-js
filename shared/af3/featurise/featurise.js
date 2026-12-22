@@ -359,22 +359,29 @@ export function featuriseProtein(sequence, options = {}) {
   const chaiModified = options.atomizedUnknownRestype === "chai" || options.terminalAtoms === "nucleic";
   const leaving = options.declaredBondLeavingAtoms === true || chaiModified
     ? declaredBondLeaving(chains, chains.map((_, k) => options.chainKinds?.[k] ?? "protein"), inputModifications,
-      options.ligands ?? [], covalentBonds)
+      options.ligands ?? [], covalentBonds,
+      { allLigandLeaving: options.ligandAllLeavingWhenBonded === true })
     : null;
   // (and AF3's own rule after it: a glycan residue's O1 goes unless it is bonded - glycanO1Leaving)
   const ligands = options.keepLigandLeavingAtoms === true
     ? (options.declaredBondLeavingAtoms === true ? leaving?.ligands : null) ?? options.ligands ?? []
     : glycanO1Leaving(chains.length, leaving?.ligands ?? options.ligands ?? [], covalentBonds);
-  // Protenix, Mol-1 and OpenDDE tokenise an unbonded standard amino-acid ligand as that residue, one token
-  // (featurise.h freeResidue); a bonded one stays atomised so the declared bond still names its atom.
-  const freeResidue = (k) => {
-    if (options.ccdRestype !== true) return false;
+  // Protenix, Mol-1 and OpenDDE tokenise an unbonded standard amino-acid or nucleotide ligand as that residue,
+  // one token (featurise.h freeResidue); a bonded one stays atomised so the declared bond still names its atom.
+  const freeResidueKind = (k) => {
+    if (options.ccdRestype !== true) return "";
     const ligand = ligands[k];
-    if (ligand.residues !== undefined) return false;
+    if (ligand.residues !== undefined || ligand.atoms.length > DENSE) return "";
     const asymHere = chains.length + k;
-    if (covalentBonds.some((bond) => bond.from.asym === asymHere || bond.to.asym === asymHere)) return false;
-    return ccdRestype(ligand) < UNK_AATYPE && parentLetter(ligand.code, "protein") !== null && ligand.atoms.length <= DENSE;
+    if (covalentBonds.some((bond) => bond.from.asym === asymHere || bond.to.asym === asymHere)) return "";
+    const rt = ccdRestype(ligand);
+    if (rt === UNK_AATYPE || rt === 30) return "";
+    if (parentLetter(ligand.code, "protein") !== null) return "protein";
+    if (ligand.code === "A" || ligand.code === "G" || ligand.code === "C" || ligand.code === "U") return "rna";
+    if (ligand.code === "DA" || ligand.code === "DG" || ligand.code === "DC" || ligand.code === "DT") return "dna";
+    return "";
   };
+  const freeResidue = (k) => freeResidueKind(k) !== "";
   const ligandTokens = ligands.reduce((sum, ligand, k) => sum + (freeResidue(k) ? 1 : ligand.atoms.length), 0);
 
   // 🔴 A MODIFIED RESIDUE IS ONE TOKEN PER HEAVY ATOM, LIKE A LIGAND, BUT IT
@@ -988,6 +995,10 @@ export function featuriseProtein(sequence, options = {}) {
     const uidOfPart = parts.map(() => space++);
     if (oneToken) {
       const token = ligandToken;
+      const fkind = freeResidueKind(index);
+      const betaName = fkind === "protein"
+        ? (ligand.code === "GLY" ? "CA" : "CB")
+        : ((ligand.code === "A" || ligand.code === "G" || ligand.code === "DA" || ligand.code === "DG") ? "C4" : "C2");
       aatype[token] = ccdRestype(ligand);
       residueIndex[token] = 1;
       tokenIndex[token] = token + 1;
@@ -1006,7 +1017,7 @@ export function featuriseProtein(sequence, options = {}) {
         refPos[flat * 3 + 2] = source.z;
         writeAtomName(refAtomNameChars, flat, source.name, source.element, false);
         realAtoms.push(flat);
-        if (k === 0 || source.name === (ligand.code === "GLY" ? "CA" : "CB")) pseudoBetaSlot[token] = k;
+        if (k === 0 || source.name === betaName) pseudoBetaSlot[token] = k;
       }
       for (let slot = 0; slot < DENSE; slot += 1) refSpaceUid[token * DENSE + slot] = uidOfPart[0];
       ligandToken += 1;
@@ -1018,9 +1029,8 @@ export function featuriseProtein(sequence, options = {}) {
       const part = parts.findIndex((p) => atom >= p.from && atom < p.from + p.count);
       const uid = uidOfPart[part];
       aatype[token] = UNK_AATYPE;
-      // (openbind0, "aatype": OpenFold3 types every token by its residue name, a free GLU's or a free nucleotide's too -
-      // colabfold-cpp b04f861)
-      if (options.atomizedUnknownRestype === "aatype" && typeof ligand.smiles !== "string") {
+      // (openbind0 "aatype" / rf3 atomizeLigandBonded: type every ligand token by its standard residue name, a free GLU/A/DA too)
+      if ((options.atomizedUnknownRestype === "aatype" || options.atomizeLigandBonded === true) && typeof ligand.smiles !== "string") {
         for (const kind of ["protein", "rna", "dna"]) {
           const letter = parentLetter(parts[part].code, kind);
           if (letter) aatype[token] = parentAatype(kind, letter);
@@ -2277,7 +2287,14 @@ export function featuriseProtein(sequence, options = {}) {
     isRna[token] = kind === "rna" ? 1 : 0;
   }
   for (const span of ligandSpans) isLigand.fill(1, span.from, span.from + span.count);
-  for (let k = 0; k < ligands.length; k += 1) if (freeResidue(k)) isLigand[ligandStart[k]] = 0;
+  for (let k = 0; k < ligands.length; k += 1) {
+    const fkind = freeResidueKind(k);
+    if (fkind === "") continue;
+    const t = ligandStart[k];
+    isLigand[t] = 0;
+    if (fkind === "dna") isDna[t] = 1;
+    else if (fkind === "rna") isRna[t] = 1;
+  }
   for (const span of modifiedSpans) isModified.fill(1, span.from, span.from + span.count);
 
   function unresolvedMask() {

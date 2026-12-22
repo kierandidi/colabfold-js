@@ -165,6 +165,8 @@ export function featuriseForEsmfold2(input, options = {}) {
     // ...and the leaving group at a declared bond goes (esm's prepare_input, af3-any-model's ccd_leaving_atoms: a
     // glycan's O1 at its glycosidic C1 - 77 tokens to 78 on tools/fixtures/glycan-standalone.json)
     declaredBondLeavingAtoms: true,
+    // prepare_input.py:523,694-696,754-768: drop every heavy CCD leaving atom of any covalently bonded ligand chain
+    ligandAllLeavingWhenBonded: true,
     modifiedTerminalLast: true,
     // every standard residue and nucleotide on biohub's ccd.pkl "Computed" conformer, raw: esm's prepare_input uses it
     // "as-is" - no centring, rotation or shift (esmfold2-conformers.js)

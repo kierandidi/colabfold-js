@@ -737,6 +737,10 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
     const ids = Array.isArray(e.id) ? e.id : [e.id];
     for (const id of ids) {
       if (kind === "protein") {
+        if (e.cyclic === true) throw new Error("BioEmu2: cyclic chains are not supported");
+        if (Array.isArray(e.templates) && e.templates.length > 0) {
+          throw new Error(`BioEmu2: chain ${id} has templates, but BioEmu2 has no template stack`);
+        }
         if (!a3mGiven && (e.unpairedMsaPath ?? "") !== "") {
           throw new Error("BioEmu2: unpairedMsaPath is not read - inline the alignment instead, or give it with --a3m");
         }
@@ -745,6 +749,7 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
         chains.push({ id, kind, sequence: e.sequence, unpairedMsa: e.unpairedMsa ?? null, pairedMsa: e.pairedMsa ?? null,
                       modifications: modificationsOf(e, id, kind) });
       } else if (kind === "rna" || kind === "dna") {
+        if (e.cyclic === true) throw new Error("BioEmu2: cyclic chains are not supported");
         chains.push({ id, kind, sequence: e.sequence, modifications: modificationsOf(e, id, kind) });
       } else if (kind === "ligand") {
         chains.push({ id, kind, ccdCodes: e.ccdCodes ?? null, smiles: e.smiles ?? null });

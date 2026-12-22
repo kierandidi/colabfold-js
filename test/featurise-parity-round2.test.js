@@ -1077,4 +1077,60 @@ describe("Round-2 3-way parity fixes (Fixes 1-8)", () => {
     const expanded = expandEntities(parsed.entities);
     expect(expanded.chainIds).toEqual(["A", "AA", "BA", "AB", "F", "H", "M", "Z"]);
   });
+
+  it("Fix 9: ESMFold2 ligandAllLeavingWhenBonded, DNA/RNA freeResidue, RF3 ligand aatype, and BioEmu2 cyclic/template guards", () => {
+    // 1. ligandAllLeavingWhenBonded strips all leaving atoms on a bonded ligand (including non-adjacent ones)
+    const twoLeaving = parseCcdComponent(`data_LGX
+_chem_comp.id LGX
+_chem_comp.type NON-POLYMER
+loop_
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.charge
+_chem_comp_atom.pdbx_leaving_atom_flag
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+C1 C 0 N 0.0 0.0 0.0
+C2 C 0 N 1.5 0.0 0.0
+O1 O 0 Y 0.0 1.4 0.0
+O2 O 0 Y 2.9 0.0 0.0
+loop_
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+C1 C2 SING
+C1 O1 SING
+C2 O2 SING
+`);
+    const bond = [{ from: { asym: 0, residue: 1, atom: "CB" }, to: { asym: 1, residue: 1, atom: "C1" } }];
+    const px = featuriseProtein("AA", { ...featuriserDialect(PROTENIX2), ligands: [twoLeaving], bonds: bond });
+    expect(px.tokens).toBe(5);
+    const ef2 = featuriseForEsmfold2({ sequence: "AA", ligands: [twoLeaving], bonds: bond });
+    expect(ef2.tokens).toBe(4);
+
+    // 2. DNA/RNA freeResidue under ccdRestype
+    const rnaA = parseCcdComponent(STANDARD_COMPONENTS.A);
+    const freeRna = featuriseProtein("AA", { ...featuriserDialect(PROTENIX2), ligands: [rnaA] });
+    expect(freeRna.tokens).toBe(3);
+    expect(freeRna.isRna[2]).toBe(1);
+    expect(freeRna.isLigand[2]).toBe(0);
+    expect(freeRna.aatype[2]).toBe(22);
+
+    // 3. RF3 ligand aatype: non-polymer -> UNK(20), standard-residue ligand keeps residue type
+    const ala = parseCcdComponent(STANDARD_COMPONENTS.ALA);
+    const rf3 = featuriseProtein("AA", { ...featuriserDialect(ROSETTAFOLD3), ligands: [twoLeaving, ala] });
+    expect(rf3.aatype[2]).toBe(20);
+    expect(rf3.aatype[2 + twoLeaving.atoms.length]).toBe(0);
+
+    // 4. BioEmu2 rejects cyclic chains and non-empty templates
+    expect(() => bioemu2JobFromAf3Json({
+      name: "cyc", modelSeeds: [1],
+      sequences: [{ protein: { id: "A", sequence: "ACG", cyclic: true } }],
+    })).toThrow(/cyclic/);
+    expect(() => bioemu2JobFromAf3Json({
+      name: "tpl", modelSeeds: [1],
+      sequences: [{ protein: { id: "A", sequence: "ACG", templates: [{ mmcif: "data_x\n" }] } }],
+    })).toThrow(/template/);
+  });
 });

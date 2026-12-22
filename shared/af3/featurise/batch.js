@@ -324,16 +324,6 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       applyBoltzMsa(batch, msas, if2);
     }
   }
-  // OpenDDE's make_dummy_feature copies the final restype into both the query and profile, including ligands,
-  // when folding without an alignment (af3_export.h:1222).
-  if (options.openddeSingleSeq === true && (alignment === null || alignment === undefined)) {
-    const restypes = batch.profile.length / batch.tokens;
-    for (let t = 0; t < batch.tokens; t += 1) {
-      batch.msa[t] = batch.aatype[t];
-      batch.profile.fill(0, t * restypes, (t + 1) * restypes);
-      batch.profile[t * restypes + batch.aatype[t]] = 1;
-    }
-  }
   if (options.unknownMasked === true) {
     clearUnknownMsa(batch, unknownMaskedTokens(batch));
   }
