@@ -525,7 +525,8 @@ export function residuesFromCif(text, chain, policy = {}) {
     const known = chainAtomEntities.get(atom.chain);
     return known === undefined || known.has(atom.entity);
   };
-  const polymerHet = (atom) => labelled(atom) && isPolymerEntity(atom)
+  const inPolySeq = (atom) => validEntity(atom.entity) && polySeq.has(atom.entity);
+  const polymerHet = (atom) => (inPolySeq(atom) || (labelled(atom) && isPolymerEntity(atom)))
     && (atom.resName === "MSE" || keepsHetero(atom.resName) || policy.modified === "drop_hit");
   const atoms = parsed.filter((atom) => (!atom.hetero || polymerHet(atom)) && Number.isFinite(atom.x));
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its

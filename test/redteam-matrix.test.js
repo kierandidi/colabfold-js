@@ -203,6 +203,26 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       bonds: [{ from: { asym: 2, residue: 1, atom: "CB" }, to: { asym: 2, residue: 2, atom: "CB" } }],
     });
     assert.deepEqual([intraSingle.entityId[2], intraSingle.entityId[2 + dimA.atoms.length]], [2, 3]);
+    // Single vs double covalent ligand links (bond.linkOrder) must produce distinct RF3 entityIds
+    const linkOrderDiff = featuriseProtein("ACDE", {
+      ...rf3,
+      ligands: [l1, l2, l3, l4],
+      bonds: [
+        { from: { asym: 1, residue: 1, atom: "C" }, to: { asym: 2, residue: 1, atom: "N" }, linkOrder: 1 },
+        { from: { asym: 3, residue: 1, atom: "C" }, to: { asym: 4, residue: 1, atom: "N" }, linkOrder: 2 },
+      ],
+    });
+    assert.notEqual(linkOrderDiff.entityId[s1], linkOrderDiff.entityId[s3]);
+    const linkOrderSame = featuriseProtein("ACDE", {
+      ...rf3,
+      ligands: [l1, l2, l4, l3],
+      bonds: [
+        { from: { asym: 1, residue: 1, atom: "C" }, to: { asym: 2, residue: 1, atom: "N" }, linkOrder: 2 },
+        { from: { asym: 4, residue: 1, atom: "C" }, to: { asym: 3, residue: 1, atom: "N" }, linkOrder: 2 },
+      ],
+    });
+    assert.equal(linkOrderSame.entityId[s1], linkOrderSame.entityId[s3]);
+    assert.notEqual(linkOrderSame.symId[s1], linkOrderSame.symId[s3]);
     // steerTokens and TM scores read outputAsymId when ligands merged into one asymId
     const steered = steerTokens(rev, { binder: 2, contacts: [{ asym: 0, residue: 1 }] });
     assert.equal(steered.binder.length, l2.atoms.length);
@@ -293,6 +313,13 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
     assert.equal(insBatch.msa[2 * insBatch.tokens + 3], 7);
     assert.equal(insBatch.msa[2 * insBatch.tokens + 7], 11);
     assert.deepEqual(Array.from(insBatch.msaPaired.subarray(2 * insBatch.tokens, 3 * insBatch.tokens)), [1, 1, 1, 1, 1, 1, 1, 1]);
+    // Unpaired insertion-only row (--a--) must not displace a valid hit (ACDG) under maxSeqs=2
+    const unIns = ">q\nACDE\n>ins\n--a--\n>h1\nACDG\n";
+    for (const pairedIn of ["", ">q\nACDE\n"]) {
+      const kept = boltzChainMsa(pairedIn, unIns, 2);
+      assert.equal(kept.length, 2);
+      assert.deepEqual(kept[1].tokens, [0, 4, 3, 7]);
+    }
     // IntelliFold-2 honors maxSeqs=16384 (>8192 non-gap paired rows) while Boltz-2 caps at 8192
     const aa = "ACDEFGHIKLMNPQRSTVWY";
     const densePaired = Array.from({ length: 8200 }, (_, i) => {
@@ -344,6 +371,21 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
       "HETATM 6 C . SEP B 2 . ? 12.5 1 0 1 101 SEP A C",
     ].join("\n");
     assert.equal(residuesFromCif(mseNoPolySeq, "A").sequence, "M");
+    // Unlabelled polymer MSE (label_seq_id='.') with quoted _entity_poly_seq entity '1' keeps AMV and excludes free SEP
+    const quotedUnlabelledMse = mkCif([["'1'", "'1'", "'ALA'"], ["\"1\"", "\"2\"", "\"MSE\""], ["'1'", 3, "VAL"]], [
+      ...bbRows(1, "ATOM", "ALA", 1, 1, 0),
+      "HETATM 4 N . MSE A 1 . ? 4 0 0 1 2 MSE A N",
+      "HETATM 5 CA . MSE A 1 . ? 5.4 0 0 1 2 MSE A CA",
+      "HETATM 6 C . MSE A 1 . ? 6.5 1 0 1 2 MSE A C",
+      ...bbRows(7, "ATOM", "VAL", 1, 3, 8),
+      "HETATM 10 N . SEP B 2 . ? 20 0 0 1 101 SEP A N",
+      "HETATM 11 CA . SEP B 2 . ? 21.4 0 0 1 101 SEP A CA",
+      "HETATM 12 C . SEP B 2 . ? 22.5 1 0 1 101 SEP A C",
+    ]);
+    assert.deepEqual(parseCIFPolySeq(quotedUnlabelledMse).get("1"), [[1, "ALA"], [2, "MSE"], [3, "VAL"]]);
+    const amvRes = residuesFromCif(quotedUnlabelledMse, "A");
+    assert.equal(amvRes.sequence, "AMV");
+    assert.deepEqual(amvRes.residues.map((r) => r.resName), ["ALA", "MSE", "VAL"]);
     // Unlabelled MET template (no label_seq_id column) + free SEP excludes free SEP and preserves Chai-1 coverage
     const unlabelledMetFreeSep = [
       "data_unlabelled_met_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",

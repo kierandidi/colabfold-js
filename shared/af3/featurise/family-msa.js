@@ -127,11 +127,10 @@ export function boltzChainMsa(paired, unpaired, maxSeqs = 8192) {
     }
   }
   const havePaired = csv.length;
-  let un = U.map((record) => record.row);
   const unpairedCap = Math.max(0, 16384 - havePaired);
-  if (un.length > unpairedCap) un = un.slice(0, unpairedCap);
-  if (havePaired && un.length > 0) un = un.slice(1);
-  for (const row of un) csv.push({ key: -1, row });
+  for (let i = havePaired ? 1 : 0; i < U.length && csv.length < havePaired + unpairedCap; i += 1) {
+    if (/[A-Z]/.test(U[i].row)) csv.push({ key: -1, row: U[i].row });
+  }
   const visited = new Set();
   const out = [];
   for (const { key, row } of csv) {

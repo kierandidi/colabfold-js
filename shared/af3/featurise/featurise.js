@@ -1762,7 +1762,7 @@ export function featuriseProtein(sequence, options = {}) {
           a, c,
           ra: bond.from.residue ?? 1, aa: bond.from.atom ?? "",
           rc: bond.to.residue ?? 1, ac: bond.to.atom ?? "",
-          order: bond.order ?? 1,
+          order: bond.linkOrder ?? bond.order ?? 1,
         });
       }
       const buildUnitGraph = (members, edges) => {
