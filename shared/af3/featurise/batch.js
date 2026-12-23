@@ -5,6 +5,8 @@
  * the featuriser and the fold's seeded uniform, which msa-features.js must not
  * depend on.
  */
+import { mergeJobAlignments } from "../../input/chains.js";
+import { blankChainColumns } from "../../input/a3m.js";
 import { af3MsaFromA3m } from "./msa-features.js";
 import { featuriseProtein } from "./featurise.js";
 import { applyChaiMsa, chaiTables } from "./chai-msa.js";
@@ -55,6 +57,29 @@ export function canonicallyNamedLigand(component) {
 }
 
 export function af3BatchFromA3m(sequence, alignment, options = {}) {
+  let profileDepths;
+  if (options.stockAf3 && alignment) {
+    const chains = sequence.split(":"), kinds = chains.map((_, c) => options.chainKinds?.[c] ?? "protein");
+    const short = chains.map((chain) => chain.length <= 4);
+    if (alignment.perChain) {
+      if (short.some(Boolean)) {
+        const kept = (texts) => texts.map((text, c) => short[c] ? "" : text);
+        alignment = mergeJobAlignments({ paired: kept(alignment.perChain.paired), unpaired: kept(alignment.perChain.unpaired) }, chains, kinds).alignment;
+      }
+      if (!alignment.unpairedProfile) {
+        profileDepths = alignment.perChain.unpaired.map((text) => Math.max(1, (text.match(/^\s*>/gm) ?? []).length));
+      }
+    } else if (short.some(Boolean)) {
+      const included = chains.filter((_, c) => options.msaColumnKinds || kinds[c] === "protein");
+      const off = included.map((chain) => chain.length <= 4);
+      const blank = (text) => text && blankChainColumns(text, included, off);
+      if (off.every(Boolean)) alignment = null;
+      else if (typeof alignment === "string") alignment = blank(alignment);
+      else alignment = { ...alignment, unpaired: blank(alignment.unpaired), paired: blank(alignment.paired),
+        unpairedProfile: blank(alignment.unpairedProfile) };
+    }
+  }
+
   // 🔴 OpenBind-0 (OpenFold3 v0.5.0) REFUSES a job whose own paired alignments are not one row-aligned block: each
   // distinct protein sequence's paired file is cut at 8,191 rows and all must then be one depth (create_paired_from_
   // precomputed raises; the sample is marked invalid and nothing folds). CASP17's 9yw4 carries 5,344 / 6,443 / 1 / 9,944
@@ -78,6 +103,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
   const rows = alignment === null || alignment === undefined
     ? { msa: [], deletionMatrix: [], depth: 1, unpairedFrom: 0 }
     : af3MsaFromA3m(alignment, {
+      stockAf3: options.stockAf3, profileDepths,
       // an alignment over nucleic chains too: each column's alphabet (see af3MsaFromA3m)
       ...(options.msaColumnKinds === undefined ? {} : { columnKinds: options.msaColumnKinds }),
       // openbind0's main-MSA cap (msa-features.js capMainMsa), each column's chain from the polymer chains' lengths
@@ -188,6 +214,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     // reference's 74 - the featuriser had the branch and never saw the flag.
     ...(options.modifiedAsOneToken === undefined
       ? {} : { modifiedAsOneToken: options.modifiedAsOneToken }),
+    stockAf3: options.stockAf3, profileDepths,
     autoAmideCap: options.autoAmideCap,
     ...(options.ccdRestype === undefined ? {} : { ccdRestype: options.ccdRestype }),
     // 🔴 DROP_ATOMS: four families carry no terminal OXT and no 5' OP3. The

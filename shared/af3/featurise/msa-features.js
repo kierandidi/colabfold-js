@@ -192,7 +192,7 @@ export function pairedByHits(paired, chainOfColumn) {
  * BEFORE stacking, so a chain's rows move up independently; dropping whole dense rows (this port's old rule: the
  * unpaired block's first row) left a query-identical homolog in, and on an unpaired-only complex the query twice.
  */
-export function dedupeUnpairedAgainstPaired(unpaired, paired, chainOfColumn, keyOf, keepGapRows = false) {
+export function dedupeUnpairedAgainstPaired(unpaired, paired, chainOfColumn, keyOf, keepGapRows = false, depths) {
   const length = unpaired.length ?? unpaired.sequences[0].length;
   const ranges = [];
   for (let column = 0; column < length; column += 1) {
@@ -200,11 +200,11 @@ export function dedupeUnpairedAgainstPaired(unpaired, paired, chainOfColumn, key
     if (ranges.length === 0 || ranges[ranges.length - 1].chain !== chain) ranges.push({ chain, from: column, to: column });
     ranges[ranges.length - 1].to = column + 1;
   }
-  const lists = ranges.map(({ from, to }) => {
+  const lists = ranges.map(({ from, to, chain }) => {
     const seen = new Set([keyOf(unpaired.sequences[0], from, to)]);
     if (paired !== null) for (let row = 0; row < paired.depth; row += 1) seen.add(keyOf(paired.sequences[row], from, to));
     const rows = [];
-    for (let row = 1; row < unpaired.depth; row += 1) {
+    for (let row = 1; row < (depths?.[chain] ?? unpaired.depth); row += 1) {
       const sequence = unpaired.sequences[row].slice(from, to);
       // (a pad, not one of the chain's records - but in a job's own unpairedMsa a gap row holds a hand-paired row's
       // place, and AF3 keeps it: msa_pairing.py:230-239, colabfold-cpp ca2faf3)
@@ -212,7 +212,7 @@ export function dedupeUnpairedAgainstPaired(unpaired, paired, chainOfColumn, key
       if (seen.has(keyOf(unpaired.sequences[row], from, to))) continue;
       rows.push({ sequence, deletions: unpaired.deletionMatrix[row].slice(from, to) });
     }
-    while (rows.length > 0 && /^-*$/.test(rows[rows.length - 1].sequence)) rows.pop();   // (pads either way)
+    while (!depths && rows.length > 0 && /^-*$/.test(rows[rows.length - 1].sequence)) rows.pop();   // (pads either way)
     return rows;
   });
   const depth = Math.max(0, ...lists.map((rows) => rows.length));
@@ -319,6 +319,9 @@ export function af3MsaFromA3m(alignment, options = {}) {
   const protenix = (parsed) => (options.protenixUnpairedMsa === true
     ? pairedIntoUnpaired(parsed, parse(texts.paired), options.chainOfColumn, columnKinds) : parsed);
   let unpaired = protenix(capped(parse(texts.unpaired)));
+  if (options.stockAf3 && unpaired === null && paired !== null) {
+    unpaired = { ...paired, depth: 1, sequences: paired.sequences.slice(0, 1), deletionMatrix: paired.deletionMatrix.slice(0, 1) };
+  }
   const unpairedAsGiven = unpaired;   // (the profile's rows when no separate profile block: before any dedup, as AF3's)
   // 🔴 OpenBind-0 IS OpenFold3 v0.5.0, AND ITS PAIRED ROWS ARE NOT AF3's: a precomputed (ColabFold) paired alignment is
   // taken AS GIVEN - row-aligned by the server, cropped to max_rows_paired 8,191 with no hit filter - and each chain's
@@ -385,7 +388,7 @@ export function af3MsaFromA3m(alignment, options = {}) {
   // rows by design (pairedIntoUnpaired) and is left as it is; genuine Protenix is what decides those.
   let pairedRows = options.pairing === false && options.protenixUnpairedMsa !== true ? null : paired;
   const resolved = options.pairing === true && unpaired !== null && options.protenixUnpairedMsa !== true;
-  if (resolved && pairedRows !== null) pairedRows = pairedByHits(pairedRows, options.chainOfColumn);
+  if (resolved && pairedRows !== null && !(options.stockAf3 && texts.perChain?.bySpecies)) pairedRows = pairedByHits(pairedRows, options.chainOfColumn);
   if (resolved) {
     const keyOf = (aligned, from, to) => {
       let key = "";
@@ -396,7 +399,7 @@ export function af3MsaFromA3m(alignment, options = {}) {
     // included - 9yrb's paired alignment runs past 8,192 rows, and a sequence only beyond the cap stays unpaired there)
     const kept = pairedRows === null ? null : { ...pairedRows, depth: Math.min(pairedRows.depth, 16384 / 2) };
     // (only a job's alignments name their columns' kinds)
-    unpaired = dedupeUnpairedAgainstPaired(unpaired, kept, options.chainOfColumn, keyOf, columnKinds !== undefined);
+    unpaired = dedupeUnpairedAgainstPaired(unpaired, kept, options.chainOfColumn, keyOf, columnKinds !== undefined, options.profileDepths);
   }
   // 🔴 THE PROFILE IS COMPUTED BEFORE DEDUPLICATION, over the chain's FULL
   // unpaired alignment. AF3's features.py calls get_profile_features on every

@@ -1101,7 +1101,7 @@ export function featuriseProtein(sequence, options = {}) {
     // (the entity is the ligand as the job gives it, before a declared bond takes a leaving atom from one copy: AF3,
     // Protenix and Boltz keep every copy of a job entry one entity - 9sql's seven cacodylates, 9yrb's eight NAGs)
     const given = (options.ligands ?? [])[index] ?? ligand;
-    const identity = `${given.code}|${given.atoms.length}|`
+    const identity = options.stockAf3 && typeof given.smiles === "string" ? `smiles-chain:${index}` : `${given.code}|${given.atoms.length}|`
       + `${given.atoms.map((atom) => `${atom.element}:${atom.charge}`).join(",")}|`
       + `${given.bonds.map((bond) => `${bond.from}-${bond.to}:${bond.order}`).join(",")}`;
     if (!entityOfLigand.has(identity)) entityOfLigand.set(identity, entityOfLigand.size);
@@ -2114,6 +2114,7 @@ export function featuriseProtein(sequence, options = {}) {
     // (an rf3 atomised token reads unknown in every row, which says nothing about the chain's depth)
     if (ownProfile(token) || msaColumnOfToken[token] < 0 || unknownEverywhere[token]) continue;
     const chain = chainOfResidue[residueOfToken[token]];
+    if (options.profileDepths) { depthOfChain.set(chain, Math.min(profileDepth, options.profileDepths[chain])); continue; }
     let deepest = depthOfChain.get(chain) ?? 1;
     for (let row = profileDepth - 1; row >= deepest; row -= 1) {
       const code = codeAt(row, token);

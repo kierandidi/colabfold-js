@@ -1974,6 +1974,7 @@ export function atomBlockDialect(dialect) {
 export function featuriserDialect(dialect) {
   if (dialect === undefined || dialect === null) return {};
   return {
+    stockAf3: dialect === ALPHAFOLD3,
     symmetriseBonds: dialect.symmetriseBonds,
     centreRefConformers: dialect.centreRefConformers,
     rawLastConformer: dialect.rawLastConformer,
