@@ -48,7 +48,7 @@
  * error names the field, because "unsupported job" sends the reader looking.
  */
 import { parseSmiles } from "../../shared/chem/smiles.js";
-import { CONSTRAINT_TYPES, NUCLEIC_TYPES, entitiesProblem, parseBond, parseCrosslink, parsePocket, parseContact }
+import { CONSTRAINT_TYPES, NUCLEIC_TYPES, bondSeparator, entitiesProblem, parseBond, parseCrosslink, parsePocket, parseContact }
   from "./entities.js";
 import { crosslinker } from "../../shared/chem/crosslinkers.js";
 import { userCcdCodes } from "../../shared/af3/featurise/ccd-component.js";
@@ -210,13 +210,16 @@ function openDialectJson({ name, seed, entities }) {
   // are not in it. They agree because both walk the entity list in order and
   // the reader sorts polymers before ligands, which is the same order
   // `expandEntities` numbers them in.
-  const bondedAtomPairs = [];
+  const bondedAtomPairs = [], bondedAtomOrders = [], bondedAtomTypes = [];
   for (const entity of entities ?? []) {
     if (entity.type !== "bond") continue;
     const parsed = parseBond(entity.value);
     if (parsed === null) continue;
     const side = (end) => [end.chain, end.residue, end.atom ?? ""];
     bondedAtomPairs.push([side(parsed.from), side(parsed.to)]);
+    bondedAtomOrders.push({ 1: "sing", 2: "doub", 3: "trip", 4: "quad", 0: "?", [-1]: "arom" }[
+      parsed.order === -2 ? parsed.metalcOrder ?? 1 : parsed.order ?? 1]);
+    bondedAtomTypes.push(parsed.order === -2 ? "metalc" : "covale");
   }
   // ...and the constraints, af3-any-model's `constraints` (docs/input.md there), with the same letters
   const constraints = [];
@@ -252,6 +255,10 @@ function openDialectJson({ name, seed, entities }) {
     modelSeeds: [Number(seed ?? 0)],
     sequences,
     ...(bondedAtomPairs.length === 0 ? {} : { bondedAtomPairs }),
+    // (a bond's order only when one is not single: `A6:NZ = C1:PG`)
+    ...(bondedAtomOrders.every((order) => order === "sing") ? {} : { bondedAtomOrders }),
+    // (and its type only when one is a coordination bond: `A12:SG > B1:ZN`)
+    ...(bondedAtomTypes.every((type) => type === "covale") ? {} : { bondedAtomTypes }),
     ...(constraints.length === 0 ? {} : { constraints }),
     ...(crosslinks.length === 0 ? {} : { crosslinks }),
     // 🔴 AND THE DIALECT IS NAMED EXPLICITLY, THOUGH THE HEADER ABOVE SAYS THE
@@ -665,6 +672,31 @@ export function liftJobTemplates(raw) {
   return lifted;
 }
 
+/** AlphaFold 3's bond orders (folding_input.py, lowercased as it reads them) and what each is to this reader. */
+const BOND_ORDERS = { sing: 1, doub: 2, trip: 3, quad: 4, "?": 0, ".": 0, arom: -1, delo: -1, pi: -1, poly: -1 };
+/**
+ * Typed bonds as colabfold-jax's folding_input reads them (colabfold-cpp job.h validateTypedBonds, twin for twin): a
+ * type is covale or metalc, an order one of AlphaFold 3's in either case, and each list as long as the pairs.
+ */
+function validateTypedBonds(job) {
+  const pairs = job.bondedAtomPairs;
+  if (pairs !== undefined && pairs !== null && !Array.isArray(pairs)) refuse("bondedAtomPairs must be a list");
+  const count = Array.isArray(pairs) ? pairs.length : 0;
+  for (const key of ["bondedAtomTypes", "bondedAtomOrders"]) {
+    const values = job[key];
+    if (values === undefined || values === null) continue;
+    if (!Array.isArray(values) || values.length !== count) refuse(`${key} must match bondedAtomPairs`);
+    for (const value of values) {
+      if (typeof value !== "string") refuse(`${key}: a value that is not a string`);
+      if (key === "bondedAtomTypes") {
+        if (value !== "covale" && value !== "metalc") refuse(`bondedAtomTypes: "${value}" is not covale or metalc`);
+      } else if (!Object.hasOwn(BOND_ORDERS, value.toLowerCase())) {
+        refuse(`bondedAtomOrders: "${value}" is not one of sing, doub, trip, quad, arom, delo, pi, poly, ? or .`);
+      }
+    }
+  }
+}
+
 export function jobFromJson(text) {
   let parsed;
   try {
@@ -683,6 +715,7 @@ export function jobFromJson(text) {
     notes.push(`${jobs.length} jobs in the file; loaded the first`);
   }
   const job = jobs[0] ?? {};
+  validateTypedBonds(job);
   // `userCCD` (components the job defines itself, as mmCIF) is RETURNED, not refused here: the
   // native exporter resolves ligand codes against it before the RCSB, and the page - which would
   // have to hold the chemistry as state nobody can see - refuses it where it applies a job.
@@ -743,8 +776,10 @@ export function jobFromJson(text) {
     if ((entity.ids ?? []).length === 0) polymerChains += entity.copies;
   }
   let ligandAt = polymerChains;
+  const residuesOfId = new Map();   // (a ligand chain's components: one for a SMILES, one a code)
   for (const entity of entities) {
     if (entity.type !== "ligand" && entity.type !== "smiles") continue;
+    for (const id of entity.ids ?? []) residuesOfId.set(id, entity.type === "smiles" ? 1 : entity.value.split(",").length);
     for (const id of entity.ids ?? []) asymOfId.set(id, ligandAt++);
     if ((entity.ids ?? []).length === 0) ligandAt += entity.copies;
   }
@@ -768,9 +803,21 @@ export function jobFromJson(text) {
       if (!Number.isInteger(residue) || residue < 1) {
         refuse(`${where} ${which}: residue ${residue} is not a position`);
       }
+      // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond"; read as
+      // its only component, ["B", 2, "C"] on an ACT bonded the ACT)
+      const residues = residuesOfId.get(String(chain));
+      if (residues !== undefined && residue > residues) {
+        refuse(`${where} ${which}: Invalid residue ID(s) in bond - ligand ${chain} has ${residues}`
+          + ` residue${residues === 1 ? "" : "s"}, not ${residue}`);
+      }
       return { asym, residue, atom: String(atom) };  // asym only sorts ligands
     };
-    bonds.push({ from: end(pair[0], "from"), to: end(pair[1], "to") });
+    // (its order, `bondedAtomOrders`: sing 1, doub 2, trip 3, quad 4, "?" or "." 0 - inferred - and arom, delo, pi or
+    // poly -1, which only RoseTTAFold3's link chemistry reads, as colabfold-jax's _declared_bond_charge does; and a
+    // metalc bond, whatever its order, -2 - a coordination bond, expandEntities' coordinationBonds)
+    const given = BOND_ORDERS[String(job.bondedAtomOrders?.[index] ?? "sing").toLowerCase()];
+    const order = job.bondedAtomTypes?.[index] === "metalc" ? -2 : given;
+    bonds.push({ from: end(pair[0], "from"), to: end(pair[1], "to"), order, ...(order === -2 ? { metalcOrder: given } : {}) });
   }
   // 🔴 A POLYMER-TO-POLYMER BOND IS EACH MODEL'S OWN RULE, AND SAYING SO IS THE POINT. AlphaFold 3 extracts token
   // bonds only where one side is a ligand (`get_polymer_ligand_and_ligand_ligand_bonds`), so a disulfide between two
@@ -780,8 +827,13 @@ export function jobFromJson(text) {
   const ligandAsyms = new Set([...asymOfId.entries()]
     .filter(([, asym]) => asym >= polymerChains).map(([, asym]) => asym));
   const reaching = bonds;
-  const polymerPolymer = bonds.filter((bond) =>
-    !ligandAsyms.has(bond.from.asym) && !ligandAsyms.has(bond.to.asym)).length;
+  const polymerPolymer = bonds.filter((bond) => bond.order !== -2
+    && !ligandAsyms.has(bond.from.asym) && !ligandAsyms.has(bond.to.asym)).length;
+  const coordination = bonds.filter((bond) => bond.order === -2).length;
+  if (coordination > 0) {
+    notes.push(`${coordination} of ${bonds.length} bonded pairs are coordination bonds (metalc): left out of every`
+      + " model's features but RoseTTAFold3's, which refuses them (as colabfold-jax)");
+  }
   if (polymerPolymer > 0) {
     notes.push(`${polymerPolymer} of ${bonds.length} bonded pairs join two polymer residues:`
       + " Boltz-2, IntelliFold-2 and ESMFold2 read them, Protenix and OpenDDE where the residues are not adjacent,"
@@ -872,7 +924,7 @@ export function jobFromJson(text) {
   for (const bond of reaching) {
     const side = (end) => `${letterOf.get(end.asym) ?? "?"}${end.residue}`
       + (end.atom === undefined || end.atom === "" ? "" : `:${end.atom}`);
-    entities.push({ type: "bond", value: `${side(bond.from)} - ${side(bond.to)}`,
+    entities.push({ type: "bond", value: `${side(bond.from)} ${bondSeparator(bond.order, bond.metalcOrder)} ${side(bond.to)}`,
                     copies: 1, modifications: [] });
   }
   // 🔴 THE CONSTRAINTS BECOME ROWS TOO, for the same reasons a bond does, with the page's letters. af3-any-model's

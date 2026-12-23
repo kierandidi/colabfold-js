@@ -120,6 +120,9 @@ export const ALPHAFOLD3 = Object.freeze({
   unresolvedLeavingAtoms: false,
   // a ligand token's MSA query row the protein UNK, not the gap (boltz2: its res_type)
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  // selenomethionine: null is AlphaFold 3's own one token (not written: refused), "met" read as methionine, "atomised"
+  mseResidue: null,
   // boltz2's alignment (_boltz_msa): its protein chains' only, no deletion kept, a profile over every row
   proteinOnlyMsa: false,
   zeroDeletions: false,
@@ -438,6 +441,8 @@ export const OPENBIND0 = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  mseResidue: "atomised",
   proteinOnlyMsa: false,
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -637,6 +642,8 @@ export const OPENDDE = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  mseResidue: "met",
   proteinOnlyMsa: false,
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -965,6 +972,8 @@ export const PROTENIX2 = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  mseResidue: "met",
   proteinOnlyMsa: false,
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -1225,6 +1234,8 @@ export const BOLTZ2 = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: true,
+  ligandResidueRestype: false,
+  mseResidue: "met",
   proteinOnlyMsa: true,
   zeroDeletions: true,
   profileOverAllRows: true,
@@ -1361,6 +1372,8 @@ export const INTELLIFOLD2 = Object.freeze({
   modifiedProteinLetter: true,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  mseResidue: "met",
   proteinOnlyMsa: true,   // (IntelliFold's boltz-derived featuriser: protein chains' MSAs only)
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -1592,6 +1605,8 @@ export const ROSETTAFOLD3 = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: false,
   ligandMsaUnk: true,   // (atomworks: a token with no alignment reads its restype in row 0, UNK for a ligand)
+  ligandResidueRestype: true,   // (atomworks encodes a ligand token's residue NAME: a free GLU is 6, an A 21, a DA 26 - featurise.js)
+  mseResidue: "atomised",
   proteinOnlyMsa: true,   // (atomworks: one a3m per PROTEIN entity)
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -1754,6 +1769,8 @@ export const CHAI1 = Object.freeze({
   modifiedProteinLetter: false,
   unresolvedLeavingAtoms: true,
   ligandMsaUnk: false,
+  ligandResidueRestype: false,
+  mseResidue: "atomised",
   proteinOnlyMsa: false,
   zeroDeletions: false,
   profileOverAllRows: false,
@@ -1966,6 +1983,8 @@ export function featuriserDialect(dialect) {
     modifiedProteinLetter: dialect.modifiedProteinLetter,
     unresolvedLeavingAtoms: dialect.unresolvedLeavingAtoms,
     ligandMsaUnk: dialect.ligandMsaUnk,
+    ligandResidueRestype: dialect.ligandResidueRestype,
+    mseResidue: dialect.mseResidue,
     proteinOnlyMsa: dialect.proteinOnlyMsa,
     zeroDeletions: dialect.zeroDeletions,
     profileOverAllRows: dialect.profileOverAllRows,

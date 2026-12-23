@@ -347,15 +347,18 @@ export function featuriseBioemu2(job, options = {}) {
     });
   });
 
-  // declared covalent bonds (System.bonds -> _add_extra_covalent_bonds)
+  // declared covalent bonds (System.bonds -> _add_extra_covalent_bonds); a coordination bond is resolved as one is, and
+  // refused in the same words, then left out of the features
   const keyIndex = new Map(atomKeys.map((k, i) => [k.join("\u0000"), i]));
-  for (const [first, second] of bonds) {
-    const a = keyIndex.get(first.join("\u0000"));
-    const b = keyIndex.get(second.join("\u0000"));
-    if (a === undefined || b === undefined) {
-      throw new Error(`BioEmu2: the declared bond ${JSON.stringify([first, second])} names an atom that is not there`);
+  for (const [list, kept] of [[bonds, true], [job.coordinationBonds ?? [], false]]) {
+    for (const [first, second] of list) {
+      const a = keyIndex.get(first.join("\u0000"));
+      const b = keyIndex.get(second.join("\u0000"));
+      if (a === undefined || b === undefined) {
+        throw new Error(`BioEmu2: the declared bond ${JSON.stringify([first, second])} names an atom that is not there`);
+      }
+      if (kept) bondIndex.push([a, b]);
     }
-    bondIndex.push([a, b]);
   }
 
   const T = nTokens;
@@ -661,6 +664,14 @@ function contactFeatures(contacts, chainInfo, residueOfAtom, tokenOfAtom, atomNa
  * job form featuriseBioemu2 takes. Copies expand: `id: ["A", "B"]` is two
  * chains with the same content.
  */
+/**
+ * Every bond a job declares - its covalent ones, then its coordination (metalc) ones: what the physicality report checks
+ * and the structure's LINK records state, though the features read only the covalent ones (bioemu2_export.h's twin).
+ */
+export function bioemu2DeclaredBonds(job) {
+  return [...(job?.bondedAtomPairs ?? []), ...(job?.coordinationBonds ?? [])];
+}
+
 export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven = false } = {}) {
   const chains = [];
   if (!Array.isArray(json.sequences)) throw new Error("BioEmu2: the job has no sequences");
@@ -704,9 +715,24 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
   if (pairedPath && !pairedA3mGiven && proteins.size > 1) {     // (only a heteromer has paired rows)
     throw new Error("BioEmu2: pairedMsaPath is not read - inline the alignments instead, or give them with --a3m and --paired-a3m");
   }
-  const bondedAtomPairs = [...(json.bondedAtomPairs ?? [])];
+  // (a metalc bond is a coordination bond, kept apart: colabfold-jax's bioemu2_features reads covalent_bond_pairs,
+  // which leaves it out, and only its physicality report reads every declared bond - bioemu2_features.h Job's twin)
+  // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond", the sentence
+  // jobFromJson gives every other family)
+  (json.bondedAtomPairs ?? []).forEach((pair, i) => pair.forEach(([id, residue], side) => {
+    const chain = chains.find((c) => c.id === id);
+    if (chain?.kind !== "ligand") return;
+    const residues = chain.smiles !== null && chain.smiles !== undefined ? 1 : (chain.ccdCodes ?? []).length;
+    if (residue > residues) {
+      throw new Error(`bondedAtomPairs[${i}] ${side === 0 ? "from" : "to"}: Invalid residue ID(s) in bond - ligand ${id}`
+        + ` has ${residues} residue${residues === 1 ? "" : "s"}, not ${residue}`);
+    }
+  }));
+  const types = json.bondedAtomTypes ?? [];
+  const bondedAtomPairs = (json.bondedAtomPairs ?? []).filter((_, i) => types[i] !== "metalc");
+  const coordinationBonds = (json.bondedAtomPairs ?? []).filter((_, i) => types[i] === "metalc");
   crosslinkChains(json.crosslinks ?? [], chains, bondedAtomPairs);
-  return { chains, bondedAtomPairs };
+  return { chains, bondedAtomPairs, ...(coordinationBonds.length > 0 ? { coordinationBonds } : {}) };
 }
 
 /** A..Z, then AA, AB, ... - a fresh chain id, as the page letters chains (fold/input/entities.js chainLetter). */

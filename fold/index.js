@@ -33,6 +33,7 @@ export {
   BIOEMU2_COUNTS, BIOEMU2_DEFAULT_STEPS, bioemu2ContactsFromRows, bioemu2Features, bioemu2Network,
   bioemu2ViewerTokens, loadBioemu2Weights, releaseBioemu2, x0FromPdb,
 } from "./bioemu2/model.js";
+export { bioemu2DeclaredBonds } from "../shared/bioemu2/featurise.js";
 export {
   alignSequentially, ensembleContacts, ensemblePca, orderAlongPc1, representativeAtoms,
   representativeWeights,
@@ -51,7 +52,7 @@ export {
   COMMON_IONS, COMMON_LIGANDS, COMMON_MODIFICATIONS, DEFAULT_CONSTRAINT_DISTANCE, ENTITY_LABELS,
   ENTITY_TYPES, MENU_CODES, MSA_KINDS, POLYMER_TYPES, TEMPLATE_KINDS,
   entitiesFromText, entitiesProblem, entityProblem, expandEntities, foldModificationRows,
-  modificationRows, newEntity, parseBond, parseContact, parseCrosslink,
+  modificationRows, newEntity, bondSeparator, parseBond, parseContact, parseCrosslink,
   parseModification, parsePocket, rowChains, templateAsked, templateKind,
   templateProblem,
 } from "./input/entities.js";

@@ -260,6 +260,45 @@ export function rdkitViewOfGraph(graph, presetTags = null) {
   return { atoms: all, bonds, atomBonds, heavyCount: n, rdOf };
 }
 
+/**
+ * Each heavy atom of `graph` (its hydrogens as counts) that RDKit's legacy stereo perception calls a possible
+ * tetrahedral centre - legal, its neighbours' CIP ranks all distinct (canon_rank.h possibleStereoCentres). rf3's
+ * stereocentres of a component with no hydrogens or no usable conformer (featurise.js componentStereoCentres).
+ */
+export function possibleStereoCentres(graph) {
+  const molecule = rdkitMolecule(graph);
+  const flagPossible = new Array(graph.atoms.length).fill(false);
+  legacyStereoPerception({ graph, ...molecule, flagPossible });
+  return flagPossible;
+}
+
+/**
+ * A CCD component's stereocentres as colabfold-jax's _cif_centres finds them (FindMolChiralCenters, legacy, after
+ * AssignStereochemistryFrom3D): `handed[i]`, null or {order, tag} - the chiral tag its conformer gives atom i (CHI_CW
+ * or CHI_CCW) relative to `order`, its neighbours in the component's bond order (heavy-atom indices, "H" for a
+ * hydrogen). Every atom given a CIP code, and with `includeUnassigned` every atom marked _ChiralityPossible.
+ */
+export function conformerStereoCentres(graph, handed, includeUnassigned) {
+  const molecule = rdkitMolecule(graph);
+  const { atoms, atomBonds, other } = molecule;
+  handed.forEach((hand, i) => {
+    if (hand === null) return;
+    const ref = atomBonds[i].map((b) => other(b, i));
+    for (let k = 0; k < atoms[i].hs; k += 1) ref.push("H");
+    if (ref.length !== hand.order.length) return;
+    let tag = hand.tag;
+    if (countSwaps(ref, hand.order) % 2) tag = tag === CHI_CCW ? CHI_CW : CHI_CCW;
+    atoms[i].tag = tag;
+  });
+  const flagPossible = includeUnassigned ? new Array(atoms.length).fill(false) : undefined;
+  const cipOut = new Array(atoms.length).fill(null);
+  legacyStereoPerception({ graph, ...molecule, flagPossible, cipOut });
+  // (every atom whose tag the perception keeps - a CIP-coded centre, and a ring cis/trans atom, which keeps its tag and
+  // gets no code - as stock atomworks' get_chiral_centers takes every stereogenic tag; colabfold-jax's
+  // FindMolChiralCenters reports the CIP-coded ones alone)
+  return atoms.map((atom, i) => cipOut[i] !== null || atom.tag !== CHI_UNSPECIFIED || (includeUnassigned && flagPossible[i]));
+}
+
 // ------------------------------------------------------------ Aromaticity.cpp
 
 const VACANT = 0;
@@ -735,7 +774,15 @@ function legacyStereoPerception(context) {
     let unassigned = 0;
     for (let i = 0; i < atoms.length; i += 1) {
       const tag = atoms[i].tag;
-      if (tag === CHI_UNSPECIFIED) continue;
+      if (tag === CHI_UNSPECIFIED) {
+        // (flagPossibleStereoCenters: an untagged atom is marked _ChiralityPossible on the ranks of this round)
+        if (context.flagPossible !== undefined && cip[i] === null) {
+          getRanks();
+          const { legal, dupes } = potentialCentre(i, ranks);
+          if (legal && !dupes) context.flagPossible[i] = true;
+        }
+        continue;
+      }
       if (cip[i] !== null) continue;
       getRanks();
       const { legal, dupes } = potentialCentre(i, ranks);
@@ -837,6 +884,16 @@ function legacyStereoPerception(context) {
     }
   }
 
+  // (flagPossible, when asked: each atom RDKit's legacy perception would mark _ChiralityPossible - a legal centre
+  // whose neighbours' CIP ranks all differ; FindMolChiralCenters(includeUnassigned=True) - possibleStereoCentres)
+  if (context.flagPossible !== undefined) {
+    getRanks();
+    for (let i = 0; i < atoms.length; i += 1) {
+      const { legal, dupes } = potentialCentre(i, ranks);
+      if (legal && !dupes) context.flagPossible[i] = true;
+    }
+  }
+
   // cleanIt: ring stereo special cases (findChiralAtomSpecialCases), then
   // every tag without a CIP code or a ring-stereo partner is removed.
   const ringCandidate = new Map();
@@ -914,5 +971,8 @@ function legacyStereoPerception(context) {
       && (!possible[i] || !hasRingProp[i])) {
       atoms[i].tag = CHI_UNSPECIFIED;
     }
+    // (a ring-stereo atom is _ChiralityPossible too)
+    if (context.flagPossible !== undefined && possible[i] && hasRingProp[i]) context.flagPossible[i] = true;
   }
+  if (context.cipOut !== undefined) cip.forEach((code, i) => { context.cipOut[i] = code; });
 }

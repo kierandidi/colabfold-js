@@ -73,6 +73,9 @@ export const isChainEntity = (entity) => CHAIN_TYPES.includes(entity.type);
  *
  *     A12:SG - B1:C25      a covalent bond between two named atoms
  *     A12 - B30            the same, letting each side default its atom
+ *     A6:NZ = C1:PG        a double bond (`#` a triple, `~` an order left to infer - the job's `?` - and `*`
+ *                          aromatic): the job's `bondedAtomOrders`, which only RoseTTAFold3's link chemistry
+ *                          reads - every model's bond features keep their own encoding
  *
  * 🔴 CHAINS ARE LETTERS, AS THEY ARE EVERYWHERE THE READER LOOKS - the viewer,
  * the PDB, and AlphaFold 3's own `bondedAtomPairs`. They are resolved against
@@ -81,11 +84,26 @@ export const isChainEntity = (entity) => CHAIN_TYPES.includes(entity.type);
  * underneath it, which is why the row sits with them rather than in a second
  * list somewhere else.
  */
+/** A bond row's separator for an order - and a coordination bond's, `>` then its own order unless that is single. */
+export function bondSeparator(order, metalcOrder) {
+  const mark = { 2: "=", 3: "#", 4: "$", 0: "~", [-1]: "*" };
+  return order === -2 ? `>${mark[metalcOrder ?? 1] ?? ""}` : mark[order] ?? "-";
+}
+
 export function parseBond(value) {
-  const text = String(value ?? "").trim();
+  let text = String(value ?? "").trim();
   if (text === "") return null;
-  const sides = text.split("-");
-  if (sides.length !== 2) return null;
+  // (a coordination bond keeps its order too, written straight after the `>`: `>=` its "doub", `>~` its "?"; `>` alone
+  // its "sing" - so a metalc bond round-trips with the order the job gave it)
+  let metalcOrder;
+  const arrow = text.indexOf(">");
+  if (arrow >= 0 && "-=#$~*".includes(text[arrow + 1] ?? ">")) {
+    metalcOrder = { "-": 1, "=": 2, "#": 3, "$": 4, "~": 0, "*": -1 }[text[arrow + 1]];
+    text = text.slice(0, arrow + 1) + text.slice(arrow + 2);
+  }
+  const separators = text.match(/[-=#$~*>]/g) ?? [];
+  if (separators.length !== 1) return null;
+  const sides = text.split(separators[0]);
   const end = (side) => {
     const match = /^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$/.exec(side);
     if (match === null) return null;
@@ -95,7 +113,11 @@ export function parseBond(value) {
   const from = end(sides[0]);
   const to = end(sides[1]);
   if (from === null || to === null) return null;
-  return { from, to };
+  // (the job's bondedAtomOrders: `$` its "quad", 0 its "?", -1 its "arom"; and -2 a COORDINATION bond, its
+  // bondedAtomTypes "metalc" - `A12:SG > B1:ZN`)
+  const order = { "=": 2, "#": 3, "$": 4, "~": 0, "*": -1, ">": -2 }[separators[0]];
+  if (order === -2 && metalcOrder !== undefined && metalcOrder !== 1) return { from, to, order, metalcOrder };
+  return order === undefined ? { from, to } : { from, to, order };   // (no order: a single bond)
 }
 
 /** One end of a constraint: `A12`, or a ligand atom `B1:PG`. */
@@ -495,11 +517,6 @@ export function modificationProblem(modification, sequence) {
   if (!/^[A-Z0-9]{1,5}$/.test(code)) {
     return "A CCD code is 1-5 letters or digits, like SEP or PTR";
   }
-  if (code === "MSE") {
-    // Better said here than discovered as a wrong token count later.
-    return "MSE is not supported yet: AF3 treats it as methionine rather than "
-      + "as a modified residue";
-  }
   if (!Number.isInteger(modification.position) || modification.position < 1) {
     return "A position is a whole number, counting from 1";
   }
@@ -825,7 +842,7 @@ export function expandEntities(entities) {
   // in `chains`, then each ligand - which is the order `featuriseProtein`
   // assigns `asymId` in, so one number reaches the featuriser and no second
   // convention is invented on the way.
-  const bonds = [];
+  const bonds = [], coordinationBonds = [];
   for (const entity of entities) {
     if (entity.type !== "bond") continue;
     const parsed = parseBond(entity.value);
@@ -843,7 +860,11 @@ export function expandEntities(entities) {
       // atomised residue, and featuriseProtein refuses by NAME when it does.
       ...(side.atom === null ? {} : { atom: side.atom }),
     });
-    bonds.push({ from: end(parsed.from), to: end(parsed.to) });
+    // 🔴 A COORDINATION BOND (metalc) IS NOT A BOND ROW: colabfold-jax leaves it out of every gather but rf3's
+    // (covalent_bond_pairs - the leaving atoms, the token bonds, the declared polymer bonds), so it is kept apart, and
+    // the one featuriser that would keep it (declaredPolymerBonds "ligand") refuses it by name
+    if (parsed.order === -2) { coordinationBonds.push({ from: end(parsed.from), to: end(parsed.to) }); continue; }
+    bonds.push({ from: end(parsed.from), to: end(parsed.to), ...(parsed.order === undefined ? {} : { linkOrder: parsed.order }) });
   }
   const letterAsym = (letter) => letter.split("").reduce(
     (total, character) => total * 26 + (character.charCodeAt(0) - 64), 0) - 1;
@@ -902,6 +923,7 @@ export function expandEntities(entities) {
     chains, chainKinds, chainMsa, ligandCodes, modifications, templates,
     chainIds: chainIdsByAsym(polymerIds, ligandIds),
     ...(bonds.length === 0 ? {} : { bonds }),
+    ...(coordinationBonds.length === 0 ? {} : { coordinationBonds }),
     ...(constraints.length === 0 ? {} : { constraints }),
     sequence: chains.join(":"),
   };
