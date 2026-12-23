@@ -509,11 +509,30 @@ export function residuesFromCif(text, chain, policy = {}) {
   // (and a modified amino acid - its CCD parent standard - in the polymer: see keepsHetero in template-input.js)
   const labelled = (atom) => Number.isInteger(atom.labelSeq);
   const parsed = parseCIFAtoms(text);
+  const polySeq = parseCIFPolySeq(text);
+  const validEntity = (entity) => entity !== "" && entity !== "." && entity !== "?";
+  const hasEntityCol = parsed.some((atom) => validEntity(atom.entity));
+  const chainAtomEntities = new Map();
+  for (const atom of parsed) {
+    if (atom.hetero || !validEntity(atom.entity)) continue;
+    if (!chainAtomEntities.has(atom.chain)) chainAtomEntities.set(atom.chain, new Set());
+    chainAtomEntities.get(atom.chain).add(atom.entity);
+  }
+  const isPolymerEntity = (atom) => {
+    if (!hasEntityCol) return true;
+    if (!validEntity(atom.entity)) return false;
+    if (polySeq.size > 0) return polySeq.has(atom.entity);
+    const known = chainAtomEntities.get(atom.chain);
+    return known === undefined || known.has(atom.entity);
+  };
+  const polymerHet = (atom) => labelled(atom) && isPolymerEntity(atom)
+    && (atom.resName === "MSE" || keepsHetero(atom.resName) || policy.modified === "drop_hit");
+  const atoms = parsed.filter((atom) => (!atom.hetero || polymerHet(atom)) && Number.isFinite(atom.x));
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its
   // number i - colabfold-cpp 2580d57, alphafold3 structure/parsing.py:1212-1225)
   const rank = new Map();
   if (!text.includes("_entity_poly_seq.") && !text.includes("_pdbx_poly_seq_scheme.")) {
-    for (const atom of parsed) {
+    for (const atom of atoms) {
       if (!labelled(atom)) continue;
       if (!rank.has(atom.chain)) rank.set(atom.chain, new Map());
       const ranks = rank.get(atom.chain), key = `${atom.labelSeq}\u0000${atom.iCode ?? ""}`;
@@ -521,11 +540,6 @@ export function residuesFromCif(text, chain, policy = {}) {
       atom.labelSeq = ranks.get(key);
     }
   }
-  const hasLabelSeq = parsed.some((atom) => !atom.hetero && Number.isInteger(atom.labelSeq));
-  const polymerHet = (atom) => (!hasLabelSeq || Number.isInteger(atom.labelSeq))
-    && (atom.resName === "MSE" || keepsHetero(atom.resName)
-        || (policy.modified === "drop_hit" && hasLabelSeq));
-  const atoms = parsed.filter((atom) => (!atom.hetero || polymerHet(atom)) && Number.isFinite(atom.x));
   // (an atom at occupancy 0 is still a template atom, as AlphaFold 3 has it - its template atom mask is 1 for every atom
   // present - and occupancy only chooses between alternate locations; colabfold-cpp#3, twin of templates.h)
   const wanted = chain ?? atoms[0]?.chain;
@@ -557,14 +571,14 @@ export function residuesFromCif(text, chain, policy = {}) {
     if (!residue.atoms.has(atom.name)) residue.atoms.set(atom.name, [atom.x, atom.y, atom.z]);
   }
   order.forEach((residue) => finishResidue(residue, { arginines: policy.arginines !== false }));
-  const entityOf = () => (atoms.find((atom) => atom.chain === wanted && !atom.hetero && atom.entity !== "")
-    ?? atoms.find((atom) => atom.chain === wanted && atom.entity !== ""))?.entity;
+  const entityOf = () => (atoms.find((atom) => atom.chain === wanted && !atom.hetero && validEntity(atom.entity))
+    ?? atoms.find((atom) => atom.chain === wanted && validEntity(atom.entity)))?.entity;
   // (AF3, policy.wholeSequence: the chain's unresolved residues too, from its entity's _entity_poly_seq - each with its
   // restype and no atoms, numbered by label_seq_id so a job's templateIndices reach it; the resolved residues keep their
   // order. cpp templates.h residuesFromCif is the twin.)
   if (policy.wholeSequence === true && order.length > 0 && order.every((residue) => Number.isInteger(residue.labelSeq))) {
     const entity = entityOf();
-    const sequence = entity === undefined ? undefined : parseCIFPolySeq(text).get(entity);
+    const sequence = entity === undefined ? undefined : polySeq.get(entity);
     if (sequence !== undefined) {
       const have = new Set(order.map((residue) => residue.labelSeq));
       for (const [num, monId] of sequence) {
@@ -580,7 +594,7 @@ export function residuesFromCif(text, chain, policy = {}) {
   let fullSequence;
   if (policy.realign === "boltz_offset") {
     const entity = entityOf();
-    fullSequence = entity === undefined ? undefined : parseCIFPolySeq(text).get(entity)?.map(([, monId]) => monId);
+    fullSequence = entity === undefined ? undefined : polySeq.get(entity)?.map(([, monId]) => monId);
   }
   return {
     chain: wanted,

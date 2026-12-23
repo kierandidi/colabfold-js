@@ -1735,14 +1735,16 @@ export function featuriseProtein(sequence, options = {}) {
   if (options.atomizeLigandBonded === true && ligands.length > 1) {
     const base = chains.length, root = ligands.map((_, k) => k);
     const find = (k) => (root[k] === k ? k : (root[k] = find(root[k])));
-    let merged = false;
+    let hasLigandBond = false;
     for (const bond of options.bonds ?? []) {
       const a = bond.from.asym - base, c = bond.to.asym - base;
-      if (a < 0 || c < 0 || a >= ligands.length || c >= ligands.length || a === c) continue;
+      if (a < 0 || c < 0 || a >= ligands.length || c >= ligands.length) continue;
+      hasLigandBond = true;
+      if (a === c) continue;
       const ra = find(a), rc = find(c);
-      if (ra !== rc) { root[Math.max(ra, rc)] = Math.min(ra, rc); merged = true; }
+      if (ra !== rc) root[Math.max(ra, rc)] = Math.min(ra, rc);
     }
-    if (merged) {
+    if (hasLigandBond) {
       const membersOf = new Map();
       ligands.forEach((_, k) => {
         const r = find(k);
@@ -1752,7 +1754,7 @@ export function featuriseProtein(sequence, options = {}) {
       const edgesOf = new Map();
       for (const bond of options.bonds ?? []) {
         const a = bond.from.asym - base, c = bond.to.asym - base;
-        if (a < 0 || c < 0 || a >= ligands.length || c >= ligands.length || a === c) continue;
+        if (a < 0 || c < 0 || a >= ligands.length || c >= ligands.length) continue;
         const r = find(a);
         if (r !== find(c)) continue;
         if (!edgesOf.has(r)) edgesOf.set(r, []);
@@ -1771,10 +1773,17 @@ export function featuriseProtein(sequence, options = {}) {
         const inc = Array.from({ length: n }, () => []);
         for (const e of edges) {
           const i = idxOf.get(e.a), j = idxOf.get(e.c);
-          cells[i * n + j].push(`${e.ra}:${e.aa}->${e.rc}:${e.ac}:${e.order}`);
-          cells[j * n + i].push(`${e.rc}:${e.ac}->${e.ra}:${e.aa}:${e.order}`);
-          inc[i].push(`${e.ra}:${e.aa}->${labels[j]}:${e.rc}:${e.ac}:${e.order}`);
-          inc[j].push(`${e.rc}:${e.ac}->${labels[i]}:${e.ra}:${e.aa}:${e.order}`);
+          if (i === j) {
+            const p1 = `${e.ra}:${e.aa}`, p2 = `${e.rc}:${e.ac}`;
+            const loop = `${p1 <= p2 ? `${p1}--${p2}` : `${p2}--${p1}`}:${e.order}`;
+            cells[i * n + i].push(loop);
+            inc[i].push(`self:${loop}`);
+          } else {
+            cells[i * n + j].push(`${e.ra}:${e.aa}->${e.rc}:${e.ac}:${e.order}`);
+            cells[j * n + i].push(`${e.rc}:${e.ac}->${e.ra}:${e.aa}:${e.order}`);
+            inc[i].push(`${e.ra}:${e.aa}->${labels[j]}:${e.rc}:${e.ac}:${e.order}`);
+            inc[j].push(`${e.rc}:${e.ac}->${labels[i]}:${e.ra}:${e.aa}:${e.order}`);
+          }
         }
         const adjKey = cells.map((list) => (list.length === 0 ? "" : list.sort().join("\u0000")));
         const nodeSig = labels.map((lbl, i) => `${lbl}|${inc[i].sort().join(";")}`);
@@ -1782,7 +1791,7 @@ export function featuriseProtein(sequence, options = {}) {
           const i = idxOf.get(e.a), j = idxOf.get(e.c);
           const u = `${nodeSig[i]}@${e.ra}:${e.aa}`;
           const v = `${nodeSig[j]}@${e.rc}:${e.ac}`;
-          return `${u < v ? `${u}--${v}` : `${v}--${u}`}:${e.order}`;
+          return `${i === j ? "self:" : ""}${u < v ? `${u}--${v}` : `${v}--${u}`}:${e.order}`;
         }).sort();
         const key = `${n}\u0000${[...nodeSig].sort().join("\u0001")}\u0002${edgeKeys.join("\u0003")}`;
         return { n, adjKey, nodeSig, key };
@@ -1822,6 +1831,7 @@ export function featuriseProtein(sequence, options = {}) {
           const u = order[depth];
           for (const v of cands[u]) {
             if (used[v]) continue;
+            if (g1.adjKey[u * n + u] !== g2.adjKey[v * n + v]) continue;
             let ok = true;
             for (let k = 0; k < depth; k += 1) {
               const w = order[k], pw = map[w];
@@ -1842,16 +1852,13 @@ export function featuriseProtein(sequence, options = {}) {
         const r = find(k);
         if (r !== k) return;
         const members = membersOf.get(r);
-        let key, graph = null;
-        if (members.length === 1) {
-          key = `1\u0000${ligandIdentity[members[0]]}`;
-        } else {
-          graph = buildUnitGraph(members, edgesOf.get(r) ?? []);
-          key = graph.key;
-        }
+        const unitEdges = edgesOf.get(r) ?? [];
+        const graph = members.length === 1 && unitEdges.length === 0 ? null : buildUnitGraph(members, unitEdges);
+        const key = graph === null ? `1\u0000${ligandIdentity[members[0]]}` : graph.key;
         let bucket = entityOfKey.get(key);
         if (bucket === undefined) { bucket = []; entityOfKey.set(key, bucket); }
-        let found = bucket.find((entry) => entry.graph === null || graphsIsomorphic(entry.graph, graph));
+        let found = bucket.find((entry) => (entry.graph === null && graph === null)
+          || (entry.graph !== null && graph !== null && graphsIsomorphic(entry.graph, graph)));
         if (found === undefined) {
           ligandEntities += 1;
           found = { graph, entity: polymerEntities + ligandEntities };

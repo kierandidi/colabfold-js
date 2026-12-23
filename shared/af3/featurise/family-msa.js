@@ -121,7 +121,7 @@ export function boltzChainMsa(paired, unpaired, maxSeqs = 8192) {
   const P = fastaRecords(paired), U = fastaRecords(unpaired);
   const csv = [];
   for (let i = 0; i < P.length; i += 1) {
-    if (/[^-]/.test(P[i].row)) {
+    if (/[A-Z]/.test(P[i].row)) {
       csv.push({ key: i, row: P[i].row });
       if (csv.length >= maxSeqs) break;
     }

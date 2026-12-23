@@ -152,11 +152,12 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       isoEdge(9, "C", 10, "N"), isoEdge(10, "C", 11, "N"), isoEdge(11, "C", 6, "N"),
       isoEdge(6, "CB", 9, "CB"), isoEdge(7, "CB", 10, "CB"), isoEdge(8, "CB", 11, "CB"),
     ];
-    // Permuted copy of triangular prism with reversed bond directionality must share entityId with prism1
+    // Genuinely vertex-permuted copy of triangular prism (0..5 -> [4,1,5,2,0,3] + 12 = [16,13,17,14,12,15])
+    // with reversed bond directionality and scrambled edge order must share entityId with prism1
     const prism2 = [
-      isoEdge(13, "N", 12, "C"), isoEdge(14, "N", 13, "C"), isoEdge(12, "N", 14, "C"),
-      isoEdge(16, "N", 15, "C"), isoEdge(17, "N", 16, "C"), isoEdge(15, "N", 17, "C"),
-      isoEdge(15, "CB", 12, "CB"), isoEdge(16, "CB", 13, "CB"), isoEdge(17, "CB", 14, "CB"),
+      isoEdge(15, "CB", 17, "CB"), isoEdge(13, "N", 16, "C"), isoEdge(12, "N", 14, "C"),
+      isoEdge(17, "N", 13, "C"), isoEdge(14, "CB", 16, "CB"), isoEdge(15, "N", 12, "C"),
+      isoEdge(16, "N", 17, "C"), isoEdge(12, "CB", 13, "CB"), isoEdge(14, "N", 15, "C"),
     ];
     const iso = featuriseProtein("AC", {
       ...rf3,
@@ -169,6 +170,39 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
     assert.notEqual(iso.entityId[tPrism1], iso.entityId[tK33], "triangular prism and K_{3,3} must have distinct entityIds");
     assert.equal(iso.entityId[tPrism1], iso.entityId[tPrism2], "isomorphic permuted prism must share entityId");
     assert.notEqual(iso.symId[tPrism1], iso.symId[tPrism2]);
+    // Intra-ligand declared bond (a === c) must distinguish merged units ([2, 3]) and still match when isomorphic
+    const dimA = mergeLig(ALA, ALA);
+    const intraDiff = featuriseProtein("AC", {
+      ...rf3,
+      ligands: [dimA, l2, dimA, l4],
+      bonds: [
+        { from: { asym: 1, residue: 1, atom: "C" }, to: { asym: 2, residue: 1, atom: "N" } },
+        { from: { asym: 3, residue: 1, atom: "C" }, to: { asym: 4, residue: 1, atom: "N" } },
+        { from: { asym: 3, residue: 1, atom: "CB" }, to: { asym: 3, residue: 2, atom: "CB" } },
+      ],
+    });
+    const u1Start = 2;
+    const u2Start = 2 + dimA.atoms.length + l2.atoms.length;
+    assert.deepEqual([intraDiff.entityId[u1Start], intraDiff.entityId[u2Start]], [2, 3]);
+    const intraSame = featuriseProtein("AC", {
+      ...rf3,
+      ligands: [dimA, l2, l4, dimA],
+      bonds: [
+        { from: { asym: 1, residue: 1, atom: "C" }, to: { asym: 2, residue: 1, atom: "N" } },
+        { from: { asym: 1, residue: 1, atom: "CB" }, to: { asym: 1, residue: 2, atom: "CB" } },
+        { from: { asym: 4, residue: 1, atom: "C" }, to: { asym: 3, residue: 1, atom: "N" } },
+        { from: { asym: 4, residue: 2, atom: "CB" }, to: { asym: 4, residue: 1, atom: "CB" } },
+      ],
+    });
+    assert.deepEqual([intraSame.entityId[u1Start], intraSame.entityId[u2Start]], [2, 2]);
+    assert.notEqual(intraSame.symId[u1Start], intraSame.symId[u2Start]);
+    // Single-chain ligand with intra-chain CB-CB bond is also a distinct entity from an unbonded copy
+    const intraSingle = featuriseProtein("AC", {
+      ...rf3,
+      ligands: [dimA, dimA],
+      bonds: [{ from: { asym: 2, residue: 1, atom: "CB" }, to: { asym: 2, residue: 2, atom: "CB" } }],
+    });
+    assert.deepEqual([intraSingle.entityId[2], intraSingle.entityId[2 + dimA.atoms.length]], [2, 3]);
     // steerTokens and TM scores read outputAsymId when ligands merged into one asymId
     const steered = steerTokens(rev, { binder: 2, contacts: [{ asym: 0, residue: 1 }] });
     assert.equal(steered.binder.length, l2.atoms.length);
@@ -247,6 +281,18 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
         assert.deepEqual(Array.from(batch.msaPaired.subarray(2 * batch.tokens, 3 * batch.tokens)), [1, 1, 1, 1, 1, 1, 1, 1]);
       }
     }
+    // Insertion-only paired A3M placeholders (--a--) must not consume maxSeqs budget or drop the terminal hit
+    const insRows = (n) => Array.from({ length: n }, (_, i) => `>ins${i}\n--${String.fromCharCode(97 + (i % 26))}--`).join("\n");
+    const insPairedA = [">q\nACDE", insRows(8192), ">term\nACDG"].join("\n") + "\n";
+    const insPairedB = [">q\nFGHI", insRows(8192), ">term\nFGHK"].join("\n") + "\n";
+    assert.deepEqual(boltzChainMsa(insPairedA, ">q\nACDE\n", 8192).map((r) => r.key), [0, 8193]);
+    assert.deepEqual(boltzChainMsa(insPairedB, ">q\nFGHI\n", 8192).map((r) => r.key), [0, 8193]);
+    const insBatch = af3BatchFromA3m("ACDE:FGHI", {
+      perChain: { paired: [insPairedA, insPairedB], unpaired: [">q\nACDE\n", ">q\nFGHI\n"] },
+    }, { ...featuriserDialect(DIALECTS.boltz2), modelName: "boltz2" }).batch;
+    assert.equal(insBatch.msa[2 * insBatch.tokens + 3], 7);
+    assert.equal(insBatch.msa[2 * insBatch.tokens + 7], 11);
+    assert.deepEqual(Array.from(insBatch.msaPaired.subarray(2 * insBatch.tokens, 3 * insBatch.tokens)), [1, 1, 1, 1, 1, 1, 1, 1]);
     // IntelliFold-2 honors maxSeqs=16384 (>8192 non-gap paired rows) while Boltz-2 caps at 8192
     const aa = "ACDEFGHIKLMNPQRSTVWY";
     const densePaired = Array.from({ length: 8200 }, (_, i) => {
@@ -277,6 +323,47 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
     const res = residuesFromCif(unsorted, "A", templatePolicyFor(DIALECTS.boltz2));
     assert.deepEqual(res.fullSequence, ["ALA", "GLY", "VAL"]);
     assert.deepEqual(res.residues.map((r) => r.resName), ["ALA", "GLY", "VAL"]);
+    // Polymer MSE + free SEP sharing auth_asym_id keeps sequence "M" (both with and without _entity_poly_seq)
+    const mseWithFreeSep = mkCif([[1, 1, "MSE"]], [
+      ...bbRows(1, "HETATM", "MSE", 1, 1, 0),
+      "HETATM 4 N . SEP B 2 . ? 10 0 0 1 101 SEP A N",
+      "HETATM 5 CA . SEP B 2 . ? 11.4 0 0 1 101 SEP A CA",
+      "HETATM 6 C . SEP B 2 . ? 12.5 1 0 1 101 SEP A C",
+    ]);
+    assert.equal(residuesFromCif(mseWithFreeSep, "A").sequence, "M");
+    assert.deepEqual(residuesFromCif(mseWithFreeSep, "A").residues.map((r) => r.resName), ["MSE"]);
+    const mseNoPolySeq = [
+      "data_mse_free_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",
+      "_atom_site.label_alt_id", "_atom_site.label_comp_id", "_atom_site.label_asym_id", "_atom_site.label_entity_id",
+      "_atom_site.label_seq_id", "_atom_site.pdbx_PDB_ins_code", "_atom_site.Cartn_x", "_atom_site.Cartn_y",
+      "_atom_site.Cartn_z", "_atom_site.occupancy", "_atom_site.auth_seq_id", "_atom_site.auth_comp_id",
+      "_atom_site.auth_asym_id", "_atom_site.auth_atom_id",
+      ...bbRows(1, "HETATM", "MSE", 1, 1, 0),
+      "HETATM 4 N . SEP B 2 . ? 10 0 0 1 101 SEP A N",
+      "HETATM 5 CA . SEP B 2 . ? 11.4 0 0 1 101 SEP A CA",
+      "HETATM 6 C . SEP B 2 . ? 12.5 1 0 1 101 SEP A C",
+    ].join("\n");
+    assert.equal(residuesFromCif(mseNoPolySeq, "A").sequence, "M");
+    // Unlabelled MET template (no label_seq_id column) + free SEP excludes free SEP and preserves Chai-1 coverage
+    const unlabelledMetFreeSep = [
+      "data_unlabelled_met_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",
+      "_atom_site.label_comp_id", "_atom_site.auth_asym_id", "_atom_site.auth_seq_id",
+      "_atom_site.Cartn_x", "_atom_site.Cartn_y", "_atom_site.Cartn_z", "_atom_site.occupancy",
+      "ATOM 1 N MET A 1 0.0 1.0 0.0 1.0",
+      "ATOM 2 CA MET A 1 0.0 0.0 0.0 1.0",
+      "ATOM 3 C MET A 1 1.0 0.0 0.0 1.0",
+      "ATOM 4 CB MET A 1 0.0 -1.0 1.0 1.0",
+      "HETATM 5 N SEP A 101 10.0 1.0 0.0 1.0",
+      "HETATM 6 CA SEP A 101 10.0 0.0 0.0 1.0",
+      "HETATM 7 C SEP A 101 11.0 0.0 0.0 1.0",
+    ].join("\n");
+    assert.equal(residuesFromCif(unlabelledMetFreeSep, "A").sequence, "M");
+    const chaiUnlabelled = buildTemplate({
+      text: unlabelledMetFreeSep, chain: "A", query: "M", tokens: 1, policy: templatePolicyFor(DIALECTS.chai1),
+    });
+    assert.notEqual(chaiUnlabelled, null);
+    assert.equal(chaiUnlabelled.coverage.residues, 1);
+    assert.equal(chaiUnlabelled.coverage.of, 1);
     // Chai-1 drop_hit drops unknown polymer HETATM X99, keeps free ligand on same auth_asym_id
     const x99Cif = mkCif([[1, 1, "ALA"], [1, 2, "X99"], [1, 3, "VAL"]], [
       ...bbRows(1, "ATOM", "ALA", 1, 1, 0), ...bbRows(4, "HETATM", "X99", 1, 2, 4), ...bbRows(7, "ATOM", "VAL", 1, 3, 8),
