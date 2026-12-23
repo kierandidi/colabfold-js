@@ -69,8 +69,16 @@ const KEYS = 128;
 const RESTYPES = 31;
 /** Every ligand token carries UNK, whatever the atom is. */
 const UNK_AATYPE = 20;
-// AF3's unknown DNA nucleotide (DN), the class chai-1 reads for any atomised base (its DX/RX)
 const UNKNOWN_NUCLEOTIDE = 30;
+// Chai-lab v0.6.1 get_restype uses RX/DX only for codes that Gemmi
+// recognises as nucleic acids. All other modified bases get X (20).
+// Generated with gemmi 0.6.7 find_tabulated_residue(code).is_nucleic_acid()
+// over all one- to three-character alphanumeric CCD codes.
+const CHAI_NUCLEIC = new Set([
+  "1MA", "1MG", "2MA", "2MG", "3DR", "4OC", "4SU", "5BU", "5CM", "5MU", "6MZ", "7MG", "8OG",
+  "A", "BRU", "C", "CBR", "CCC", "DA", "DC", "DG", "DI", "DN", "DOC", "DT", "DU", "G", "H2U", "I",
+  "M2G", "MA6", "MIA", "N", "OMC", "OMG", "OMU", "PSU", "U", "UR3",
+]);
 
 /**
  * The four characters of an ATOMISED atom's name, as AF3 stores them - the code
@@ -991,7 +999,7 @@ export function featuriseProtein(sequence, options = {}) {
       // is a one-hot over the same alphabet.
       // (true is for an atomised AMINO ACID alone; rf3's "nucleic" takes a modified base's atom tokens
       // too - native atomworks reads a 5CM's twenty as 20, where af3-any-model once kept DC, 28: 0464f71)
-      // ("chai": an amino acid's 20, a nucleotide's the unknown nucleotide, 30 - chai-lab's DX/RX)
+      // ("chai": Gemmi-recognised bases take 30, other modifications take 20.)
       // ("aatype": OpenBind-0's - the unknown amino acid on every atomised token, a base's too, and the alignment keeps
       // the sequence letter: of3 sets UNK on restype alone)
       // ("modifiedProteinLetter": IntelliFold-2's - the CCD one-letter code through the PROTEIN table, else the
@@ -1001,7 +1009,9 @@ export function featuriseProtein(sequence, options = {}) {
         : options.modifiedProteinLetter === true ? proteinLetterAatype(modification.oneLetter)
         : options.atomizedUnknownRestype === "nucleic" || options.atomizedUnknownRestype === "aatype"
         || ((options.atomizedUnknownRestype === true || options.atomizedUnknownRestype === "chai") && kind === "protein")
-        ? UNK_AATYPE : options.atomizedUnknownRestype === "chai" ? UNKNOWN_NUCLEOTIDE : parentAatype(kind, code);
+        ? UNK_AATYPE : options.atomizedUnknownRestype === "chai"
+          ? (CHAI_NUCLEIC.has(modification.code) ? UNKNOWN_NUCLEOTIDE : UNK_AATYPE)
+          : parentAatype(kind, code);
       residueIndex[token] = number;
       tokenIndex[token] = token + 1;
       asymId[token] = asym;

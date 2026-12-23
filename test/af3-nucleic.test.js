@@ -111,3 +111,15 @@ describe("nucleic chains", () => {
     assert.equal(batch.profile[10 * restypes + 26], 1);
   });
 });
+
+it("uses the Chai-1 nucleotide unknown only for tabulated modifications", () => {
+  const atoms = [{ name: "P", element: 15, charge: 0, x: 0, y: 0, z: 0 }];
+  for (const [code, kind, expected] of [["5HC", "dna", 20], ["5CM", "dna", 30], ["PSU", "rna", 30]]) {
+    const batch = featuriseProtein("ACG", {
+      chainKinds: [kind], atomizedUnknownRestype: "chai",
+      modifications: [{ chain: 0, position: 2, code, atoms, bonds: [] }],
+    });
+    assert.equal(batch.aatype[1], expected, code);
+    assert.equal(batch.refElement[batch.dense], 15);
+  }
+});
