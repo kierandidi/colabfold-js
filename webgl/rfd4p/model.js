@@ -11,6 +11,7 @@
 import { GLContext, TW } from './gl.js';
 import { aeMasks, decoderPostprocess, decoderSeqFeatures } from '../../cpu/rfd4p/decoder.js';
 import { encoderPostprocess, encoderSeqFeatures } from '../../cpu/rfd4p/encoder.js';
+import { pairFeatures } from '../../shared/rfd4p/features.js';
 import { resolveAutoencoderSpec, resolveTrunkSpec, toCpuNormType } from '../../shared/rfd4p/model-spec.js';
 
 const ACT = { relu: 1, sigmoid: 2 };
@@ -154,9 +155,10 @@ float epi(float v) { return uAct == 1 ? max(v, 0.0) : uAct == 2 ? sigm(v) : v; }
       // (the old z read where the new is written, the gate's planes too, a pair-write view's outer product added).
       const zv = resid?.z.zplanes ? resid.z : resid?.z.pw?.z.zplanes ? resid.z.pw.z : null;
       const zpw = zv && resid.z.pw ? resid.z.pw : null;
+      const zpwOp = zpw?.pairWrite === 'sum' ? '+' : '*';
       const zg = zv && resid.gate ? resid.gate : null;
       if (zg && !zg.packedPlanes) throw new Error('linear: a z-planes residual takes its gate as planes');
-      const zkey = zv ? `-zr${zg ? 'g' : ''}${zpw ? 'p' : ''}` : '';
+      const zkey = zv ? `-zr${zg ? 'g' : ''}${zpw ? (zpw.pairWrite === 'sum' ? 'ps' : 'p') : ''}` : '';
       c.kernel(`linear4x8pk${xq ? '-xq' : ''}${zkey}${fold ? '-ln' : ''}`, `
 uniform highp usampler2D X; uniform highp usampler2D Wt; uniform sampler2D B;${xq ? ' uniform highp usampler2D X1; uniform highp usampler2D X2; uniform highp usampler2D X3;' : ''}${fold ? ' uniform sampler2D FS; uniform sampler2D FW;' : ''}
 ${zv ? `uniform highp usampler2D Z0; uniform highp usampler2D Z1; uniform highp usampler2D Z2; uniform highp usampler2D Z3; uniform sampler2D PM;
@@ -216,7 +218,7 @@ void compute4(int t, out uvec4 r0, out uvec4 r1, out uvec4 r2, out uvec4 r3) {
       ${zg ? 'vec4 gl, gh; unpack8(gu[i], gl, gh); dl /= vec4(1.0) + exp(-gl); dh /= vec4(1.0) + exp(-gh);' : ''}
       ${zpw ? `int it = r / uN; int jt = r - it * uN;
       int pj = (jt * 2 * uOut + o0) / 4, pi = (it * 2 * uOut + uOut + o0) / 4;
-      zl += tx(PIJ, pj) * tx(PIJ, pi); zh += tx(PIJ, pj + 1) * tx(PIJ, pi + 1);` : ''}
+      zl += tx(PIJ, pj) ${zpwOp} tx(PIJ, pi); zh += tx(PIJ, pj + 1) ${zpwOp} tx(PIJ, pi + 1);` : ''}
       zl += dl; zh += dh;
     }
     zo[i] = live[i] ? pk(zl, zh) : uvec4(0u);
@@ -724,10 +726,11 @@ ${packed ? `uvec4 compute(int t) {
     const c = this.ctx;
     // z may be a pair-write view (`_pairWriteView`): its outer product added here.
     const pw = zIn.pw;
+    const pwOp = pw?.pairWrite === 'sum' ? '+' : '*';
     const z = pw ? pw.z : zIn;
     // A gate left as planes (`linear` 'planes', the same rows and columns as qs): read where qs are read.
     const gq = Boolean(gate?.packedPlanes);
-    const res = c.kernel(`repack4p-res${gq ? '-gq' : gate ? '-g' : ''}${pw ? '-pw' : ''}`, `
+    const res = c.kernel(`repack4p-res${gq ? '-gq' : gate ? '-g' : ''}${pw ? (pw.pairWrite === 'sum' ? '-pws' : '-pw') : ''}`, `
 uniform highp usampler2D Q0; uniform highp usampler2D Q1; uniform highp usampler2D Q2; uniform highp usampler2D Q3;
 uniform sampler2D Z; uniform sampler2D PM; uniform sampler2D G; uniform int uOut;${pw ? ' uniform sampler2D PIJ; uniform int uN;' : ''}${gq ? '\nuniform highp usampler2D G0; uniform highp usampler2D G1; uniform highp usampler2D G2; uniform highp usampler2D G3;' : ''}
 uvec4 plane(int i, int t) {
@@ -747,7 +750,7 @@ vec4 compute(int t) {
     : gate ? 'd /= vec4(1.0) + exp(-tx(G, t));' : ''}
   vec4 zv = tx(Z, t);
   ${pw ? `if (el(PM, r) != 0.0) { int pi = r / uN; int pj = r - pi * uN; int d4 = (e0 - r * uOut) / 4;
-    zv += tx(PIJ, (pj * 2 * uOut) / 4 + d4) * tx(PIJ, (pi * 2 * uOut + uOut) / 4 + d4); }` : ''}
+    zv += tx(PIJ, (pj * 2 * uOut) / 4 + d4) ${pwOp} tx(PIJ, (pi * 2 * uOut + uOut) / 4 + d4); }` : ''}
   return zv + (el(PM, r) != 0.0 ? d : vec4(0.0));
 }`, c.tensor(rows * outD, this.zh), { inputs: { Q0: qs[0], Q1: qs[1], Q2: qs[2], Q3: qs[3], Z: z, PM: mask, G: gq ? z : gate ?? z,
       ...(gq ? { G0: gate.planes[0], G1: gate.planes[1], G2: gate.planes[2], G3: gate.planes[3] } : {}), ...(pw ? { PIJ: pw.pij } : {}) },
@@ -798,6 +801,7 @@ vec4 compute(int r) {
     // `x.zplanes` (z as packed planes, `_toZPlanes`): row r is row r >> 2 of plane r & 3, eight values a texel.
     const jp = x.jplanes;
     const pw = x.pw;
+    const pwOp = pw?.pairWrite === 'sum' ? '+' : '*';
     const zsrc = pw ? pw.z : x;
     const zq = zsrc.zplanes;
     const xin = jp ? { X0: jp[0], X1: jp[1], X2: jp[2], X3: jp[3] }
@@ -812,8 +816,8 @@ int pwJ, pwI;
 vec4 fx(int p, ivec2 c, int k) {
   ${jp ? 'ivec2 cc = c + ivec2(k, 0); return p == 0 ? texelFetch(X0, cc, 0) : p == 1 ? texelFetch(X1, cc, 0) : p == 2 ? texelFetch(X2, cc, 0) : texelFetch(X3, cc, 0);'
     : zq ? `${zfetch}
-  ${pw ? 'return pwJ < 0 ? v : v + tx(PIJ, pwJ + k) * tx(PIJ, pwI + k);' : 'return v;'}`
-      : pw ? 'vec4 v = texelFetch(X0, c + ivec2(k, 0), 0); return pwJ < 0 ? v : v + tx(PIJ, pwJ + k) * tx(PIJ, pwI + k);' : 'return texelFetch(X0, c + ivec2(k, 0), 0);'}
+  ${pw ? `return pwJ < 0 ? v : v + tx(PIJ, pwJ + k) ${pwOp} tx(PIJ, pwI + k);` : 'return v;'}`
+      : pw ? `vec4 v = texelFetch(X0, c + ivec2(k, 0), 0); return pwJ < 0 ? v : v + tx(PIJ, pwJ + k) ${pwOp} tx(PIJ, pwI + k);` : 'return texelFetch(X0, c + ivec2(k, 0), 0);'}
 }
 ${zq ? `// Packed texel k8 (eight values) of the row that starts at c in plane p, read once.
 void fx8(int p, ivec2 c, int k8, out vec4 lo, out vec4 hi) {
@@ -821,7 +825,7 @@ void fx8(int p, ivec2 c, int k8, out vec4 lo, out vec4 hi) {
   uvec4 u = p == 0 ? texelFetch(Z0, cc, 0) : p == 1 ? texelFetch(Z1, cc, 0) : p == 2 ? texelFetch(Z2, cc, 0) : texelFetch(Z3, cc, 0);
   lo = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
   hi = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
-  ${pw ? 'if (pwJ >= 0) { lo += tx(PIJ, pwJ + 2 * k8) * tx(PIJ, pwI + 2 * k8); hi += tx(PIJ, pwJ + 2 * k8 + 1) * tx(PIJ, pwI + 2 * k8 + 1); }' : ''}
+  ${pw ? `if (pwJ >= 0) { lo += tx(PIJ, pwJ + 2 * k8) ${pwOp} tx(PIJ, pwI + 2 * k8); hi += tx(PIJ, pwJ + 2 * k8 + 1) ${pwOp} tx(PIJ, pwI + 2 * k8 + 1); }` : ''}
 }` : ''}
 // Plane and first texel of row r.
 ivec2 rowAt(int r, int nb, out int p) {
@@ -834,7 +838,7 @@ ivec2 rowAt(int r, int nb, out int p) {
   return ivec2(base % w, base / w);
 }`;
     const xints = jp ? { uN: x.n, uJq: x.Jq } : pw ? { uN: pw.n, uP: pw.P } : {};
-    const xk = jp ? '-jp' : `${zq ? '-zq' : ''}${pw ? '-pw' : ''}`;
+    const xk = jp ? '-jp' : `${zq ? '-zq' : ''}${pw ? (pw.pairWrite === 'sum' ? '-pws' : '-pw') : ''}`;
     const stats = c.kernel(`normstats1-${ln ? 'ln' : 'rms'}${xk}`, `${xhead}
 uniform int uDim; uniform float uEps;
 vec4 compute(int r) {
@@ -1058,9 +1062,22 @@ vec4 compute(int t) {
     return out;
   }
 
+  _swigluInner(prefix, dim) {
+    const swishW = this.W(`${prefix}.swish_linear.0.weight`);
+    const outW = this.W(`${prefix}.linear_out.weight`);
+    const inner = outW.size / dim;
+    if (!Number.isInteger(inner) || inner <= 0 || swishW.size !== 2 * inner * dim) {
+      throw new RangeError(
+        `swiglu(${prefix}): incompatible weight shapes for dim=${dim} (swish=${swishW.size}, out=${outW.size})`,
+      );
+    }
+    return inner;
+  }
+
   /** SwiGLU transition (`seq_transition_af3.py`). */
   swiglu(x, mask, rows, dim, factor, prefix) {
-    const inner = dim * factor;
+    const inner = this._swigluInner(prefix, dim);
+    void factor;
     const h = this.linear(x, rows, dim, this.W(`${prefix}.swish_linear.0.weight`), inner * 2);
     const mid = this.ctx.elementwise('swiglu', 'sw(e)', rows * inner, {
       inputs: { H: h }, ints: { uI: inner },
@@ -1118,7 +1135,7 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
     qkv.free();
     // Fused, with weight-only RMS q/k norms and n a multiple of 4: the norms folded into the scores,
     // rstd_q rstd_k sum_d q k (w_q w_k), four keys a fragment; the output written as packed halves.
-    const foldQk = fused && useQkln && type !== 'layer_norm' && !W('q_layer_norm.bias', true) && !W('k_layer_norm.bias', true) && n % 4 === 0 && dh % 8 === 0 && !this.noFoldQk;
+    const foldQk = fused && useQkln && type !== 'layer_norm' && !W('q_layer_norm.bias', true) && !W('k_layer_norm.bias', true) && (!usePairBias || Boolean(biasPre?.t?.pbPlanes)) && n % 4 === 0 && dh % 8 === 0 && !this.noFoldQk;
     if (foldQk) return this._attnFolded(q, k, v, g, normed, mask, n, D, H, dh, W, eps, biasPre, prefix);
     if (useQkln) {
       const qn = this.norm(q, n, D, type, W('q_layer_norm.weight'), W('q_layer_norm.bias', true), eps);
@@ -1319,7 +1336,9 @@ uvec4 compute(int t) {
     // each null to compute it here.
     const ada = (k) => pre?.ada && { t: pre.ada, stride: pre.adaStride, off: (pre.layer * 4 + k * 2) * D };
     const sc = (k) => pre?.sc && { t: pre.sc, stride: pre.scStride, off: (pre.layer * 2 + k) * D };
-    if (pre?.ada && pre?.sc && D % 8 === 0 && !this.noTokFuse) {
+    const tp = `${prefix}.transition.transition`;
+    const inner = this._swigluInner(tp, D);
+    if (pre?.ada && pre?.sc && D % 8 === 0 && inner % 8 === 0 && !this.noTokFuse) {
       // Fused: adaLN's norm applied as it modulates, q/k/v/g split from the matmul's planes, SwiGLU from its planes into
       // packed halves, each output projection scaled, masked and added to the stream in one pass.
       const xa = this._adaLNFused(x, mask, n, D, type, eps, ada(0), false);
@@ -1328,8 +1347,6 @@ uvec4 compute(int t) {
       const after = this._scaleAdd(x, att, mask, n, D, sc(0));
       att.free();
       const xt = this._adaLNFused(after, mask, n, D, type, eps, ada(1), true);
-      const tp = `${prefix}.transition.transition`;
-      const inner = D * 4;
       const h = this.linear(xt, n, D, this.W(`${tp}.swish_linear.0.weight`), inner * 2, null, null, 'cmplanes');
       xt.free();
       const rd = this._rowReader('Y', h, inner * 2);
@@ -1360,7 +1377,7 @@ uvec4 compute(int t) {
     const after = add(x, att2);
     att2.free();
     const xt = this.adaLN(after, cond, mask, n, D, n, C, type, `${prefix}.transition.adaln`, eps, ada(1));
-    const tr = this.swiglu(xt, mask, n, D, 4, `${prefix}.transition.transition`);
+    const tr = this.swiglu(xt, mask, n, D, null, tp);
     xt.free();
     const tr2 = this.outScale(tr, cond, mask, n, D, C, `${prefix}.transition.scale_output`, sc(1));
     tr.free();
@@ -1612,6 +1629,9 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
   /** PairReprUpdate (`pair_update.py`), supports hadamard/sum pairWrite and sigmoid/silu triMultGate. */
   pairUpdate(x, z, mask, pairMask, n, D, P, TRI, prefix, eps = 1e-5, opts = {}) {
     const { useTriMult = true, pairWrite = 'hadamard', triMultGate = 'sigmoid' } = opts;
+    if (pairWrite !== 'hadamard' && pairWrite !== 'sum') {
+      throw new RangeError(`pairUpdate: unsupported pairWrite '${pairWrite}' (expected 'hadamard' or 'sum')`);
+    }
     const rows = n * n;
     const W = (k, opt = false) => this.W(`${prefix}.${k}`, opt);
     const xm = this.maskRows(x, n, D, mask);
@@ -1620,10 +1640,10 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
     const pij = this.linear(xn, n, D, W('linear_x.weight'), 2 * P, W('linear_x.bias', true));
     xn.free();
     // pi from j, pj from i (pair_update.py's broadcast).
-    // z + pairMask * (p_j (x) p_i), never written: the first triangle update's norm and residual read z and pij and add
+    // z + pairMask * (p_j op p_i), never written: the first triangle update's norm and residual read z and pij and add
     // it as they read (a pass of its own was 5.7 ms at n = 208).
     const view = { n, P, z, pij, pm: pairMask, pairWrite };
-    const useView = !this.noPwView && pairWrite === 'hadamard' && useTriMult && triMultGate === 'sigmoid' && P % 4 === 0;
+    const useView = !this.noPwView && (pairWrite === 'hadamard' || pairWrite === 'sum') && useTriMult && triMultGate === 'sigmoid' && P % 4 === 0;
     if (z.zplanes && !useView) throw new Error('pairUpdate: z as planes needs the pair-write view');
     let zz = useView ? { pw: view, free() {} } : this._pairWrite(view);
     if (useTriMult) {
@@ -1741,6 +1761,9 @@ void compute4(int t, out uvec4 r0, out uvec4 r1, out uvec4 r2, out uvec4 r3) {
 
   /** `z + pm * (p_j op p_i)` written out (PairReprUpdate's hadamard or sum pair write), handling both `P % 4 === 0` and general `P`. */
   _pairWrite({ n, P, z, pij, pm, pairWrite = 'hadamard' }) {
+    if (pairWrite !== 'hadamard' && pairWrite !== 'sum') {
+      throw new RangeError(`pairUpdate: unsupported pairWrite '${pairWrite}' (expected 'hadamard' or 'sum')`);
+    }
     const op = pairWrite === 'sum' ? '+' : '*';
     if (P % 4 === 0) {
       return this.ctx.kernel(`pairwrite4-${pairWrite}`, `
@@ -1934,7 +1957,8 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
     for (let k = 0; k < pd.dim - 1; k += 1) limits[k] = pd.min + ((pd.max - pd.min) * k) / (pd.dim - 2);
     const lim = c.upload(limits);
     const ca = c.upload(Float32Array.from(pd.caNm));
-    const out = c.kernel('pairdist', `
+    const out = P % 4 === 0
+      ? c.kernel('pairdist', `
 uniform sampler2D ZS; uniform sampler2D WD; uniform sampler2D CA; uniform sampler2D LIM; uniform sampler2D M;
 uniform int uN; uniform int uP; uniform int uNL;
 vec4 compute(int t) {
@@ -1950,7 +1974,24 @@ vec4 compute(int t) {
   int bin = 0;
   for (int k = 0; k < uNL; k++) if (el(LIM, k) < rr) bin++;
   return z + tx(WD, (bin * uP + d0) / 4);
-}`, c.tensor(n * n * P), { inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m }, ints: { uN: n, uP: P, uNL: pd.dim - 1 } });
+}`, c.tensor(n * n * P), { inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m }, ints: { uN: n, uP: P, uNL: pd.dim - 1 } })
+      : c.elementwise('pairdist-s', 'pairdistEl(e)', n * n * P, {
+          inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m },
+          ints: { uN: n, uP: P, uNL: pd.dim - 1 },
+          pre: `float pairdistEl(int e) {
+  int r = e / uP;
+  int d = e - r * uP;
+  int i = r / uN;
+  int j = r - i * uN;
+  float z = el(ZS, e);
+  if (el(M, i) == 0.0 || el(M, j) == 0.0) return z;
+  vec3 dv = vec3(el(CA, i * 3), el(CA, i * 3 + 1), el(CA, i * 3 + 2)) - vec3(el(CA, j * 3), el(CA, j * 3 + 1), el(CA, j * 3 + 2));
+  float rr = sqrt(dot(dv, dv));
+  int bin = 0;
+  for (int k = 0; k < uNL; k++) if (el(LIM, k) < rr) bin++;
+  return z + el(WD, bin * uP + d);
+}`,
+        });
     lim.free();
     ca.free();
     return out;
@@ -2064,7 +2105,7 @@ vec4 compute(int t) {
       let x = this.linear(ft.t, n, ft.width, ft.w, C);
       ft.t.free();
       for (const k of [1, 2]) {
-        const y = this.swiglu(x, m, n, C, 2, `nn.transition_c_${k}`);
+        const y = this.swiglu(x, m, n, C, null, `nn.transition_c_${k}`);
         x.free();
         x = y;
       }
@@ -2072,8 +2113,27 @@ vec4 compute(int t) {
     };
     const hasPair = P > 0;
     const cycles = spec.heads.recycling ? Math.max(1, nRecycle) : 1;
-    const c0 = condC(f.cond0);
-    const c1 = cycles > 1 ? condC(f.cond1 ?? f.cond0) : c0;
+    let condPerCycle;
+    const uniqueConds = [];
+    if (Array.isArray(f.condCycles) && f.condCycles.length >= cycles) {
+      condPerCycle = new Array(cycles);
+      const built = new Map();
+      for (let cy = 0; cy < cycles; cy += 1) {
+        const raw = f.condCycles[cy];
+        if (!built.has(raw)) {
+          const t = condC(raw);
+          built.set(raw, t);
+          uniqueConds.push(t);
+        }
+        condPerCycle[cy] = built.get(raw);
+      }
+    } else {
+      const c0 = condC(f.cond0);
+      uniqueConds.push(c0);
+      const c1 = cycles > 1 ? condC(f.cond1 ?? f.cond0) : c0;
+      if (c1 !== c0) uniqueConds.push(c1);
+      condPerCycle = Array.from({ length: cycles }, (_, cy) => (cy === 0 ? c0 : c1));
+    }
 
     const seqT = this._padFeats(f.seq, n, 'nn.init_repr_factory.linear_out.weight', D);
     const sLin = this.linear(seqT.t, n, seqT.width, seqT.w, D);
@@ -2083,7 +2143,7 @@ vec4 compute(int t) {
 
     let zInit = null;
     const zp =
-      hasPair && this.zh && this.zPlanes && spec.pairWrite === 'hadamard' && spec.triMultGate === 'sigmoid' &&
+      hasPair && this.zh && this.zPlanes && (spec.pairWrite === 'hadamard' || spec.pairWrite === 'sum') && spec.triMultGate === 'sigmoid' &&
       spec.useTriMult && n * n >= 4096 && P % 8 === 0 && TW % (P / 8) === 0;
     if (hasPair) {
       // The pair features (107 wide) padded with zeros to 128, feature and weight alike, take the blocked matmul.
@@ -2113,18 +2173,22 @@ vec4 compute(int t) {
       zLin.free();
       const zMasked = this.maskRows(zN, n * n, P, pm);
       zN.free();
-      const pcT = c.upload(f.pairCond);
-      const zcLin = this.linear(pcT, 1, f.pairCond.length, this.W('nn.pair_repr_builder.cond_factory.linear_out.weight'), PC);
-      pcT.free();
-      const zCond = this.norm(
-        zcLin, 1, PC, norm,
-        this.W('nn.pair_repr_builder.cond_factory.ln_out.weight'),
-        this.W('nn.pair_repr_builder.cond_factory.ln_out.bias', true),
-      );
-      zcLin.free();
-      zInit = this.adaLN(zMasked, zCond, pm, n * n, P, 1, PC, norm, 'nn.pair_repr_builder.adaln', 1e-5, null, this.zh && !this.zInit32);
-      zMasked.free();
-      zCond.free();
+      if (spec.hasPairCond) {
+        const pcT = c.upload(f.pairCond);
+        const zcLin = this.linear(pcT, 1, f.pairCond.length, this.W('nn.pair_repr_builder.cond_factory.linear_out.weight'), PC);
+        pcT.free();
+        const zCond = this.norm(
+          zcLin, 1, PC, norm,
+          this.W('nn.pair_repr_builder.cond_factory.ln_out.weight'),
+          this.W('nn.pair_repr_builder.cond_factory.ln_out.bias', true),
+        );
+        zcLin.free();
+        zInit = this.adaLN(zMasked, zCond, pm, n * n, P, 1, PC, norm, 'nn.pair_repr_builder.adaln', 1e-5, null, this.zh && !this.zInit32);
+        zMasked.free();
+        zCond.free();
+      } else {
+        zInit = zMasked;
+      }
       if (zp) {
         const t = zInit;
         zInit = this._toZPlanes(t, n * n, P);
@@ -2212,7 +2276,7 @@ vec4 compute(int t) {
         s = c.elementwise('add', 'el(A, e) + el(B, e)', n * D, { inputs: { A: sInit, B: sd } });
         sd.free();
       }
-      const cc = cycle === 0 ? c0 : c1;
+      const cc = condPerCycle[cycle];
       const cp = this.noCondProj ? null : this._condProj(cc, n, C, D, spec.nLayers, 'nn.transformer_layers', norm);
       const updates = (i) => Boolean(hasPair && spec.hasPairUpdate[i]);
       const hasBiasW = (l) => Boolean(hasPair && spec.hasPairToSingle[l] && this.W(`nn.transformer_layers.${l}.mhba.mha.to_bias.weight`, true));
@@ -2302,13 +2366,12 @@ vec4 compute(int t) {
       res[key] = Float32Array.from(c.read(y));
       y.free();
     }
-    [s, z, sInit, zInitOwn, m, pm, c0].forEach((t) => t?.free());
-    if (c1 !== c0) c1.free();
+    [s, z, sInit, zInitOwn, m, pm, ...uniqueConds].forEach((t) => t?.free());
     return res;
   }
 
   /** The autoencoder transformer stack shared by decoder and encoder: `s` after its layers. */
-  _aeStack(feats, fdim, attn, n, cfg, prefix, role, pairFeats = null) {
+  _aeStack(feats, fdim, attn, n, cfg, prefix, role, pairFeats = null, batch = null, caNm = null) {
     const c = this.ctx;
     const spec = resolveAutoencoderSpec(role, cfg, this.weights);
     const D = spec.D;
@@ -2318,7 +2381,7 @@ vec4 compute(int t) {
     // c: an empty cond factory, zeros, through two bias-free SwiGLU transitions.
     let cond = this.zeros(n * C);
     for (const k of [1, 2]) {
-      const y = this.swiglu(cond, m, n, C, 2, `${prefix}.transition_c_${k}`);
+      const y = this.swiglu(cond, m, n, C, null, `${prefix}.transition_c_${k}`);
       cond.free();
       cond = y;
     }
@@ -2328,26 +2391,75 @@ vec4 compute(int t) {
     let s = this.maskRows(sLin, n, D, m);
     sLin.free();
     let z = null;
-    if (spec.hasPairTrack) {
+    if (!spec.hasPairTrack) {
+      if (pairFeats != null) {
+        throw new Error(`autoencoder ${role}: unexpected pairFeats for model without a pair track`);
+      }
+    } else {
       const P = spec.aePairDim;
       const initPairName =
-        this.W(`${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`, true)
-          ? `${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`
-          : (this.W(`${prefix}.init_pair_repr_factory.linear_out.weight`, true)
-              ? `${prefix}.init_pair_repr_factory.linear_out.weight`
-              : null);
-      if (pairFeats && initPairName) {
-        const pt = this._padFeats(pairFeats, n * n, initPairName, P);
+        this.W(`${prefix}.pair_rep_factory.linear_out.weight`, true)
+          ? `${prefix}.pair_rep_factory.linear_out.weight`
+          : (this.W(`${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`, true)
+              ? `${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`
+              : (this.W(`${prefix}.init_pair_repr_factory.linear_out.weight`, true)
+                  ? `${prefix}.init_pair_repr_factory.linear_out.weight`
+                  : null));
+      let rawPair = pairFeats;
+      if (rawPair == null) {
+        if (batch && Array.isArray(cfg?.feats_pair_repr) && cfg.feats_pair_repr.length > 0) {
+          let ca = caNm;
+          if (!ca) {
+            const coorsRaw = batch.coords_nm ?? batch.atom_coors_nm ?? null;
+            const coorsNm = coorsRaw
+              ? (coorsRaw.data ?? coorsRaw)
+              : (batch.coords ? Float32Array.from(batch.coords.data ?? batch.coords, (v) => Math.fround(v / 10)) : null);
+            ca = new Float32Array(n * 3);
+            if (coorsNm) {
+              for (let i = 0; i < n; i += 1) {
+                const b = (i * 37 + 1) * 3;
+                for (let k = 0; k < 3; k += 1) ca[i * 3 + k] = Number.isFinite(coorsNm[b + k]) ? coorsNm[b + k] : 0;
+              }
+            }
+          }
+          rawPair = pairFeatures(batch, {
+            n,
+            caNm: ca,
+            feats: cfg.feats_pair_repr,
+            dist: {
+              dim: cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
+              min: cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
+              max: cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
+            },
+            seqSepDim: cfg.seq_sep_dim ?? 64,
+          }).data;
+        } else {
+          throw new Error(`autoencoder ${role}: pairFeats (or cfg.feats_pair_repr) is required when hasPairTrack is true`);
+        }
+      }
+      if (typeof rawPair.length !== 'number' || !Number.isInteger(rawPair.length)) {
+        throw new Error(`autoencoder ${role}: malformed pairFeats (expected array-like with integer length)`);
+      }
+      if (initPairName) {
+        const rawEntry = this.weights.tensors ? this.weights.tensors[initPairName] : this.weights[initPairName];
+        const inDim = Array.isArray(rawEntry?.shape)
+          ? rawEntry.shape[1]
+          : ((rawEntry?.data ?? rawEntry)?.length / P);
+        const expected = n * n * inDim;
+        if (!Number.isInteger(inDim) || inDim <= 0 || rawPair.length !== expected) {
+          throw new Error(
+            `autoencoder ${role}: pairFeats length ${rawPair.length} does not match n*n*inDim (${expected})`,
+          );
+        }
+        const pt = this._padFeats(rawPair, n * n, initPairName, P);
         z = this.linear(pt.t, n * n, pt.width, pt.w, P);
         pt.t.free();
-      } else if (pairFeats && pairFeats.length === n * n * P) {
-        z = c.upload(pairFeats);
-      } else if (pairFeats) {
-        throw new Error(
-          `autoencoder ${role}: pairFeats length ${pairFeats.length} does not match n*n*P (${n * n * P}) and no init pair projection weight is present`,
-        );
+      } else if (rawPair.length === n * n * P) {
+        z = c.upload(rawPair);
       } else {
-        z = this.zeros(n * n * P);
+        throw new Error(
+          `autoencoder ${role}: pairFeats length ${rawPair.length} does not match n*n*P (${n * n * P}) and no init pair projection weight is present`,
+        );
       }
     }
     for (let l = 0; l < spec.nLayers; l += 1) {
@@ -2390,14 +2502,15 @@ vec4 compute(int t) {
     const PREFIX = 'autoencoder.decoder';
     const { attn } = aeMasks(batch, n);
     const { data: feats, dim: fdim } = decoderSeqFeatures(batch, { n, caNm, z, seq, weights: this.weights, cfg });
-    const { s, spec, norm } = this._aeStack(feats, fdim, attn, n, cfg, PREFIX, 'decoder', pairFeats);
+    const { s, spec } = this._aeStack(feats, fdim, attn, n, cfg, PREFIX, 'decoder', pairFeats, batch, caNm);
     const D = spec.D;
     const nTypes = spec.nResidueTypes;
-    const logits = await this._lnHead(s, n, D, `${PREFIX}.logit_linear`, nTypes, norm);
-    const coorsFlat = await this._lnHead(s, n, D, `${PREFIX}.struct_linear`, 111, norm);
-    const presence = await this._lnHead(s, n, D, `${PREFIX}.atom_presence_linear`, 37, norm);
+    // Stock DecoderTransformer heads always use torch.nn.LayerNorm regardless of block norm_type.
+    const logits = await this._lnHead(s, n, D, `${PREFIX}.logit_linear`, nTypes, 'layer_norm');
+    const coorsFlat = await this._lnHead(s, n, D, `${PREFIX}.struct_linear`, 111, 'layer_norm');
+    const presence = await this._lnHead(s, n, D, `${PREFIX}.atom_presence_linear`, 37, 'layer_norm');
     s.free();
-    return decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes });
+    return decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes, absCoors: spec.absCoors });
   }
 
   /** As `encodeLatentsCpu(batch, {n, weights, cfg, rng, deterministic, pairFeats})`. */
@@ -2405,9 +2518,10 @@ vec4 compute(int t) {
     const PREFIX = 'autoencoder.encoder';
     const { attn } = aeMasks(batch, n);
     const { data: feats, dim: fdim } = encoderSeqFeatures(batch, { n, weights: this.weights, cfg });
-    const { s, spec, norm } = this._aeStack(feats, fdim, attn, n, cfg, PREFIX, 'encoder', pairFeats);
+    const { s, spec } = this._aeStack(feats, fdim, attn, n, cfg, PREFIX, 'encoder', pairFeats, batch, null);
     const latentDim = spec.latentDim;
-    const flatOut = await this._lnHead(s, n, spec.D, `${PREFIX}.latent_decoder_mean_n_log_scale`, 2 * latentDim, norm);
+    // Stock EncoderTransformer head always uses torch.nn.LayerNorm regardless of block norm_type.
+    const flatOut = await this._lnHead(s, n, spec.D, `${PREFIX}.latent_decoder_mean_n_log_scale`, 2 * latentDim, 'layer_norm');
     s.free();
     return encoderPostprocess(batch, { n, flatOut, rng, latentDim, deterministic });
   }

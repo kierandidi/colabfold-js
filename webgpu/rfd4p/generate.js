@@ -234,7 +234,24 @@ export class Rfd4pGeneratorGpu {
       });
     }
 
-    const distCfg = { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max };
+    const hasPair = this.trunk.hasPairTrack;
+    const hasPairCond = this.trunk.hasPairCond;
+    const canFusePairDists = this.trunk.canFusePairDists;
+    const pairNeedsXtDists =
+      hasPair &&
+      (nnCfg.feats_pair_repr ?? []).some((name) => name === 'xt_bb_ca_pair_dists' || name === 'ca_coors_nm_pair_dists');
+    const distCfg = hasPair
+      ? { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max }
+      : null;
+    const recycleDim = this.trunk.spec.recycleConditioningDim;
+    const tEmbDim = nnCfg.t_emb_dim ?? 256;
+    const gpuStepSupported =
+      !resampleTargetBackbone &&
+      (!pairNeedsXtDists || canFusePairDists) &&
+      (sched.bb_ca.step?.sampling_mode ?? 'vf_tsr') === 'vf_tsr' &&
+      (sched.local_latents.step?.sampling_mode ?? 'vf_tsr') === 'vf_tsr' &&
+      !sched.bb_ca.step?.center_every_step &&
+      !sched.local_latents.step?.center_every_step;
     const featCache = {};
     const simBuf = new Float32Array(16 + n * (3 + latentDim));
     let gpuStepLoop = false;
@@ -259,6 +276,7 @@ export class Rfd4pGeneratorGpu {
         bb_ca: Math.fround(sched.bb_ca.ts[s]),
         local_latents: Math.fround(sched.local_latents.ts[s]),
       };
+      const depth = depths[s];
       const isLast = s === nsteps - 1;
       const wantDecodeStep = Boolean(opts.onStep) && (
         (decodeEvery > 0 && ((s + 1) % decodeEvery === 0 || s + 1 === nsteps)) || Boolean(opts.decodeStep?.(s, nsteps)));
@@ -278,10 +296,11 @@ export class Rfd4pGeneratorGpu {
           cache: featCache,
           rowStride: this.trunk.w.seqLin.stride || 0,
           latentDim,
+          nResidueTypes,
         }).data;
         if (s === 0) {
           gpuStepLoop =
-            !resampleTargetBackbone &&
+            gpuStepSupported &&
             featCache.caOff === 0 &&
             featCache.latOff === 3 &&
             (featCache.crdUniq?.length ?? 0) <= 1 &&
@@ -290,23 +309,51 @@ export class Rfd4pGeneratorGpu {
       } else if (featCache.grpOff >= 0) {
         rng.randperm(featCache.crdUniq.length, s);
       }
+      const condCache = new Map();
+      const getCond = (rem) => {
+        const key = rem === null ? 'null' : String(Math.min(rem, recycleDim - 1));
+        if (!condCache.has(key)) {
+          condCache.set(
+            key,
+            trunkCondFeatures(batch, {
+              n,
+              t: tt,
+              recycleRemaining: rem,
+              feats: nnCfg.feats_cond_seq,
+              weights: this.weights,
+              tEmbDim,
+              recycleDim,
+              cache: featCache,
+              singleRow: true,
+            }).data,
+          );
+        }
+        return condCache.get(key);
+      };
+      const cond0 = getCond(null);
+      const condCycles = Array.from({ length: Math.max(1, depth) }, (_, cy) =>
+        getCond(cy === 0 ? null : depth - cy - 1),
+      );
+      const cond1 = depth > 1 ? condCycles[1] : null;
+      const needPair = hasPair && (s === 0 || (pairNeedsXtDists && !canFusePairDists));
       const f = {
         seq: seqData,
-        cond0: trunkCondFeatures(batch, {
-          n, t: tt, recycleRemaining: null, feats: nnCfg.feats_cond_seq, weights: this.weights, cache: featCache, singleRow: true,
-        }).data,
-        cond1: depths[s] > 1
-          ? trunkCondFeatures(batch, {
-              n, t: tt, recycleRemaining: 1, feats: nnCfg.feats_cond_seq, weights: this.weights, cache: featCache, singleRow: true,
-            }).data
-          : null,
-        pair: s === 0
+        cond0,
+        cond1,
+        condCycles,
+        pair: needPair
           ? pairFeatures(batch, {
-              n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, cache: featCache,
-              rowStride: this.trunk.w.pairLin.stride || 0, skipPairDists: true,
+              n,
+              caNm: x.bb_ca,
+              feats: nnCfg.feats_pair_repr,
+              dist: distCfg,
+              seqSepDim: nnCfg.seq_sep_dim,
+              cache: featCache,
+              rowStride: this.trunk.w.pairLin.stride || 0,
+              skipPairDists: canFusePairDists,
             }).data
           : null,
-        pairCond: pairCondFeatures(tt, nnCfg.feats_pair_cond),
+        pairCond: hasPair && hasPairCond ? pairCondFeatures(tt, nnCfg.feats_pair_cond, tEmbDim) : new Float32Array(0),
       };
 
       if (gpuStepLoop) {
@@ -395,6 +442,7 @@ export class Rfd4pGeneratorGpu {
           dim: dm === 'bb_ca' ? 3 : latentDim,
           step: sched[dm].step,
           rng,
+          output_parameterization: this.trunk.spec.outputParameterization[dm],
         });
       }
 

@@ -115,9 +115,9 @@ export function tsrRatio(t, k, sigma) {
   return (s2 + 1) / (s2 / k + 1);
 }
 
-/** `get_gt` (f_pow 1, eps 1e-2), divided by tsr_ratio^2 for `vf_tsr`. */
-export function noiseSchedule(ts, { mode, p, clamp_val }, step) {
-  if (p !== 1) throw new Error('gt transform p != 1 not implemented');
+/** `get_gt` (eps 1e-2), with power transform `p` and divided by tsr_ratio^2 for `vf_tsr`. */
+export function noiseSchedule(ts, { mode, p = 1, clamp_val }, step) {
+  const power = p ?? 1;
   const g = new Float64Array(Math.max(0, ts.length - 1));
   for (let i = 0; i < g.length; i += 1) {
     const t = Math.min(Math.max(ts[i], 0), 1 - 1e-5);
@@ -127,19 +127,23 @@ export function noiseSchedule(ts, { mode, p, clamp_val }, step) {
     else if (mode === 'tan') v = ((Math.PI / 2) * Math.sin(((1 - t) * Math.PI) / 2)) / (Math.cos(((1 - t) * Math.PI) / 2) + 1e-2);
     else if (mode === 'ode') v = 0;
     else throw new Error(`gt mode ${mode} not implemented`);
+    if (power !== 1 && v !== 0) v = v ** power;
     if (clamp_val != null) v = Math.min(v, clamp_val);
-    if (step.sampling_mode === 'vf_tsr') v /= tsrRatio(t, step.tsr_k ?? 1, step.tsr_sigma ?? 1) ** 2;
+    if (step?.sampling_mode === 'vf_tsr') v /= tsrRatio(t, step.tsr_k ?? 1, step.tsr_sigma ?? 1) ** 2;
     g[i] = v;
   }
   return g;
 }
+
+const VALID_SAMPLING_MODES = new Set(['vf', 'sc', 'vf_tsr']);
 
 /** Per-modality time and noise schedules (`ProductSpaceFlowMatcher.sample_schedule`). */
 export function sampleSchedule(sampling = DEFAULT_SAMPLING) {
   const out = {};
   for (const dm of ['bb_ca', 'local_latents']) {
     const a = sampling[dm];
-    if (a.step.sampling_mode !== 'vf_tsr') throw new Error('only vf_tsr sampling is ported');
+    const mode = a.step?.sampling_mode ?? 'vf_tsr';
+    if (!VALID_SAMPLING_MODES.has(mode)) throw new Error(`unsupported sampling_mode '${mode}'`);
     const ts = scheduleTsrSafe(a.schedule, sampling.nsteps);
     out[dm] = { ts, gt: noiseSchedule(ts, a.gt, a.step), step: a.step };
   }
@@ -175,7 +179,17 @@ export function flowEmitMasks(m, n) {
  * @param {number} [o.centeringScale]
  * @param {number} [o.latentDim=32]
  */
-export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, centeringScale = 0.2, latentDim = 32 }) {
+export function sampleInitialNoise({
+  n,
+  emit,
+  coordCondMask,
+  moleculeIid,
+  rng,
+  centeringScale = 0.2,
+  latentDim = 32,
+  zeroCom = true,
+  centeringScope = 'per_group',
+}) {
   const bb = Float32Array.from(rng.randn(n * 3));
   let cnt = 0;
   const mean = [0, 0, 0];
@@ -187,19 +201,33 @@ export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, c
     cnt += 1;
     for (let k = 0; k < 3; k += 1) mean[k] += bb[i * 3 + k];
   }
-  for (let k = 0; k < 3; k += 1) mean[k] = f32(mean[k] / Math.max(cnt, 1));
-  for (let i = 0; i < n; i += 1) {
-    if (!emit.bb_ca[i]) continue;
-    for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] - mean[k]);
+  if (zeroCom) {
+    for (let k = 0; k < 3; k += 1) mean[k] = f32(mean[k] / Math.max(cnt, 1));
+    for (let i = 0; i < n; i += 1) {
+      if (!emit.bb_ca[i]) continue;
+      for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] - mean[k]);
+    }
   }
   const offsetMask = (i) => emit.bb_ca[i] && !coordCondMask[i];
-  const groups = [...new Set(Array.from({ length: n }, (_, i) => i).filter(offsetMask).map((i) => moleculeIid[i]))]
-    .sort((a, b) => a - b);
-  for (const g of groups) {
-    const off = rng.randn(3);
-    for (let i = 0; i < n; i += 1) {
-      if (!offsetMask(i) || moleculeIid[i] !== g) continue;
-      for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] + f32(centeringScale * off[k]));
+  if (centeringScope === 'global' && centeringScale) {
+    let any = false;
+    for (let i = 0; i < n; i += 1) if (offsetMask(i)) { any = true; break; }
+    if (any) {
+      const off = rng.randn(3);
+      for (let i = 0; i < n; i += 1) {
+        if (!offsetMask(i)) continue;
+        for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] + f32(centeringScale * off[k]));
+      }
+    }
+  } else if (centeringScope === 'per_group') {
+    const groups = [...new Set(Array.from({ length: n }, (_, i) => i).filter(offsetMask).map((i) => moleculeIid[i]))]
+      .sort((a, b) => a - b);
+    for (const g of groups) {
+      const off = rng.randn(3);
+      for (let i = 0; i < n; i += 1) {
+        if (!offsetMask(i) || moleculeIid[i] !== g) continue;
+        for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] + f32(centeringScale * off[k]));
+      }
     }
   }
   const ll = Float32Array.from(rng.randn(n * latentDim));
@@ -208,28 +236,73 @@ export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, c
 }
 
 /**
- * One `vf_tsr` Euler(-Maruyama) step for one modality (`simulation_step`), in place.
+ * One Euler(-Maruyama) step for one modality (`simulation_step`), in place.
+ * Supports `sampling_mode` in `{'vf', 'sc', 'vf_tsr'}`, `output_parameterization` in `{'v', 'x_1'}`,
+ * and optional `step.center_every_step`.
  * Noise is drawn only inside the stochastic window, as upstream does.
- * @returns {Float32Array} the clean-sample estimate x1 = x_t + (1 - t) v (emit-masked)
+ * @returns {Float32Array} the clean-sample estimate x1 (emit-masked)
  */
-export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng }) {
-  const { tsr_k: k, tsr_sigma: sigma, t_lim_ode: hi, t_lim_ode_below: lo, sc_scale_noise: scn } = step;
+export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_parameterization = 'v' }) {
+  const mode = step?.sampling_mode ?? 'vf_tsr';
+  if (!VALID_SAMPLING_MODES.has(mode)) throw new Error(`unsupported sampling_mode '${mode}'`);
+  const param = output_parameterization ?? step?.output_parameterization ?? 'v';
+  if (param !== 'v' && param !== 'x_1') throw new Error(`unsupported output_parameterization '${param}'`);
+  const { tsr_k: k = 1, tsr_sigma: sigma = 1, t_lim_ode: hi = 1, t_lim_ode_below: lo = 0, sc_scale_noise: scn = 1 } = step ?? {};
   const n = emit.length;
   const x1 = new Float32Array(x.length);
-  for (let i = 0; i < x.length; i += 1) x1[i] = emit[(i / dim) | 0] ? f32(x[i] + f32((1 - t) * v[i])) : 0;
-  if (t === 0) return x1; // v_scaled = 0
-  const r = tsrRatio(t, k, sigma);
-  const stochastic = !(t > hi || t < lo);
-  const eps = stochastic ? rng.randn(x.length) : null;
-  const std = stochastic ? Math.sqrt(2 * gt * scn * dt) : 0;
+  const invDenom = 1 / (1 - t + 1e-5);
   for (let i = 0; i < x.length; i += 1) {
-    const score = (t * v[i] - x[i]) / (1 - t);
-    const ss = score * r;
-    const vs = (x[i] + (1 - t) * ss) / t;
-    const delta = stochastic ? (vs + gt * ss) * dt + std * eps[i] : vs * dt;
-    x[i] = emit[(i / dim) | 0] ? f32(x[i] + delta) : 0;
+    if (!emit[(i / dim) | 0]) {
+      x1[i] = 0;
+    } else {
+      x1[i] = param === 'x_1' ? f32(v[i]) : f32(x[i] + f32((1 - t) * v[i]));
+    }
   }
-  void n;
+  if (mode === 'vf') {
+    for (let i = 0; i < x.length; i += 1) {
+      if (!emit[(i / dim) | 0]) {
+        x[i] = 0;
+        continue;
+      }
+      const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
+      x[i] = f32(x[i] + vi * dt);
+    }
+  } else if (t !== 0) {
+    const r = mode === 'vf_tsr' ? tsrRatio(t, k, sigma) : 1;
+    const stochastic = !(t > hi || t < lo);
+    const eps = stochastic ? rng.randn(x.length) : null;
+    const std = stochastic ? Math.sqrt(2 * gt * scn * dt) : 0;
+    for (let i = 0; i < x.length; i += 1) {
+      if (!emit[(i / dim) | 0]) {
+        x[i] = 0;
+        continue;
+      }
+      const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
+      const score = (t * vi - x[i]) / (1 - t);
+      const ss = score * r;
+      const vs = (x[i] + (1 - t) * ss) / t;
+      const delta = stochastic ? (vs + gt * ss) * dt + std * eps[i] : vs * dt;
+      x[i] = f32(x[i] + delta);
+    }
+  }
+  if (step?.center_every_step && dim === 3) {
+    let cnt = 0;
+    const mean = [0, 0, 0];
+    for (let tok = 0; tok < n; tok += 1) {
+      if (!emit[tok]) continue;
+      cnt += 1;
+      mean[0] += x[tok * 3];
+      mean[1] += x[tok * 3 + 1];
+      mean[2] += x[tok * 3 + 2];
+    }
+    if (cnt > 0) {
+      for (let c = 0; c < 3; c += 1) mean[c] /= cnt;
+      for (let tok = 0; tok < n; tok += 1) {
+        if (!emit[tok]) continue;
+        for (let c = 0; c < 3; c += 1) x[tok * 3 + c] = f32(x[tok * 3 + c] - mean[c]);
+      }
+    }
+  }
   return x1;
 }
 

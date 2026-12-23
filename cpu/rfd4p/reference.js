@@ -195,9 +195,17 @@ export function adaptiveOutputScale(x, cond, mask, rows, dim, dimCond, weights, 
  * `silu(gates) * xPart`, then projected by `linear_out.weight` `[dim, dimInner]`.
  */
 export function swiGluTransition(x, mask, rows, dim, expansionFactor, weights, prefix) {
-  const dimInner = dim * expansionFactor;
   const swishW = getTensorData(weights, `${prefix}.swish_linear.0.weight`);
   const outW = getTensorData(weights, `${prefix}.linear_out.weight`);
+  const dimInnerFromOut = outW.length / dim;
+  const dimInnerFromSwish = swishW.length / (2 * dim);
+  if (!Number.isInteger(dimInnerFromOut) || dimInnerFromOut <= 0 || dimInnerFromOut !== dimInnerFromSwish) {
+    throw new RangeError(
+      `swiGluTransition(${prefix}): incompatible weight shapes for dim=${dim} (swish=${swishW.length}, out=${outW.length})`,
+    );
+  }
+  const dimInner = dimInnerFromOut;
+  void expansionFactor;
 
   const hidden2 = linearLayer(x, rows, dim, swishW, dimInner * 2, null);
   const swigluOut = new Float32Array(rows * dimInner);
@@ -450,7 +458,7 @@ export function multiheadAttnAndTransition(
     mask,
     n,
     tokenDim,
-    4,
+    null,
     weights,
     `${prefix}.transition.transition`
   );
@@ -633,6 +641,9 @@ export function pairReprUpdate(
   eps = 1e-5,
   triMultGate = 'sigmoid'
 ) {
+  if (pairWrite !== 'hadamard' && pairWrite !== 'sum') {
+    throw new RangeError(`pairReprUpdate: unsupported pairWrite '${pairWrite}' (expected 'hadamard' or 'sum')`);
+  }
   const rows = n * n;
   const pairMask = new Uint8Array(rows);
   for (let i = 0; i < n; i += 1) {
@@ -792,13 +803,26 @@ export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {
   function buildCondC(condFeats) {
     const fdim = condFeats.length / n;
     let c = linearLayer(condFeats, n, fdim, W('nn.cond_factory.linear_out.weight'), C);
-    c = swiGluTransition(c, mask, n, C, 2, weights, 'nn.transition_c_1');
-    c = swiGluTransition(c, mask, n, C, 2, weights, 'nn.transition_c_2');
+    c = swiGluTransition(c, mask, n, C, null, weights, 'nn.transition_c_1');
+    c = swiGluTransition(c, mask, n, C, null, weights, 'nn.transition_c_2');
     return c;
   }
 
-  const c0 = buildCondC(f.cond0);
-  const c1 = nRecycle > 1 ? buildCondC(f.cond1 ?? f.cond0) : c0;
+  const cycles = spec.heads.recycling ? Math.max(1, nRecycle) : 1;
+  let condPerCycle;
+  if (Array.isArray(f.condCycles) && f.condCycles.length >= cycles) {
+    condPerCycle = new Array(cycles);
+    const built = new Map();
+    for (let cy = 0; cy < cycles; cy += 1) {
+      const raw = f.condCycles[cy];
+      if (!built.has(raw)) built.set(raw, buildCondC(raw));
+      condPerCycle[cy] = built.get(raw);
+    }
+  } else {
+    const c0 = buildCondC(f.cond0);
+    const c1 = cycles > 1 ? buildCondC(f.cond1 ?? f.cond0) : c0;
+    condPerCycle = Array.from({ length: cycles }, (_, cy) => (cy === 0 ? c0 : c1));
+  }
 
   const sInit = linearLayer(f.seq, n, f.seq.length / n, W('nn.init_repr_factory.linear_out.weight'), D);
   for (let i = 0; i < n; i += 1) {
@@ -826,27 +850,28 @@ export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {
       if (!pairMask[r]) zInit.fill(0, r * P, (r + 1) * P);
     }
 
-    let zCond = linearLayer(
-      f.pairCond,
-      1,
-      f.pairCond.length,
-      W('nn.pair_repr_builder.cond_factory.linear_out.weight'),
-      PC,
-    );
-    zCond = applyNorm(
-      zCond,
-      1,
-      PC,
-      norm,
-      W('nn.pair_repr_builder.cond_factory.ln_out.weight'),
-      Wopt('nn.pair_repr_builder.cond_factory.ln_out.bias'),
-    );
-    zInit = adaptiveLayerNorm(zInit, zCond, pairMask, n * n, P, 1, PC, norm, weights, 'nn.pair_repr_builder.adaln');
+    if (spec.hasPairCond) {
+      let zCond = linearLayer(
+        f.pairCond,
+        1,
+        f.pairCond.length,
+        W('nn.pair_repr_builder.cond_factory.linear_out.weight'),
+        PC,
+      );
+      zCond = applyNorm(
+        zCond,
+        1,
+        PC,
+        norm,
+        W('nn.pair_repr_builder.cond_factory.ln_out.weight'),
+        Wopt('nn.pair_repr_builder.cond_factory.ln_out.bias'),
+      );
+      zInit = adaptiveLayerNorm(zInit, zCond, pairMask, n * n, P, 1, PC, norm, weights, 'nn.pair_repr_builder.adaln');
+    }
   }
 
   let s = new Float32Array(n * D);
   let z = P > 0 ? new Float32Array(n * n * P) : null;
-  const cycles = spec.heads.recycling ? Math.max(1, nRecycle) : 1;
 
   for (let cycle = 0; cycle < cycles; cycle += 1) {
     let sIn;
@@ -868,7 +893,7 @@ export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {
       zIn = zInit ? Float32Array.from(zInit) : null;
     }
 
-    const c = cycle === 0 ? c0 : c1;
+    const c = condPerCycle[cycle];
     s = sIn;
     z = zIn;
 
@@ -1069,11 +1094,14 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
     });
   }
 
-  const distCfg = { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max };
+  const hasPair = trunkSpec.pairDim > 0;
+  const distCfg = hasPair
+    ? { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max }
+    : null;
   const featCache = {};
   // A backend that adds the Cα distance bins itself (`pairDistsOnGpu`, the WebGL2 one, as Rfd4pGeneratorGpu does) is
   // given the rest of the pair features once, on the first step, and each step only the Cα coordinates.
-  const pairOnGpu = Boolean(opts.kernels?.pairDistsOnGpu);
+  const pairOnGpu = hasPair && Boolean(opts.kernels?.pairDistsOnGpu);
   let pairDistOffset = -1;
   let lastLogits = null;
   let lastInsertion = null;
@@ -1098,6 +1126,27 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       bb_ca: Math.fround(sched.bb_ca.ts[s]),
       local_latents: Math.fround(sched.local_latents.ts[s]),
     };
+    const depth = depths[s];
+    const recycleDim = trunkSpec.recycleConditioningDim;
+    const tEmbDim = nnCfg.t_emb_dim ?? 256;
+    const condCache = new Map();
+    const getCond = (rem) => {
+      const key = rem === null ? 'null' : String(Math.min(rem, recycleDim - 1));
+      if (!condCache.has(key)) {
+        condCache.set(
+          key,
+          trunkCondFeatures(batch, {
+            n, t: tt, recycleRemaining: rem, feats: nnCfg.feats_cond_seq, weights, tEmbDim, recycleDim,
+          }).data,
+        );
+      }
+      return condCache.get(key);
+    };
+    const cond0 = getCond(null);
+    const condCycles = Array.from({ length: Math.max(1, depth) }, (_, cy) =>
+      getCond(cy === 0 ? null : depth - cy - 1),
+    );
+    const cond1 = depth > 1 ? condCycles[1] : getCond(Math.min(1, recycleDim - 1));
     const f = {
       seq: trunkSeqFeatures(batch, {
         n,
@@ -1107,21 +1156,21 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         randperm: (len) => rng.randperm(len, s),
         noiseAlignChirality: nnCfg.noise_align_chirality,
         latentDim,
+        nResidueTypes,
       }).data,
-      cond0: trunkCondFeatures(batch, {
-        n, t: tt, recycleRemaining: null, feats: nnCfg.feats_cond_seq, weights,
-      }).data,
-      cond1: trunkCondFeatures(batch, {
-        n, t: tt, recycleRemaining: 1, feats: nnCfg.feats_cond_seq, weights,
-      }).data,
-      pair: pairOnGpu
-        ? (s === 0 ? pairStatic() : null)
-        : pairFeatures(batch, {
-          n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, cache: featCache,
-        }).data,
-      pairCond: pairCondFeatures(tt, nnCfg.feats_pair_cond),
+      cond0,
+      cond1,
+      condCycles,
+      pair: !hasPair
+        ? null
+        : (pairOnGpu
+          ? (s === 0 ? pairStatic() : null)
+          : pairFeatures(batch, {
+            n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, cache: featCache,
+          }).data),
+      pairCond: hasPair && trunkSpec.hasPairCond ? pairCondFeatures(tt, nnCfg.feats_pair_cond, tEmbDim) : null,
     };
-    if (pairOnGpu) f.pairDists = { caNm: x.bb_ca, offset: pairDistOffset, ...distCfg };
+    if (hasPair && pairOnGpu) f.pairDists = { caNm: x.bb_ca, offset: pairDistOffset, ...distCfg };
 
     // Decoded (all-atom) live frames when asked, as Rfd4pGeneratorGpu does (`decodeStep`, `decodeEvery`); a frame
     // without them is a Cα trace, whose strands have no plane to face.
@@ -1152,6 +1201,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         dim: dm === 'bb_ca' ? 3 : latentDim,
         step: sched[dm].step,
         rng,
+        output_parameterization: trunkSpec.outputParameterization[dm],
       });
     }
 

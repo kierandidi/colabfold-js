@@ -18,13 +18,8 @@ import { TokenBlocks, layerCondFloats, tokenBuffers, uploadTokenLayer } from './
 import { Rfd4pEngine } from './engine.js';
 
 const PREFIX = 'autoencoder.encoder';
-const KERNEL_D = 768;
-const KERNEL_H = 12;
 
 function checkSpec(spec) {
-  if (spec.D !== KERNEL_D || spec.H !== KERNEL_H) {
-    throw new Error(`rfd4p encoder: token_dim=${spec.D}, nheads=${spec.H}; WebGPU kernels require ${KERNEL_D}/${KERNEL_H}`);
-  }
   if (spec.hasPairTrack) {
     throw new Error('rfd4p encoder: WebGPU encoder does not implement the optional autoencoder pair track; use CPU or WebGL');
   }
@@ -79,7 +74,7 @@ export class Rfd4pEncoderGpu {
       },
     };
     for (let i = 0; i < this.nlayers; i += 1) {
-      w.layers.push(uploadTokenLayer(e, get, opt, `${PREFIX}.transformer_layers.${i}`, this.half, C, { tokenDim: D }));
+      w.layers.push(uploadTokenLayer(e, get, opt, `${PREFIX}.transformer_layers.${i}`, this.half, C, { tokenDim: D, useQkNorm: this.spec.useQkNorm }));
     }
     return w;
   }
@@ -108,29 +103,32 @@ export class Rfd4pEncoderGpu {
     const fdimPad = this.w.seqLin.stride ?? fdim;
     this.fdimPad = fdimPad;
     const OUT = this.outDim;
+    const w = this.w;
+    const swInner = Math.max(4 * D, ...w.layers.map((L) => L.swInner ?? 4 * D));
     const b = (label, floats) => e.buffer(label, floats);
     const B = (this.buf = {
       seqF: b('enc.seqF', na * fdimPad),
       cZero: b('enc.cZero', C),
       layerCond: b('enc.layerCond', this.nlayers * condFloats),
       s: b('enc.s', na * D),
-      ...tokenBuffers(e, na, C, 'enc', this.nlayers, 1, { tokenDim: D, nHeads: H }),
+      ...tokenBuffers(e, na, C, 'enc', this.nlayers, 1, { tokenDim: D, nHeads: H, swInner }),
       out: b('enc.out', na * OUT),
     });
     e.write(B.cZero, new Float32Array(C));
-    const w = this.w;
     this.blocks = new TokenBlocks(e, na, normType, B, 1, { tokenDim: D, nHeads: H });
     e.run(e.program(await this.blocks.precomputeCond(w.layers, B.cZero, B.layerCond)));
 
     const steps = [
       await e.linear({ x: B.seqF, w: w.seqLin, y: B.s, rows: na, inC: fdimPad, outC: D }),
     ];
+    const nextXnF16 = Boolean(this.half && e.hasSubgroupMatrix && na <= 512 && D % 128 === 0 && D >= 256 && D <= 1024 && D / H === 64);
     for (let i = 0; i < this.nlayers; i += 1) {
       const nextL = i + 1 < this.nlayers ? w.layers[i + 1] : null;
+      // Autoencoder output head always uses nn.LayerNorm regardless of block norm_type.
       const nextNorm = nextL
-        ? { type: normType, x: B.s, y: B.xn, rows: na, width: D, w: nextL.nodeNorm, b: nextL.nodeNormB,
+        ? { type: normType, x: B.s, y: B.xn, rows: na, width: D, w: nextL.nodeNorm, b: nextL.nodeNormB, outF16: nextXnF16,
             adaln: { gb: B.layerCond, off: (i + 1) * condFloats, stride: 0, postNorm: true } }
-        : { type: normType, x: B.s, y: B.xn, rows: na, width: D, w: w.head.normW, b: w.head.normB };
+        : { type: 'ln', x: B.s, y: B.xn, rows: na, width: D, w: w.head.normW, b: w.head.normB };
       steps.push(...(await this.blocks.layer(w.layers[i], B.s, B.layerCond, i, null, [], {
         skipFirstNorm: i > 0,
         nextNorm,

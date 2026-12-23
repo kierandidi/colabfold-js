@@ -54,6 +54,7 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
   const m = `${p}.mhba.mha`;
   const mhaScP = `${p}.mhba.scale_output.to_adaln_zero_gamma.0`;
   const trScP = `${p}.transition.scale_output.to_adaln_zero_gamma.0`;
+  const useQkNorm = dims.useQkNorm ?? Boolean(opt(`${m}.q_layer_norm.weight`));
   const foldCond = (q) => {
     const wn = get(`${q}.norm_cond.weight`);
     const bn = opt(`${q}.norm_cond.bias`);
@@ -86,17 +87,45 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
     trFold.b,
     zvec(`${mhaScP}.bias`, D), zvec(`${trScP}.bias`, D),
   );
+  const swRaw = get(`${p}.transition.transition.swish_linear.0.weight`);
+  const swInner = swRaw.length / (2 * D);
+  if (!Number.isInteger(swInner) || swInner < 1) {
+    throw new Error(`uploadTokenLayer: invalid SwiGLU weight length ${swRaw.length} for tokenDim=${D}`);
+  }
+  const swInterleaved = swInner % 64 === 0;
+  const swBuf = e.weight(
+    `${p}.transition.transition.swish_linear.0.weight`,
+    swInterleaved
+      ? (() => {
+          const out = new Float32Array(swRaw.length);
+          const tiles = swInner / 64;
+          const chunk = 64 * D;
+          const halfLen = swInner * D;
+          for (let t = 0; t < tiles; t += 1) {
+            out.set(swRaw.subarray(t * chunk, (t + 1) * chunk), (2 * t) * chunk);
+            out.set(swRaw.subarray(halfLen + t * chunk, halfLen + (t + 1) * chunk), (2 * t + 1) * chunk);
+          }
+          return out;
+        })()
+      : swRaw,
+    half,
+  );
+  swBuf.swInterleaved = swInterleaved;
   return {
     dimCond,
     tokenDim: D,
     half,
+    useQkNorm,
+    swInner,
     mhaAdaln: adaln(mhaAdalnP),
     nodeNorm: vec(`${m}.node_norm.weight`),
     nodeNormB: ovec(`${m}.node_norm.bias`),
     qkvg: e.weight(`${m}.to_qkvg.weight`, cat(get(`${m}.to_qkv.weight`), get(`${m}.to_g.weight`)), half),
     qkvgB: e.weight(`${m}.to_qkvg.bias`, cat(zvec(`${m}.to_qkv.bias`, 3 * D), zvec(`${m}.to_g.bias`, D)), false),
-    qkNorm: e.weight(`${m}.qk_norm.weight`, cat(get(`${m}.q_layer_norm.weight`), get(`${m}.k_layer_norm.weight`)), false),
-    qkNormB: opt(`${m}.q_layer_norm.bias`)
+    qkNorm: useQkNorm
+      ? e.weight(`${m}.qk_norm.weight`, cat(get(`${m}.q_layer_norm.weight`), get(`${m}.k_layer_norm.weight`)), false)
+      : null,
+    qkNormB: useQkNorm && opt(`${m}.q_layer_norm.bias`)
       ? e.weight(`${m}.qk_norm.bias`, cat(opt(`${m}.q_layer_norm.bias`), opt(`${m}.k_layer_norm.bias`)), false)
       : null,
     pairNormVal: opt(`${m}.pair_norm.weight`),
@@ -124,23 +153,7 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
     trAdaln: adaln(trAdalnP),
     condGbWVal,
     condGbBVal,
-    sw: e.weight(
-      `${p}.transition.transition.swish_linear.0.weight`,
-      (() => {
-        const raw = get(`${p}.transition.transition.swish_linear.0.weight`);
-        const out = new Float32Array(raw.length);
-        const inner = raw.length / (2 * D);
-        const tiles = inner / 64;
-        const chunk = 64 * D;
-        const halfLen = inner * D;
-        for (let t = 0; t < tiles; t += 1) {
-          out.set(raw.subarray(t * chunk, (t + 1) * chunk), (2 * t) * chunk);
-          out.set(raw.subarray(halfLen + t * chunk, halfLen + (t + 1) * chunk), (2 * t + 1) * chunk);
-        }
-        return out;
-      })(),
-      half,
-    ),
+    sw: swBuf,
     swOut: mat(`${p}.transition.transition.linear_out.weight`),
     scalesW: e.weight(`${p}.scales.w`, cat(get(`${mhaScP}.weight`), get(`${trScP}.weight`)), half),
     scalesB: e.weight(`${p}.scales.b`, cat(zvec(`${mhaScP}.bias`, D), zvec(`${trScP}.bias`, D)), false),
@@ -151,11 +164,12 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
 export function tokenBuffers(e, n, dimCond, tag, nlayers = 14, condRows = n, dims = {}) {
   const D = dims.tokenDim ?? DEFAULT_D;
   const H = dims.nHeads ?? DEFAULT_H;
+  const swInner = dims.swInner ?? 4 * D;
   const b = (label, floats) => e.buffer(`${tag}.${label}`, floats);
   return {
     xn: b('xn', n * D), cn: b('cn', 3 * nlayers * condRows * dimCond), qkv: b('qkv', n * 4 * D),
     qk: b('qk', n * 2 * D), att: b('att', n * D),
-    hsw: b('hsw', n * 4 * D), logits: b('logits', H * n * n),
+    hsw: b('hsw', n * swInner), logits: b('logits', H * n * n),
   };
 }
 
@@ -181,10 +195,12 @@ export class TokenBlocks {
   }
 
   /** y = linear_out(silu(gate) * x), [x | gate] = swish_linear(input) (bias-free SwiGLU). */
-  async swiglu(sw, swOut, input, output, rows, dim, inner, _hidBuf, swBuf, gate = undefined, nextNorm = null, nextNorm2 = null) {
+  async swiglu(sw, swOut, input, output, rows, dim, inner, _hidBuf, swBuf, gate = undefined, nextNorm = null, nextNorm2 = null, inF16Opt = null) {
     const e = this.e;
-    const swF16 = sw.half === true && e.hasSubgroupMatrix && rows > 2;
-    const inF16 = swF16 && input === this.buf.xn && rows <= 512;
+    const swF16 = sw.half === true && e.hasSubgroupMatrix && rows > 2 && inner % 64 === 0;
+    const inF16 = typeof inF16Opt === 'boolean'
+      ? inF16Opt
+      : (swF16 && input === this.buf.xn && rows <= 512 && dim % 128 === 0 && dim >= 256 && dim <= 1024 && this.HD === 64);
     return [
       await e.swigluLinear({ x: input, w: sw, y: swBuf, rows, inC: dim, inner, aF16: inF16, cF16: swF16 }),
       await e.linear({ x: swBuf, w: swOut, y: output, rows, inC: inner, outC: dim, gate, nextNorm, nextNorm2, aF16: swF16 }),
@@ -245,7 +261,8 @@ export class TokenBlocks {
     const mhaScOff = base + cr * 4 * D;
     const trScOff = base + cr * 4 * D + D;
     const qkF16 = L.half && e.hasSubgroupMatrix;
-    const xnF16 = qkF16 && n <= 512;
+    const xnF16 = qkF16 && n <= 512 && D % 128 === 0 && D >= 256 && D <= 1024 && HD === 64;
+    const swInner = L.swInner ?? 4 * D;
     return [
       ...(opts.skipFirstNorm
         ? []
@@ -254,19 +271,19 @@ export class TokenBlocks {
             copyXTo: opts.xIn && opts.xIn !== s ? s : null,
             adaln: { gb: condBuf, off: mhaGbOff, stride: cStride, postNorm: true } })]),
       ...(await e.qkvgQkNorm({ x: B.xn, w: L.qkvg, bias: L.qkvgB, qkv: B.qkv, qk: B.qk,
-        normType: this.norm, qkNormW: L.qkNorm, qkNormB: L.qkNormB, rows: n, inF16: xnF16, outF16: xnF16 })),
+        normType: this.norm, qkNormW: L.qkNorm, qkNormB: L.qkNormB, rows: n, D, useQkNorm: L.useQkNorm !== false, inF16: xnF16, outF16: xnF16 })),
       ...biasSteps,
       // logits[h, i, j] = q_i . k_j / sqrt(HD)
       await e.gemm({ m: n, n, k: HD, a: B.qk, b: B.qk, c: B.logits, alpha: 1 / Math.sqrt(HD), batches: [H, 1], f16: L.half, aF16: xnF16, cF16: xnF16,
         A: { off: 0, s0: HD, m: 2 * D, k: 1 }, B: { off: D, s0: HD, n: 2 * D, k: 1 }, C: { s0: nn, m: n, n: 1 }, label: 'qk' }),
       await e.softmax({ l: B.logits, rows: H * n, len: n, bias: biasBuf, lF16: xnF16 }),
       // att[i, h*HD + d] = (sum_j P[h, i, j] v[j, h*HD + d]) * sigm(g[i, h*HD + d])
-      await e.attPv({ logits: B.logits, qkv: B.qkv, att: B.att, n, half: L.half, vgF16: xnF16 }),
+      await e.attPv({ logits: B.logits, qkv: B.qkv, att: B.att, n, D, H, half: L.half, vgF16: xnF16 }),
       await e.linear({ x: B.att, w: L.out, y: s, rows: n, inC: D, outC: D, bias: L.outB, aF16: xnF16,
         gate: { sc: condBuf, off: mhaScOff, stride: cStride, sigmoid: true },
-        nextNorm: { type: this.norm, x: s, y: B.xn, rows: n, width: D, adaln: { gb: condBuf, off: trGbOff, stride: cStride } } }),
-      ...(await this.swiglu(L.sw, L.swOut, B.xn, s, n, D, 4 * D, null, B.hsw,
-        { sc: condBuf, off: trScOff, stride: cStride, sigmoid: true }, opts.nextNorm ?? null, opts.nextNorm2 ?? null)),
+        nextNorm: { type: this.norm, x: s, y: B.xn, rows: n, width: D, outF16: xnF16, adaln: { gb: condBuf, off: trGbOff, stride: cStride } } }),
+      ...(await this.swiglu(L.sw, L.swOut, B.xn, s, n, D, swInner, null, B.hsw,
+        { sc: condBuf, off: trScOff, stride: cStride, sigmoid: true }, opts.nextNorm ?? null, opts.nextNorm2 ?? null, xnF16)),
     ];
   }
 }

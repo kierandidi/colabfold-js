@@ -64,6 +64,16 @@ function weight(weights, name) {
   return w.data ?? w;
 }
 
+function weightWithDim(weights, name, fallbackDim) {
+  const w = weights[name];
+  if (!w) throw new Error(`missing weight ${name}`);
+  const data = w.data ?? w;
+  const dim = Array.isArray(w.shape) && w.shape.length >= 2 && Number.isInteger(w.shape[1]) && w.shape[1] > 0
+    ? w.shape[1]
+    : fallbackDim;
+  return { data, dim };
+}
+
 /**
  * Sinusoidal time embedding (`get_time_embedding`, max_positions 2000): `[sin, cos]`.
  * @param {number} t
@@ -415,15 +425,39 @@ export function trunkSeqFeatures(batch, opts) {
   });
 
   function seqFeature(f, idx) {
-    const emb = (suffix = 'embedding') => weight(weights, `${prefix}.feat_creators.${idx}.${suffix}.weight`);
+    const emb = (suffix = 'embedding', fallbackDim = 32) =>
+      weightWithDim(weights, `${prefix}.feat_creators.${idx}.${suffix}.weight`, fallbackDim);
     switch (f) {
       case 'xt_bb_ca':
         return { dim: 3, fill: (i, d, o) => copy(xt.bb_ca, i * 3, 3, d, o) };
       case 'xt_local_latents':
         return { dim: latentDim, fill: (i, d, o) => copy(xt.local_latents, i * latentDim, latentDim, d, o) };
       case 'token_type': {
-        const table = emb();
-        return { dim: 32, fill: (i, d, o) => embedRow(table, 32, tokenType[i], d, o) };
+        const { data: table, dim } = emb('embedding', 32);
+        return { dim, fill: (i, d, o) => embedRow(table, dim, tokenType[i], d, o) };
+      }
+      case 'cond_residue_type': {
+        const seq = optional(batch, COND.SEQ);
+        const wKey = `${prefix}.feat_creators.${idx}.embedding.weight`;
+        if (weights && weights[wKey]) {
+          const { data: table, dim } = weightWithDim(weights, wKey, opts.nResidueTypes ?? 147);
+          return {
+            dim,
+            fill: (i, d, o) => {
+              if (!seq || seq[i] === 0) return;
+              embedRow(table, dim, seq[i], d, o);
+            },
+          };
+        }
+        const dim = opts.nResidueTypes ?? 147;
+        return {
+          dim,
+          fill: (i, d, o) => {
+            if (!seq) return;
+            const tok = seq[i];
+            if (tok > 0 && tok < dim) d[o + tok] = 1;
+          },
+        };
       }
       case 'sequence_probabilities': {
         const chans = SEQUENCE_PROBABILITY_TOKENS.map((tok) => need(batch, seqProbKey(tok)));
@@ -467,8 +501,10 @@ export function trunkSeqFeatures(batch, opts) {
               const g = grp[i * 37 + a];
               if (g === CRDGRP_UNKNOWN || g === CRDGRP_ABSOLUTE) continue;
               const b = (i * 37 + a) * 3;
-              if (!Number.isFinite(ic[b]) || !Number.isFinite(ic[b + 1]) || !Number.isFinite(ic[b + 2])) continue;
-              for (let k = 0; k < 3; k += 1) d[o + a * 3 + k] = ic[b + k] / 10;
+              for (let k = 0; k < 3; k += 1) {
+                const v = ic[b + k];
+                d[o + a * 3 + k] = Number.isFinite(v) ? v / 10 : 0;
+              }
               d[o + 111 + a] = 1;
             }
           },
@@ -486,8 +522,8 @@ export function trunkSeqFeatures(batch, opts) {
       }
       case 'secondary_structure': {
         const sec = optional(batch, COND.SEC);
-        const table = emb('ss_embedding');
-        return { dim: 16, fill: (i, d, o) => sec && embedRow(table, 16, sec[i], d, o) };
+        const { data: table, dim } = emb('ss_embedding', 16);
+        return { dim, fill: (i, d, o) => sec && embedRow(table, dim, sec[i], d, o) };
       }
       case 'hbond_modernized':
         return twoChannel(need(batch, COND.HB), 1, 2, 3);
@@ -519,27 +555,27 @@ export function trunkSeqFeatures(batch, opts) {
       }
       case 'atom_charge': {
         const charge = need(batch, 'charge');
-        const table = emb();
+        const { data: table, dim } = emb('embedding', 16);
         return {
-          dim: 16,
+          dim,
           fill: (i, d, o) => {
             if (tokenType[i] !== TOKEN_TYPE_ATOMIZED) return;
             const raw = charge[i * 37 + 1];
             const cls = Number.isFinite(raw) ? Math.min(10, Math.max(0, Math.trunc(raw) + 4)) : 4;
-            embedRow(table, 16, cls, d, o);
+            embedRow(table, dim, cls, d, o);
           },
         };
       }
       case 'atomic_element': {
         const element = need(batch, 'element');
-        const table = emb();
+        const { data: table, dim } = emb('embedding', 16);
         return {
-          dim: 16,
+          dim,
           fill: (i, d, o) => {
             if (tokenType[i] !== TOKEN_TYPE_ATOMIZED) return;
             const raw = element[i * 37 + 1];
             const cls = Number.isFinite(raw) ? Math.min(127, Math.max(0, Math.trunc(raw))) : 0;
-            embedRow(table, 16, cls, d, o);
+            embedRow(table, dim, cls, d, o);
           },
         };
       }
@@ -692,12 +728,20 @@ export function trunkCondFeatures(batch, opts) {
       }
       case 'cath_code': {
         const p = `${prefix}.feat_creators.${idx}`;
-        const tabs = [weight(weights, `${p}.embedding_C.weight`), weight(weights, `${p}.embedding_A.weight`),
-          weight(weights, `${p}.embedding_T.weight`)];
+        const tabs = [
+          weightWithDim(weights, `${p}.embedding_C.weight`, 32),
+          weightWithDim(weights, `${p}.embedding_A.weight`, 32),
+          weightWithDim(weights, `${p}.embedding_T.weight`, 32),
+        ];
+        const totalDim = tabs[0].dim + tabs[1].dim + tabs[2].dim;
         blk = {
-          dim: 96,
+          dim: totalDim,
           fill: (i, d, o) => {
-            for (let k = 0; k < 3; k += 1) embedRow(tabs[k], 32, (cath ? cath[i * 3 + k] : -1) + 1, d, o + 32 * k);
+            let off = o;
+            for (let k = 0; k < 3; k += 1) {
+              embedRow(tabs[k].data, tabs[k].dim, (cath ? cath[i * 3 + k] : -1) + 1, d, off);
+              off += tabs[k].dim;
+            }
           },
         };
         break;
@@ -760,7 +804,7 @@ export function pairFeatures(batch, opts) {
           const ij = i * n + j;
           const o = ij * stride + distOffset;
           const prev = prevBins[ij];
-          if (prev !== 255) data[o + prev] = 0;
+          if (prev >= 0) data[o + prev] = 0;
           const dx = ix - caNm[j * 3];
           const dy = iy - caNm[j * 3 + 1];
           const dz = iz - caNm[j * 3 + 2];
@@ -776,7 +820,7 @@ export function pairFeatures(batch, opts) {
   }
   let distOffset = -1;
   let curOffset = 0;
-  const prevBins = cache && !skipPairDists ? new Uint8Array(n * n).fill(255) : null;
+  const prevBins = cache && !skipPairDists ? new Int32Array(n * n).fill(-1) : null;
   const blocks = feats.map((f) => {
     const startOff = curOffset;
     let blk;

@@ -1301,13 +1301,15 @@ function formatCifCoord(val) {
   if (!Number.isFinite(n)) {
     throw new Error(`Invalid mmCIF coordinate: expected finite number, got ${val}`);
   }
-  const f = Math.fround(n);
-  const scaled = f * 1000.0;
+  const scaled = n * 1000.0;
+  if (!Number.isFinite(scaled) || Math.abs(scaled) >= 9007199254740992) {
+    return n.toFixed(3);
+  }
   const fl = Math.floor(scaled);
   const diff = scaled - fl;
   let roundedInt;
   if (Math.abs(diff - 0.5) < 1e-6) {
-    roundedInt = (fl & 1) === 0 ? fl : fl + 1;
+    roundedInt = fl % 2 === 0 ? fl : fl + 1;
   } else {
     roundedInt = Math.round(scaled);
   }

@@ -12,11 +12,11 @@ import {
   NUM_TOKEN_TYPES,
   UNIFIED_RESTYPE_ATOM37_MASK,
 } from '../../shared/rfd4p/encoding.js';
-import { COND } from '../../shared/rfd4p/features.js';
+import { COND, pairFeatures } from '../../shared/rfd4p/features.js';
 import { resolveAutoencoderSpec, toCpuNormType } from '../../shared/rfd4p/model-spec.js';
 import {
-  applyNorm,
   applyPairToSingle,
+  layerNorm,
   linearLayer,
   multiheadAttnAndTransition,
   pairReprUpdate,
@@ -32,11 +32,15 @@ function data(batch, key) {
   return v.data ?? v;
 }
 
-function getWeight(weights, key) {
+function getWeightEntry(weights, key) {
   const map = weights?.tensors ?? weights ?? {};
   const w = map[`${PREFIX}.${key}`];
   if (!w) throw new Error(`missing weight ${PREFIX}.${key}`);
-  return w.data ?? w;
+  return { data: w.data ?? w, shape: Array.isArray(w.shape) ? w.shape : null };
+}
+
+function getWeight(weights, key) {
+  return getWeightEntry(weights, key).data;
 }
 
 function getOptionalWeight(weights, key) {
@@ -111,25 +115,60 @@ export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg, pairFea
 
   // c: empty cond factory -> ZeroFeat(C) -> two bias-free SwiGLU transitions (stays zero).
   let c = new Float32Array(n * C);
-  c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_1`);
-  c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_2`);
+  c = swiGluTransition(c, attn, n, C, null, weights, `${PREFIX}.transition_c_1`);
+  c = swiGluTransition(c, attn, n, C, null, weights, `${PREFIX}.transition_c_2`);
 
   const { data: feats, dim: fdim } = decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg });
   let s = linearLayer(feats, n, fdim, getWeight(weights, 'init_repr_factory.linear_out.weight'), D);
   for (let i = 0; i < n; i += 1) if (!attn[i]) s.fill(0, i * D, (i + 1) * D);
 
   let zPair = null;
-  if (spec.hasPairTrack) {
+  if (!spec.hasPairTrack) {
+    if (pairFeats != null) {
+      throw new Error('autoencoder decoder: unexpected pairFeats for model without a pair track');
+    }
+  } else {
     const P = spec.aePairDim;
     const initPairW =
+      getOptionalWeight(weights, 'pair_rep_factory.linear_out.weight') ??
       getOptionalWeight(weights, 'pair_repr_builder.init_repr_factory.linear_out.weight') ??
       getOptionalWeight(weights, 'init_pair_repr_factory.linear_out.weight');
-    if (pairFeats && initPairW) {
-      zPair = linearLayer(pairFeats, n * n, pairFeats.length / (n * n), initPairW, P);
-    } else if (pairFeats && pairFeats.length === n * n * P) {
-      zPair = Float32Array.from(pairFeats);
+    let rawPair = pairFeats;
+    if (rawPair == null) {
+      if (Array.isArray(cfg?.feats_pair_repr) && cfg.feats_pair_repr.length > 0) {
+        rawPair = pairFeatures(batch, {
+          n,
+          caNm,
+          feats: cfg.feats_pair_repr,
+          dist: {
+            dim: cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
+            min: cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
+            max: cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
+          },
+          seqSepDim: cfg.seq_sep_dim ?? 64,
+        }).data;
+      } else {
+        throw new Error('autoencoder decoder: pairFeats (or cfg.feats_pair_repr) is required when hasPairTrack is true');
+      }
+    }
+    if (typeof rawPair.length !== 'number' || !Number.isInteger(rawPair.length)) {
+      throw new Error('autoencoder decoder: malformed pairFeats (expected array-like with integer length)');
+    }
+    if (initPairW) {
+      const inDim = initPairW.length / P;
+      const expected = n * n * inDim;
+      if (!Number.isInteger(inDim) || inDim <= 0 || rawPair.length !== expected) {
+        throw new Error(
+          `autoencoder decoder: pairFeats length ${rawPair.length} does not match n*n*inDim (${expected})`,
+        );
+      }
+      zPair = linearLayer(rawPair, n * n, inDim, initPairW, P);
+    } else if (rawPair.length === n * n * P) {
+      zPair = Float32Array.from(rawPair);
     } else {
-      zPair = new Float32Array(n * n * P);
+      throw new Error(
+        `autoencoder decoder: pairFeats length ${rawPair.length} does not match n*n*P (${n * n * P}) and no init pair projection weight is present`,
+      );
     }
   }
 
@@ -152,59 +191,70 @@ export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg, pairFea
     }
   }
 
+  // Stock DecoderTransformer heads always use torch.nn.LayerNorm regardless of block norm_type.
   const head = (name, out) => {
-    const h = applyNorm(s, n, D, norm, getWeight(weights, `${name}.0.weight`), getOptionalWeight(weights, `${name}.0.bias`));
+    const h = layerNorm(s, n, D, getWeight(weights, `${name}.0.weight`), getOptionalWeight(weights, `${name}.0.bias`));
     return linearLayer(h, n, D, getWeight(weights, `${name}.1.weight`), out, getOptionalWeight(weights, `${name}.1.bias`));
   };
   const logits = head('logit_linear', nTypes);
   const coorsFlat = head('struct_linear', 111);
   const presence = head('atom_presence_linear', 37);
 
-  return decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes });
+  return decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes, absCoors: spec.absCoors });
 }
 
 
 /**
  * Decoder input features (`init_repr_factory`, `feats_seq` order: ca_coors_nm, z_latent_seq, token_type,
- * cond_residue_type), `[n, 214]`, before `linear_out`.
+ * cond_residue_type), `[n, fdim]`, before `linear_out`.
  */
 export function decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg }) {
   const spec = resolveAutoencoderSpec('decoder', cfg, weights);
   const nTypes = cfg.n_residue_types ?? spec.nResidueTypes;
-  const latentDim = cfg.latent_z_dim ?? (z && n > 0 ? z.length / n : spec.latentDim);
-  const ttDim = cfg.token_type_emb_dim ?? 32;
+  const latentDim = cfg.latent_z_dim ?? cfg.latent_dim ?? (z && n > 0 ? z.length / n : spec.latentDim);
+  const ttFallback = cfg.token_type_emb_dim ?? 32;
   const tokenType = data(batch, 'token_type');
-  const dims = { ca_coors_nm: 3, z_latent_seq: latentDim, token_type: ttDim, cond_residue_type: nTypes };
-  const fdim = cfg.feats_seq.reduce((s, f) => s + dims[f], 0);
+  const resolved = cfg.feats_seq.map((f, idx) => {
+    if (f === 'ca_coors_nm') return { f, dim: 3 };
+    if (f === 'z_latent_seq') return { f, dim: latentDim };
+    if (f === 'token_type') {
+      const e = getWeightEntry(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
+      return { f, dim: e.shape?.[1] ?? ttFallback, tab: e.data };
+    }
+    if (f === 'cond_residue_type') {
+      const e = getWeightEntry(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
+      return { f, dim: e.shape?.[1] ?? nTypes, tab: e.data };
+    }
+    throw new Error(`decoder feature ${f} not implemented`);
+  });
+  const fdim = resolved.reduce((s, r) => s + r.dim, 0);
   const feats = new Float32Array(n * fdim);
   for (let i = 0; i < n; i += 1) {
     if (!data(batch, 'padding_mask')[i]) continue;
     let o = i * fdim;
-    cfg.feats_seq.forEach((f, idx) => {
-      if (f === 'ca_coors_nm') for (let k = 0; k < 3; k += 1) feats[o + k] = caNm[i * 3 + k];
-      else if (f === 'z_latent_seq') for (let k = 0; k < latentDim; k += 1) feats[o + k] = z[i * latentDim + k];
-      else if (f === 'token_type') {
-        const tab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
-        for (let k = 0; k < ttDim; k += 1) feats[o + k] = tab[tokenType[i] * ttDim + k];
-      } else if (f === 'cond_residue_type') {
+    for (const r of resolved) {
+      if (r.f === 'ca_coors_nm') for (let k = 0; k < 3; k += 1) feats[o + k] = caNm[i * 3 + k];
+      else if (r.f === 'z_latent_seq') for (let k = 0; k < latentDim; k += 1) feats[o + k] = z[i * latentDim + k];
+      else if (r.f === 'token_type') {
+        for (let k = 0; k < r.dim; k += 1) feats[o + k] = r.tab[tokenType[i] * r.dim + k];
+      } else if (r.f === 'cond_residue_type') {
         if (seq[i] !== MASK_TOKEN) {
-          const tab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
-          for (let k = 0; k < nTypes; k += 1) feats[o + k] = tab[seq[i] * nTypes + k];
+          for (let k = 0; k < r.dim; k += 1) feats[o + k] = r.tab[seq[i] * r.dim + k];
         }
-      } else throw new Error(`decoder feature ${f} not implemented`);
-      o += dims[f];
-    });
+      }
+      o += r.dim;
+    }
   }
   return { data: feats, dim: fdim };
 }
 
 /**
  * Decoder heads -> structure (`DecoderTransformer.forward` tail + `Autoencoder.decode`): allowed-type argmax unless
- * `C_SEQ` is set, legal & present atom slots (slot 1 always; coordinate-group atoms required), CA-relative coords.
+ * `C_SEQ` is set, legal & present atom slots (slot 1 always; coordinate-group atoms required), absolute or CA-relative coords.
  * @param {object} batch
- * @param {object} o `logits [n,147]`, `coorsFlat [n,111]`, `presence [n,37]` from the heads
+ * @param {object} o `logits [n,nTypes]`, `coorsFlat [n,111]`, `presence [n,37]`, `absCoors` (stock default `true`)
  */
-export function decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes = 147 }) {
+export function decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, presence, nTypes = 147, absCoors = true }) {
   const { emit } = aeMasks(batch, n);
   const tokenType = data(batch, 'token_type');
   const groups = batch[COND.CRDGRP] ? data(batch, COND.CRDGRP) : null;
@@ -233,8 +283,12 @@ export function decoderPostprocess(batch, { n, caNm, seq, logits, coorsFlat, pre
       if (!(legal[a] && present)) continue;
       atomMask[i * 37 + a] = 1;
       for (let k = 0; k < 3; k += 1) {
-        const rel = a === 1 ? 0 : coorsFlat[i * 111 + a * 3 + k];
-        coorsNm[i * 111 + a * 3 + k] = Math.fround(rel + caNm[i * 3 + k]);
+        if (a === 1) {
+          coorsNm[i * 111 + a * 3 + k] = caNm[i * 3 + k];
+        } else {
+          const pred = coorsFlat[i * 111 + a * 3 + k];
+          coorsNm[i * 111 + a * 3 + k] = absCoors ? pred : Math.fround(pred + caNm[i * 3 + k]);
+        }
       }
     }
   }

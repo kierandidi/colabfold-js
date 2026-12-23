@@ -9,14 +9,15 @@
 
 const VALID_PAIR_WRITE = new Set(['hadamard', 'sum']);
 const VALID_TRI_MULT_GATE = new Set(['sigmoid', 'silu']);
+const VALID_OUTPUT_PARAM = new Set(['v', 'x_1']);
 
 /**
  * Normalize a norm type string into canonical `'rmsnorm' | 'layernorm'`.
  * @param {string|null|undefined} value
- * @param {'rmsnorm'|'layernorm'} [fallback='rmsnorm']
+ * @param {'rmsnorm'|'layernorm'} [fallback='layernorm']
  * @returns {'rmsnorm'|'layernorm'}
  */
-export function normalizeNormType(value, fallback = 'rmsnorm') {
+export function normalizeNormType(value, fallback = 'layernorm') {
   if (value == null || value === '') return fallback;
   const s = String(value).toLowerCase();
   if (s === 'layernorm' || s === 'layer_norm' || s === 'ln') return 'layernorm';
@@ -51,7 +52,14 @@ function buildTensorIndex(weights, manifest) {
       if (Array.isArray(entry.shape)) {
         index.set(key, entry.shape);
       } else if (ArrayBuffer.isView(entry)) {
-        index.set(key, [entry.length]);
+        const existing = index.get(key);
+        const existingCount =
+          Array.isArray(existing) && existing.every((d) => Number.isInteger(d) && d >= 0)
+            ? existing.reduce((acc, d) => acc * d, 1)
+            : -1;
+        if (existingCount !== entry.length) {
+          index.set(key, [entry.length]);
+        }
       } else if (!index.has(key)) {
         index.set(key, null);
       }
@@ -101,6 +109,7 @@ function firstTriMultC(index, prefix, nLayers) {
 
 function detectPairDimFromWeights(index, prefix, nLayers) {
   const direct =
+    shapeDim(index, `${prefix}.pair_rep_factory.linear_out.weight`, 0) ??
     shapeDim(index, `${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`, 0) ??
     shapeDim(index, `${prefix}.init_pair_repr_factory.linear_out.weight`, 0);
   if (direct) return direct;
@@ -122,12 +131,14 @@ function detectBiasFlags(index, cfg, prefix, nLayers) {
   const hasWeights = hasPrefix(index, `${prefix}.`);
   const triBiasFromWeights = (() => {
     for (let l = 0; l < nLayers; l += 1) {
-      if (
-        index.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_a_p.bias`) ||
-        index.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_z.bias`) ||
-        index.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_g.bias`)
-      ) {
-        return true;
+      for (const dir of ['tri_mult_out', 'tri_mult_outgoing', 'tri_mult_in', 'tri_mult_incoming']) {
+        if (
+          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.bias`) ||
+          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_z.bias`) ||
+          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_g.bias`)
+        ) {
+          return true;
+        }
       }
     }
     return false;
@@ -137,8 +148,15 @@ function detectBiasFlags(index, cfg, prefix, nLayers) {
     g: hasWeights ? index.has(`${l0}.mhba.mha.to_g.bias`) : Boolean(cfg.g_bias ?? true),
     out: hasWeights ? index.has(`${l0}.mhba.mha.to_out_node.bias`) : Boolean(cfg.out_bias ?? true),
     adalnBeta: hasWeights ? index.has(`${l0}.mhba.adaln.to_beta.bias`) : Boolean(cfg.adaln_beta_bias ?? false),
-    triMult: hasWeights ? triBiasFromWeights : Boolean(cfg.tri_mult_bias ?? false),
+    triMult: hasWeights ? triBiasFromWeights : Boolean(cfg.tri_mult_bias ?? true),
   };
+}
+
+function inferNormFromWeights(index, prefix, hasWeights) {
+  if (hasWeights && index.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.weight`)) {
+    return index.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.bias`) ? 'layernorm' : 'rmsnorm';
+  }
+  return 'layernorm';
 }
 
 function validateCommon({ D, H, nLayers, pairWrite, triMultGate }) {
@@ -189,6 +207,7 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
     (pairDim > 0 ? 256 : 0);
   const latentDim =
     c.latent_z_dim ??
+    c.latent_dim ??
     shapeDim(index, `${prefix}.local_latents_linear.1.weight`, 0) ??
     32;
   const nResidueTypes =
@@ -226,13 +245,29 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
   const useQkNorm =
     c.use_qkln ??
     (hasWeights ? index.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
-  const pairWrite = c.pair_write ?? 'hadamard';
+  const pairWrite = c.pair_write ?? 'sum';
   const triMultGate = c.tri_mult_gate ?? 'sigmoid';
-  const inferredNorm =
-    hasWeights && index.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.bias`)
-      ? 'layernorm'
-      : 'rmsnorm';
+  const inferredNorm = inferNormFromWeights(index, prefix, hasWeights);
   const normType = normalizeNormType(c.norm_type, inferredNorm);
+  const hasPairCond =
+    pairDim > 0 &&
+    (hasWeights
+      ? index.has(`${prefix}.pair_repr_builder.cond_factory.linear_out.weight`)
+      : Array.isArray(c.feats_pair_cond)
+        ? c.feats_pair_cond.length > 0
+        : true);
+  const recycleConditioningDim = Math.max(1, c.recycle?.conditioning_dim ?? c.recycle_conditioning_dim ?? 1);
+  const op = c.output_parameterization ?? {};
+  const outputParameterization = {
+    bb_ca: op.bb_ca ?? 'v',
+    local_latents: op.local_latents ?? 'v',
+  };
+  if (!VALID_OUTPUT_PARAM.has(outputParameterization.bb_ca)) {
+    throw new RangeError(`Unsupported output_parameterization.bb_ca: ${outputParameterization.bb_ca}`);
+  }
+  if (!VALID_OUTPUT_PARAM.has(outputParameterization.local_latents)) {
+    throw new RangeError(`Unsupported output_parameterization.local_latents: ${outputParameterization.local_latents}`);
+  }
 
   validateCommon({ D, H, nLayers, pairWrite, triMultGate });
 
@@ -262,7 +297,9 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
     headDim: D / H,
     C,
     pairDim,
+    hasPairTrack: pairDim > 0,
     pairCondDim,
+    hasPairCond,
     triMultC,
     latentDim,
     nResidueTypes,
@@ -275,6 +312,8 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
     pairWrite,
     triMultGate,
     normType,
+    recycleConditioningDim,
+    outputParameterization,
     hasBias: detectBiasFlags(index, c, prefix, nLayers),
     heads,
   };
@@ -317,6 +356,7 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
     128;
   const latentDim =
     c.latent_z_dim ??
+    c.latent_dim ??
     (kind === 'encoder'
       ? (() => {
           const out = shapeDim(index, `${prefix}.latent_decoder_mean_n_log_scale.1.weight`, 0);
@@ -335,6 +375,7 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
   const hasAnyPairWeight =
     hasWeights &&
     (detectedPairDim != null ||
+      hasPrefix(index, `${prefix}.pair_rep_factory.`) ||
       hasPrefix(index, `${prefix}.pair_update_layers.`) ||
       hasPrefix(index, `${prefix}.pair_to_single.`) ||
       hasPrefix(index, `${prefix}.init_pair_repr_factory.`) ||
@@ -388,9 +429,11 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
   const useQkNorm =
     c.use_qkln ??
     (hasWeights ? index.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
-  const pairWrite = c.pair_write ?? 'hadamard';
+  const pairWrite = c.pair_write ?? 'sum';
   const triMultGate = c.tri_mult_gate ?? 'sigmoid';
-  const normType = normalizeNormType(c.norm_type, 'layernorm');
+  const inferredNorm = inferNormFromWeights(index, prefix, hasWeights);
+  const normType = normalizeNormType(c.norm_type, inferredNorm);
+  const absCoors = Boolean(c.abs_coors ?? true);
 
   validateCommon({ D, H, nLayers, pairWrite, triMultGate });
 
@@ -415,6 +458,7 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
     pairWrite,
     triMultGate,
     normType,
+    absCoors,
     hasBias: detectBiasFlags(index, c, prefix, nLayers),
   };
 }
@@ -431,6 +475,7 @@ export function resolveRfd4pModelSpec({ config = null, weights = null, manifest 
   const aeRoot = root.autoencoder_config?.nn_ae ?? root.autoencoder_config ?? {};
   const sharedAe = {
     latent_z_dim: aeRoot.latent_z_dim,
+    latent_dim: aeRoot.latent_dim,
     n_residue_types: aeRoot.n_residue_types,
     n_token_types: aeRoot.n_token_types,
   };
