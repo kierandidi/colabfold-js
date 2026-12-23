@@ -654,7 +654,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   ${sIdx.map((s) => `a0_${s} = a0_${s} * inv0 * wNorm[lane + ${s * 32}u];`).join('\n  ')}
   let q2 = ${sIdx.map((s) => `a0_${s} * a0_${s}`).join(' + ')};
   let inv2 = inverseSqrt(r32Add(q2.x + q2.y + q2.z + q2.w) / ${K128 * 128}.0 + 1e-5);
-  ${sIdx.map((s) => `a0_${s} *= inv2;`).join(' ')}` : ''}
+  ${sIdx.map((s) => `a0_${s} *= inv2;`).join(' ')}${mRows === 2 ? `
+  let q1 = ${sIdx.map((s) => `a1_${s} * a1_${s}`).join(' + ')};
+  let inv1 = inverseSqrt(r32Add(q1.x + q1.y + q1.z + q1.w) / ${K128 * 128}.0 + 1e-5);
+  ${sIdx.map((s) => `a1_${s} = a1_${s} * inv1 * wNorm[lane + ${s * 32}u];`).join('\n  ')}
+  let q3 = ${sIdx.map((s) => `a1_${s} * a1_${s}`).join(' + ')};
+  let inv3 = inverseSqrt(r32Add(q3.x + q3.y + q3.z + q3.w) / ${K128 * 128}.0 + 1e-5);
+  ${sIdx.map((s) => `a1_${s} *= inv3;`).join(' ')}` : ''}` : ''}
   let sBn4 = p.sBn / 4u;
   let baseB = (p.offB + b0 * p.sB0 + b1 * p.sB1) / 4u + cCol0 * sBn4 + lane;
   ${[0, 1, 2, 3].map((j) => {
@@ -2292,20 +2298,76 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
 function distBinLimitsWgsl(dist) {
   const nLimits = Math.max(0, dist.dim - 1);
-  const sqDistFn = `fn sqDist3(dx: f32, dy: f32, dz: f32) -> f32 {
-  let x2 = dx * dx;
-  let xe = fma(dx, dx, -x2);
-  let y2 = dy * dy;
-  let ye = fma(dy, dy, -y2);
-  let z2 = dz * dz;
-  let ze = fma(dz, dz, -z2);
-  let s1 = x2 + y2;
-  let b1 = s1 - x2;
-  let e1 = (x2 - (s1 - b1)) + (y2 - b1);
-  let s2 = s1 + z2;
-  let b2 = s2 - s1;
-  let e2 = (s1 - (s2 - b2)) + (z2 - b2);
-  return s2 + ((((e1 + e2) + xe) + ye) + ze);
+  const sqDistFn = `fn _sqPart(v: f32) -> vec3<u32> {
+  let u = bitcast<u32>(v);
+  let e = (u >> 23u) & 0xffu;
+  if (e == 0u || e == 255u) { return vec3<u32>(e, 0u, 0u); }
+  let m = (u & 0x7fffffu) | 0x800000u;
+  let m0 = m & 0xfffu;
+  let m1 = m >> 12u;
+  let p0 = m0 * m0;
+  let p1 = 2u * m0 * m1;
+  let p2 = m1 * m1;
+  let t = p0 + ((p1 & 0xfffu) << 12u);
+  return vec3<u32>(e, p2 + (p1 >> 12u) + (t >> 24u), t & 0xffffffu);
+}
+fn _alignPart(p: vec3<u32>, eMax: u32) -> vec3<u32> {
+  if (p.x == 0u) { return vec3<u32>(0u); }
+  let sh = 2u * (eMax - p.x);
+  if (sh == 0u) { return vec3<u32>(p.y, p.z, 0u); }
+  if (sh < 24u) {
+    let ah = p.y >> sh;
+    let al = ((p.y << (24u - sh)) | (p.z >> sh)) & 0xffffffu;
+    let st = select(0u, 1u, (p.z & ((1u << sh) - 1u)) != 0u);
+    return vec3<u32>(ah, al, st);
+  }
+  if (sh < 48u) {
+    let s2 = sh - 24u;
+    let al = p.y >> s2;
+    let st = select(0u, 1u, p.z != 0u || (s2 > 0u && (p.y & ((1u << s2) - 1u)) != 0u));
+    return vec3<u32>(0u, al, st);
+  }
+  return vec3<u32>(0u, 0u, 1u);
+}
+fn sqDist3(dx: f32, dy: f32, dz: f32) -> f32 {
+  let px = _sqPart(dx);
+  let py = _sqPart(dy);
+  let pz = _sqPart(dz);
+  let eMax = max(px.x, max(py.x, pz.x));
+  if (eMax == 0u || eMax == 255u) { return dx * dx + dy * dy + dz * dz; }
+  let ax = _alignPart(px, eMax);
+  let ay = _alignPart(py, eMax);
+  let az = _alignPart(pz, eMax);
+  let sumL = ax.y + ay.y + az.y;
+  let low24 = sumL & 0xffffffu;
+  let sumH = ax.x + ay.x + az.x + (sumL >> 24u);
+  let sticky = ax.z | ay.z | az.z;
+  let msb = 31u - countLeadingZeros(sumH);
+  var mant: u32;
+  var roundBit: u32;
+  var rest: u32;
+  if (msb == 22u) {
+    mant = (sumH << 1u) | (low24 >> 23u);
+    roundBit = (low24 >> 22u) & 1u;
+    rest = (low24 & 0x3fffffu) | sticky;
+  } else if (msb == 23u) {
+    mant = sumH;
+    roundBit = (low24 >> 23u) & 1u;
+    rest = (low24 & 0x7fffffu) | sticky;
+  } else if (msb == 24u) {
+    mant = sumH >> 1u;
+    roundBit = sumH & 1u;
+    rest = low24 | sticky;
+  } else {
+    mant = sumH >> 2u;
+    roundBit = (sumH >> 1u) & 1u;
+    rest = (sumH & 1u) | low24 | sticky;
+  }
+  if (roundBit != 0u && (rest != 0u || (mant & 1u) != 0u)) { mant += 1u; }
+  var exp = i32(2u * eMax + msb) - 149;
+  if (mant == 0x1000000u) { mant = 0x800000u; exp += 1; }
+  if (exp >= 255 || exp <= 0) { return dx * dx + dy * dy + dz * dz; }
+  return bitcast<f32>((u32(exp) << 23u) | (mant & 0x7fffffu));
 }`;
   if (nLimits === 0) return sqDistFn;
   const limits = new Float32Array(nLimits);

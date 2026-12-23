@@ -1416,6 +1416,27 @@ uvec4 compute(int t) {
     // outgoing, n * c4 incoming): its texture coordinate is stepped rather than divided out on every read.
     if (a.half === 'packed') { const t = this._unpack(a); a.free(); a = t; }
     if (b.half === 'packed') { const t = this._unpack(b); b.free(); b = t; }
+    if (cH % 4 !== 0) {
+      const x = c.elementwise(`tri-s-${out ? 'out' : 'in'}`, 'triEl(e)', rows * cH, {
+        inputs: { A: a, B: b },
+        ints: { uN: n, uC: cH },
+        pre: `float triEl(int e) {
+  int r = e / uC;
+  int ch = e - r * uC;
+  int i = r / uN;
+  int j = r - i * uN;
+  float s = 0.0;
+  for (int k = 0; k < uN; k++) {
+    s += ${out ? 'el(A, (i * uN + k) * uC + ch) * el(B, (j * uN + k) * uC + ch)' : 'el(A, (k * uN + i) * uC + ch) * el(B, (k * uN + j) * uC + ch)'};
+  }
+  return s;
+}`,
+        work: n * 2,
+      });
+      a.free();
+      b.free();
+      return this._triTail(x, zn, rows, cZ, cH, W, eps, z, pairMask, triMultGate);
+    }
     const n2 = Math.ceil(n / 2);
     const planes = [0, 1, 2, 3].map(() => c.tensor(n2 * n2 * cH));
     c.kernel(`tri2-${out ? 'out' : 'in'}`, `

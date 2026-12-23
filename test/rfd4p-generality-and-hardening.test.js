@@ -1873,3 +1873,94 @@ test('Audit v2 regressions (core, WebGL2, WebGPU): jplanes/normFast, pairFeature
     }, 1);
   }
 });
+
+test('Audit v3 regressions: WebGL2 noTriMM cH%4!==0, simulationStep step.output_parameterization precedence, 2-row GEMV rmsPre, FMA-free exact sqDist3', async () => {
+  const zero = (sh) => ({ data: new Float32Array(sh.reduce((a, b) => a * b, 1)), shape: sh });
+
+  // v3-1: WebGL2 noTriMM=true with cH=6 (%4!==0) uses scalar tri-s-* instead of tri2-* (uC/4)
+  {
+    const n = 3; const cZ = 6; const cH = 6; const pfx = 'tri';
+    const weights = {
+      [`${pfx}.layer_norm_in.weight`]: zero([cZ]),
+      [`${pfx}.layer_norm_in.bias`]: zero([cZ]),
+      [`${pfx}.linear_a_p.weight`]: zero([cH, cZ]),
+      [`${pfx}.linear_a_p.bias`]: zero([cH]),
+      [`${pfx}.linear_a_g.weight`]: zero([cH, cZ]),
+      [`${pfx}.linear_a_g.bias`]: zero([cH]),
+      [`${pfx}.linear_b_p.weight`]: zero([cH, cZ]),
+      [`${pfx}.linear_b_p.bias`]: zero([cH]),
+      [`${pfx}.linear_b_g.weight`]: zero([cH, cZ]),
+      [`${pfx}.linear_b_g.bias`]: zero([cH]),
+      [`${pfx}.layer_norm_out.weight`]: zero([cH]),
+      [`${pfx}.layer_norm_out.bias`]: zero([cH]),
+      [`${pfx}.linear_z.weight`]: zero([cZ, cH]),
+      [`${pfx}.linear_z.bias`]: zero([cZ]),
+      [`${pfx}.linear_g.weight`]: zero([cZ, cZ]),
+      [`${pfx}.linear_g.bias`]: zero([cZ]),
+    };
+    const ctx = makeMockGLContext();
+    const gl = new Rfd4pModelGL(weights, { ctx });
+    gl.noTriMM = true;
+    const z = ctx.tensor(n * n * cZ);
+    const pm = ctx.tensor(n * n);
+    const outOut = gl.triMul(z, pm, n, cZ, cH, 'outgoing', pfx);
+    const outIn = gl.triMul(z, pm, n, cZ, cH, 'incoming', pfx);
+    assert.ok(ctx.calls.some((c) => c.name === 'tri-s-out'), 'noTriMM cH=6 outgoing must use tri-s-out');
+    assert.ok(ctx.calls.some((c) => c.name === 'tri-s-in'), 'noTriMM cH=6 incoming must use tri-s-in');
+    assert.ok(!ctx.calls.some((c) => c.name === 'tri2-out' || c.name === 'tri2-in'), 'noTriMM cH=6 must not use tri2-*');
+    outOut.free(); outIn.free(); z.free(); pm.free();
+  }
+
+  // v3-2: Direct simulationStep gives step.output_parameterization precedence over fallback output_parameterization
+  {
+    const x = new Float32Array([2, 2, 2]);
+    const v = new Float32Array([4, 4, 4]);
+    const x1 = simulationStep({
+      x, v, t: 0.001, dt: 0.1, gt: 0, emit: new Uint8Array([1]), dim: 3,
+      step: { sampling_mode: 'vf', output_parameterization: 'x_1' },
+      rng: seededRng(1),
+      output_parameterization: 'v',
+    });
+    assert.deepEqual(Array.from(x1), [4, 4, 4]);
+  }
+
+  // v3-3: WebGPU 2-row GEMV with inNorm='rmsPre' normalizes both a0 and a1 rows
+  {
+    const dev = makeMockGpuDevice({ subgroups: true, f16: true });
+    const eng = new Rfd4pEngine(dev);
+    const step = await eng.linear({
+      x: eng.buffer('x', 2 * 768),
+      w: eng.weight('w', new Float32Array(384 * 768), true),
+      y: eng.buffer('y', 2 * 384),
+      rows: 2, inC: 768, outC: 384,
+      inNorm: 'rmsPre',
+      inNormW: eng.weight('nw', new Float32Array(768), false),
+    });
+    assert.equal(step.pipeline.label, 'rfd4p.gemv-m2-k768-rmsPre');
+    const code = step.pipeline.shader.code;
+    assert.match(code, /a0_0 = a0_0 \* inv0 \* wNorm\[lane \+ 0u\]/);
+    assert.match(code, /a1_0 = a1_0 \* inv1 \* wNorm\[lane \+ 0u\]/);
+    assert.match(code, /a1_0 \*= inv3;/);
+
+    // v3-4: WebGPU sqDist3 avoids hardware fma and uses exact integer mantissa accumulation
+    for (const P of [127, 128]) {
+      const zbs = await eng.zInitBinAdd({
+        zStatic: eng.buffer(`zs${P}`, 4 * P), wLnBins: eng.weight(`wb${P}`, new Float32Array(28 * P), false),
+        seqF: eng.buffer(`sf${P}`, 2 * 16), zOut: eng.buffer(`zo${P}`, 4 * P),
+        rows: 4, n: 2, seqStride: 16, P, dist: { min: 0, max: 1, dim: 27 },
+      });
+      const zCode = zbs.pipeline.shader.code;
+      assert.doesNotMatch(zCode, /\bfma\(/, 'sqDist3 must not rely on hardware fma');
+      assert.match(zCode, /fn _sqPart\(/);
+      assert.match(zCode, /fn _alignPart\(/);
+      assert.match(zCode, /countLeadingZeros\(/);
+    }
+    // Verify CPU bin for the boundary displacement (0.00005, 0.2, 0) with {min:0, max:1, dim:27} is 5
+    const pf = pairFeatures(
+      { padding_mask: new Uint8Array([1, 1]) },
+      { n: 2, caNm: new Float32Array([0, 0, 0, 0.00005, 0.2, 0]), feats: ['xt_bb_ca_pair_dists'], dist: { min: 0, max: 1, dim: 27 } },
+    );
+    assert.equal(pf.data[1 * 27 + 5], 1);
+    assert.equal(pf.data[1 * 27 + 6], 0);
+  }
+});

@@ -245,7 +245,7 @@ export function sampleInitialNoise({
 export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_parameterization }) {
   const mode = step?.sampling_mode ?? 'vf_tsr';
   if (!VALID_SAMPLING_MODES.has(mode)) throw new Error(`unsupported sampling_mode '${mode}'`);
-  const param = output_parameterization ?? step?.output_parameterization ?? 'v';
+  const param = step?.output_parameterization ?? output_parameterization ?? 'v';
   if (param !== 'v' && param !== 'x_1') throw new Error(`unsupported output_parameterization '${param}'`);
   const {
     tsr_k: k = 1,
