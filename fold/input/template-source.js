@@ -295,7 +295,7 @@ export function gemmiMatchString(fullSequence, residues) {
  * @param {string} query
  * @returns {Map<number, number> | null} query index -> index into structure.residues
  */
-export function boltzTemplateMap(structure, query) {
+export function boltzTemplateMap(structure, query, unresolved) {
   const full = structure.fullSequence;
   if (full === undefined || full.length === 0) {
     throw new Error(`template chain ${structure.chain} lists no sequence (SEQRES, or _entity_poly_seq in an mmCIF), `
@@ -314,7 +314,10 @@ export function boltzTemplateMap(structure, query) {
   const offsets = boltzOffsetMap(query, full.map((name) => GEMMI_ONE_LETTER[name] ?? "X").join(""));
   if (offsets.size === 0) return null;
   const map = new Map();
-  for (const [queryIndex, at] of offsets) if (residueAt[at] >= 0) map.set(queryIndex, residueAt[at]);
+  for (const [queryIndex, at] of offsets) {
+    if (residueAt[at] >= 0) map.set(queryIndex, residueAt[at]);
+    else unresolved?.set(queryIndex, full[at]);
+  }
   return map.size === 0 ? null : map;
 }
 
@@ -408,6 +411,7 @@ export function buildTemplate(options) {
   // endpoint gives mmCIF. Guessing from the URL would be one more thing to
   // keep in step with the fetch.
   // (AlphaFold 2's layout reads an arginine as the file has it - finishResidue)
+  if (options.policy?.af3 && options.queryTokens <= 4) return null;
   const readPolicy = { ...(options.policy ?? {}), ...(options.layout === "atom37" ? { arginines: false } : {}) };
   const cif = /^\s*(data_|#|loop_|_)/m.test(options.text.slice(0, 4096)) && options.text.includes("_atom_site.");
   const structure = cif ? residuesFromCif(options.text, options.chain, readPolicy)
@@ -427,12 +431,17 @@ export function buildTemplate(options) {
   // an explicit mapping (a job's queryIndices / templateIndices) in place of the alignment - but Boltz-2 aligns every
   // template itself, a job's mapping or not (colabfold-jax template_policy: realign "boltz_offset")
   const boltz = options.policy?.realign === "boltz_offset" && (options.query ?? "") !== "";
-  const boltzMap = boltz ? boltzTemplateMap(structure, options.query) : null;
+  const unresolved = new Map();
+  const boltzMap = boltz ? boltzTemplateMap(structure, options.query, unresolved) : null;
   if (boltz && boltzMap === null) return null;
   const { map, sequence, identical } = boltz ? { map: boltzMap, sequence: options.query, identical: false }
     : options.mapping
       ? explicitMap(options.mapping, structure, options.query ?? "")
       : mapToQuery(structure, options.query ?? "");
+  for (const [q, resName] of unresolved) {
+    map.set(q, structure.residues.length);
+    structure.residues.push({ resName, code: residueCode(resName), atoms: new Map(), confidence: 0 });
+  }
   const kept = filterByConfidence(map, structure, options.minConfidence ?? 0,
                                   (residue) => residue.confidence);
   const chainLength = (options.query ?? "").length || structure.residues.length;
@@ -441,7 +450,8 @@ export function buildTemplate(options) {
     structure, tokens: options.tokens, map: kept,
     offset: options.offset ?? 0, tokenOf: options.tokenOf, policy: options.policy ?? {},
   });
-  if (slot.covered === 0) {
+  if (options.policy?.protenix && !options.mapping && slot.atoms < 5) return null;
+  if (slot.covered === 0 && !(options.policy?.af3 && options.mapping?.length === 0)) {
     throw new Error("that template covers none of the chain"
       + (options.minConfidence ? ` above pLDDT ${options.minConfidence}` : ""));
   }
@@ -543,13 +553,15 @@ export function residuesFromCif(text, chain, policy = {}) {
   // present - and occupancy only chooses between alternate locations; colabfold-cpp#3, twin of templates.h)
   const wanted = chain ?? atoms[0]?.chain;
   const keyOf = (atom) => `${atom.resSeq}${atom.iCode}`;
-  const keep = chosenAltLocs(atoms.filter((atom) => atom.chain === wanted)
-    .map((atom) => ({ key: keyOf(atom), altLoc: atom.altLoc, occupancy: atom.occupancy })), policy.altloc === "first");
+  const chainAtoms = atoms.filter((atom) => atom.chain === wanted);
+  const partial = new Set(policy.altloc === "first" ? [] : chainAtoms.filter((a) => !a.altLoc).map(keyOf));
+  const altKey = (atom) => partial.has(keyOf(atom)) ? `${keyOf(atom)}:${atom.name}` : keyOf(atom);
+  const keep = chosenAltLocs(chainAtoms.map((atom) => ({ key: altKey(atom), altLoc: atom.altLoc, occupancy: atom.occupancy })), policy.altloc === "first");
   const byNumber = new Map();
   const order = [];
   for (const atom of atoms) {
     if (atom.chain !== wanted) continue;
-    if (atom.altLoc !== "" && keep.get(keyOf(atom)) !== atom.altLoc) continue;
+    if (atom.altLoc !== "" && keep.get(altKey(atom)) !== atom.altLoc) continue;
     const number = keyOf(atom);
     if (!byNumber.has(number)) {
       const residue = {
