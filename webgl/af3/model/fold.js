@@ -1098,8 +1098,9 @@ export function* foldAf3Steps(execution, call) {
     // `_compute_ptm` reads for both - and the interface term for the chain
     // scores, d0 from the pair's own chains.
     // ...both from one sweep of the softmax (`tmTermsFromLogits`)
+    const scoreAsym = batch.outputAsymId ?? batch.asymId;
     const { adjusted: tmAdjusted, interface: tmInterface } = tmTermsFromLogits(paeLogits, tokens,
-      tmPerBinFor(centres, tmScoreD0(tokens)), chainTmInfo(batch.asymId, seqMask, centres));
+      tmPerBinFor(centres, tmScoreD0(tokens)), chainTmInfo(scoreAsym, seqMask, centres));
     // 🔴 AND THE ANCHORS ARE THE TOKENS WITH FRAMES, AF3's pae_single_mask: an
     // ion, a two-atom ligand and a colinear three-atom one align nothing. It
     // moves pTM and ipTM by almost nothing - a framed token wins the maximum
@@ -1109,7 +1110,7 @@ export function* foldAf3Steps(execution, call) {
       asymId: batch.asymId, residueIndex: batch.residueIndex,
       refPos: batch.refPos, refMask: batch.refMask });
     scores = { ...af3TmScores({ tmAdjusted, tmInterface, tokens,
-      asymId: batch.asymId, seqMask, frame }), tmAdjusted, tmInterface, frame };
+      asymId: scoreAsym, seqMask, frame }), tmAdjusted, tmInterface, frame };
     call.onStage?.("confidence", {});
   }
 

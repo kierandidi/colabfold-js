@@ -740,7 +740,7 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
     const chain = chains.find((c) => c.id === id);
     if (chain?.kind !== "ligand") return;
     const residues = chain.smiles !== null && chain.smiles !== undefined ? 1 : (chain.ccdCodes ?? []).length;
-    if (residue > residues) {
+    if (!Number.isInteger(residue) || residue < 1 || residue > residues) {
       throw new Error(`bondedAtomPairs[${i}] ${side === 0 ? "from" : "to"}: Invalid residue ID(s) in bond - ligand ${id}`
         + ` has ${residues} residue${residues === 1 ? "" : "s"}, not ${residue}`);
     }
@@ -764,6 +764,15 @@ function readModelResidueNumbering(json) {
   const numbering = json[field];
   if (numbering === undefined || numbering === null) return null;
   if (typeof numbering !== "object" || Array.isArray(numbering)) throw new Error(`${field} must map chain IDs to residue numbers`);
+  const knownPolymer = new Set();
+  for (const entry of json.sequences) {
+    const [[kind, e]] = Object.entries(entry);
+    if (kind !== "protein" && kind !== "rna" && kind !== "dna") continue;
+    for (const id of Array.isArray(e.id) ? e.id : [e.id]) knownPolymer.add(id);
+  }
+  for (const id of Object.keys(numbering)) {
+    if (!knownPolymer.has(id)) throw new Error(`${field} names unknown or non-polymer chain ${id}`);
+  }
   const out = {};
   for (const entry of json.sequences) {
     const [[kind, e]] = Object.entries(entry);

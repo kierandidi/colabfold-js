@@ -101,8 +101,17 @@ export function parseCIFAtoms(text) {
 export function parseCIFPolySeq(text) {
   const lines = text.split("\n");
   const out = new Map();
+  const seen = new Set();
+  const single = {};
   for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].trim() !== "loop_") continue;
+    const trimmed = lines[i].trim();
+    if (trimmed !== "loop_") {
+      if (trimmed.startsWith("_entity_poly_seq.")) {
+        const parts = trimmed.match(/'[^']*'|"[^"]*"|\S+/g);
+        if (parts && parts.length >= 2) single[parts[0]] = parts[1].replace(/^['"]|['"]$/g, "");
+      }
+      continue;
+    }
     let j = i + 1;
     const columns = [];
     while (j < lines.length && lines[j].trim().startsWith("_")) {
@@ -113,7 +122,6 @@ export function parseCIFPolySeq(text) {
     const ce = columns.indexOf("_entity_poly_seq.entity_id"), cn = columns.indexOf("_entity_poly_seq.num");
     const cm = columns.indexOf("_entity_poly_seq.mon_id");
     if (ce < 0 || cn < 0 || cm < 0) continue;
-    const seen = new Set();
     for (; j < lines.length; j += 1) {
       const line = lines[j].trim();
       if (line === "" || line.startsWith("#") || line.startsWith("_") || line.startsWith("loop_")) break;
@@ -127,5 +135,14 @@ export function parseCIFPolySeq(text) {
     }
     i = j - 1;
   }
+  if (single["_entity_poly_seq.entity_id"] !== undefined && single["_entity_poly_seq.num"] !== undefined
+      && single["_entity_poly_seq.mon_id"] !== undefined) {
+    const entity = single["_entity_poly_seq.entity_id"], num = parseInt(single["_entity_poly_seq.num"], 10);
+    if (!seen.has(`${entity} ${num}`)) {
+      if (!out.has(entity)) out.set(entity, []);
+      out.get(entity).push([num, single["_entity_poly_seq.mon_id"].toUpperCase()]);
+    }
+  }
+  for (const rows of out.values()) rows.sort((a, b) => a[0] - b[0]);
   return out;
 }

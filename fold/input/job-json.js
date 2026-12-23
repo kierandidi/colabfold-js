@@ -704,15 +704,28 @@ function validateTypedBonds(job) {
  * report too). This reader carries no numbering into the rows, so read silently such a job would fold the pieces
  * joined end to end. A numbering with no gap changes nothing and is read as the job without it.
  */
-function refuseCrop(job) {
+function refuseCrop(job, entities) {
   const numbering = job.modelResidueNumbering;
   if (numbering === undefined || numbering === null) return;
   if (typeof numbering !== "object" || Array.isArray(numbering)) refuse("modelResidueNumbering must map chain IDs to residue numbers");
+  const polymerLength = new Map();
+  for (const entity of entities) {
+    if (entity.type === "ligand" || entity.type === "smiles") continue;
+    for (const id of entity.ids ?? []) polymerLength.set(id, entity.value.length);
+  }
   for (const [chain, values] of Object.entries(numbering)) {
+    const expected = polymerLength.get(chain);
+    if (expected === undefined) refuse(`modelResidueNumbering names unknown or non-polymer chain ${chain}`);
     if (!Array.isArray(values)) refuse(`modelResidueNumbering for chain ${chain} is not a list of residue numbers`);
-    for (let i = 1; i < values.length; i += 1) {
-      if (values[i] !== values[i - 1] + 1) {
-        refuse(`modelResidueNumbering crops chain ${chain} (model position ${values[i - 1]} then ${values[i]}):`
+    if (values.length !== expected) refuse(`modelResidueNumbering length differs from sequence for ${chain}`);
+    for (let i = 0; i < values.length; i += 1) {
+      const v = values[i];
+      if (typeof v !== "number" || !Number.isInteger(v)) refuse("modelResidueNumbering must contain integers");
+      if (v < 1 || v > 99999 || (i > 0 && v <= values[i - 1])) {
+        refuse("modelResidueNumbering must contain increasing integers in 1..99999");
+      }
+      if (i > 0 && v !== values[i - 1] + 1) {
+        refuse(`modelResidueNumbering crops chain ${chain} (model position ${values[i - 1]} then ${v}):`
           + " this page folds every chain whole and would join the pieces - fold a cropped job with the native binaries");
       }
     }
@@ -738,7 +751,6 @@ export function jobFromJson(text) {
   }
   const job = jobs[0] ?? {};
   validateTypedBonds(job);
-  refuseCrop(job);
   // `userCCD` (components the job defines itself, as mmCIF) is RETURNED, not refused here: the
   // native exporter resolves ligand codes against it before the RCSB, and the page - which would
   // have to hold the chemistry as state nobody can see - refuses it where it applies a job.
@@ -770,6 +782,7 @@ export function jobFromJson(text) {
   }
   const entities = entries.map((entry, index) => readEntry(entry, index, state));
   checkChainIds(entities);
+  refuseCrop(job, entities);
   // 🔴 POLYMERS BEFORE LIGANDS, because expandEntities numbers chains in list
   // order and the featuriser appends ligand tokens after every polymer token.
   // A file listing its ligand first is perfectly legal and would otherwise
