@@ -386,6 +386,23 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
     const amvRes = residuesFromCif(quotedUnlabelledMse, "A");
     assert.equal(amvRes.sequence, "AMV");
     assert.deepEqual(amvRes.residues.map((r) => r.resName), ["ALA", "MSE", "VAL"]);
+    // Unlabelled polymer HETATM (SEP label_seq_id='.') preserves wholeSequence reconstruction and explicit AF3 mapping
+    const unlabelledSepGap = mkCif([[1, 1, "ALA"], [1, 2, "SEP"], [1, 3, "GLY"], [1, 4, "VAL"]], [
+      ...bbRows(1, "ATOM", "ALA", 1, 1, 0),
+      "HETATM 4 N . SEP A 1 . ? 4 0 0 1 2 SEP A N",
+      "HETATM 5 CA . SEP A 1 . ? 5.4 0 0 1 2 SEP A CA",
+      "HETATM 6 C . SEP A 1 . ? 6.5 1 0 1 2 SEP A C",
+      ...bbRows(7, "ATOM", "VAL", 1, 4, 12),
+    ]);
+    const af3Policy = templatePolicyFor(DIALECTS.alphafold3);
+    const asgvRes = residuesFromCif(unlabelledSepGap, "A", af3Policy);
+    assert.equal(asgvRes.sequence, "ASGV");
+    assert.deepEqual(asgvRes.residues.map((r) => r.labelSeq), [1, 2, 3, 4]);
+    const asgvBuilt = buildTemplate({
+      text: unlabelledSepGap, chain: "A", query: "ASGV", tokens: 4, policy: af3Policy,
+      mapping: [[0, 0], [1, 1], [2, 2], [3, 3]],
+    });
+    assert.deepEqual(Array.from(asgvBuilt.slot.aatype), [0, 15, 7, 19]);
     // Unlabelled MET template (no label_seq_id column) + free SEP excludes free SEP and preserves Chai-1 coverage
     const unlabelledMetFreeSep = [
       "data_unlabelled_met_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",

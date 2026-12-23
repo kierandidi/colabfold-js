@@ -518,17 +518,15 @@ export function residuesFromCif(text, chain, policy = {}) {
     if (!chainAtomEntities.has(atom.chain)) chainAtomEntities.set(atom.chain, new Set());
     chainAtomEntities.get(atom.chain).add(atom.entity);
   }
-  const isPolymerEntity = (atom) => {
-    if (!hasEntityCol) return true;
+  const isPolymerHet = (atom) => {
+    if (!(atom.resName === "MSE" || keepsHetero(atom.resName) || policy.modified === "drop_hit")) return false;
+    if (!hasEntityCol) return labelled(atom);
     if (!validEntity(atom.entity)) return false;
     if (polySeq.size > 0) return polySeq.has(atom.entity);
     const known = chainAtomEntities.get(atom.chain);
-    return known === undefined || known.has(atom.entity);
+    return labelled(atom) && (known === undefined || known.has(atom.entity));
   };
-  const inPolySeq = (atom) => validEntity(atom.entity) && polySeq.has(atom.entity);
-  const polymerHet = (atom) => (inPolySeq(atom) || (labelled(atom) && isPolymerEntity(atom)))
-    && (atom.resName === "MSE" || keepsHetero(atom.resName) || policy.modified === "drop_hit");
-  const atoms = parsed.filter((atom) => (!atom.hetero || polymerHet(atom)) && Number.isFinite(atom.x));
+  const atoms = parsed.filter((atom) => (!atom.hetero || isPolymerHet(atom)) && Number.isFinite(atom.x));
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its
   // number i - colabfold-cpp 2580d57, alphafold3 structure/parsing.py:1212-1225)
   const rank = new Map();
@@ -574,15 +572,43 @@ export function residuesFromCif(text, chain, policy = {}) {
   order.forEach((residue) => finishResidue(residue, { arginines: policy.arginines !== false }));
   const entityOf = () => (atoms.find((atom) => atom.chain === wanted && !atom.hetero && validEntity(atom.entity))
     ?? atoms.find((atom) => atom.chain === wanted && validEntity(atom.entity)))?.entity;
+  const chainEntity = entityOf();
+  const entitySeq = chainEntity === undefined ? undefined : polySeq.get(chainEntity);
+  // Resolve unambiguous missing label_seq_id on polymer HETATMs against _entity_poly_seq before wholeSequence/explicitMap.
+  if (entitySeq !== undefined && order.some((residue) => !Number.isInteger(residue.labelSeq))) {
+    const used = new Set(order.filter((residue) => Number.isInteger(residue.labelSeq)).map((residue) => residue.labelSeq));
+    for (let i = 0; i < order.length; ) {
+      if (Number.isInteger(order[i].labelSeq)) { i++; continue; }
+      let j = i;
+      while (j < order.length && !Number.isInteger(order[j].labelSeq)) j++;
+      const prev = i > 0 ? order[i - 1].labelSeq : -Infinity;
+      const next = j < order.length ? order[j].labelSeq : Infinity;
+      const span = entitySeq.filter(([num]) => num > prev && num < next && !used.has(num));
+      if (j - i === 1) {
+        const res = order[i];
+        const exact = span.filter(([, monId]) => monId === res.resName);
+        const matches = exact.length > 0 ? exact : span.filter(([, monId]) => residueCode(monId) === res.code);
+        if (matches.length === 1) {
+          res.labelSeq = matches[0][0];
+          used.add(matches[0][0]);
+        }
+      } else if (span.length === j - i
+        && span.every(([, monId], k) => monId === order[i + k].resName || residueCode(monId) === order[i + k].code)) {
+        for (let k = 0; k < j - i; k++) {
+          order[i + k].labelSeq = span[k][0];
+          used.add(span[k][0]);
+        }
+      }
+      i = j;
+    }
+  }
   // (AF3, policy.wholeSequence: the chain's unresolved residues too, from its entity's _entity_poly_seq - each with its
   // restype and no atoms, numbered by label_seq_id so a job's templateIndices reach it; the resolved residues keep their
   // order. cpp templates.h residuesFromCif is the twin.)
   if (policy.wholeSequence === true && order.length > 0 && order.every((residue) => Number.isInteger(residue.labelSeq))) {
-    const entity = entityOf();
-    const sequence = entity === undefined ? undefined : polySeq.get(entity);
-    if (sequence !== undefined) {
+    if (entitySeq !== undefined) {
       const have = new Set(order.map((residue) => residue.labelSeq));
-      for (const [num, monId] of sequence) {
+      for (const [num, monId] of entitySeq) {
         if (have.has(num)) continue;
         order.push({ number: `seqres:${num}`, labelSeq: num, code: residueCode(monId), resName: monId,
                      atoms: new Map(), confidence: 0, atomCount: 0 });
@@ -594,8 +620,7 @@ export function residuesFromCif(text, chain, policy = {}) {
   // boltzTemplateMap; a row repeating a num is microheterogeneity, and gemmi's first_mon keeps the first)
   let fullSequence;
   if (policy.realign === "boltz_offset") {
-    const entity = entityOf();
-    fullSequence = entity === undefined ? undefined : polySeq.get(entity)?.map(([, monId]) => monId);
+    fullSequence = entitySeq?.map(([, monId]) => monId);
   }
   return {
     chain: wanted,
