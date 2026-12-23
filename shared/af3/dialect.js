@@ -1902,7 +1902,16 @@ export const MOL1 = Object.freeze({
   rebuildCterminalOxygens: true,
 });
 
+/**
+ * Protenix-v1 (protenix_base_default_v1.0.0): shares Protenix-v2's forward graph and featuriser
+ * conventions; its template stack hidden widths (HW=128, qkv_dim=32) are derived from the weights.
+ */
+export const PROTENIX1 = Object.freeze({
+  ...PROTENIX2,
+});
+
 export const DIALECTS = Object.freeze({
+  protenix1: PROTENIX1,
   protenix2: PROTENIX2,
   boltz2: BOLTZ2,
   alphafold3: ALPHAFOLD3,
@@ -2013,10 +2022,10 @@ export function featuriserDialect(dialect) {
     dropTerminalAtoms: dialect.dropTerminalAtoms,
     dedupeSelfMsa: dialect.dedupeSelfMsa,
     ccdRestype: dialect.ccdRestype,
-    autoAmideCap: dialect === PROTENIX2 || dialect === MOL1,
+    autoAmideCap: false,
     // (stock AlphaFold 3's query-only alignment: a heteromer pairs and drops the unpaired copy - batch.js; Protenix and
     // Mol-1 the same, cleanup_unpaired_features - colabfold-cpp #52)
-    af3QueryOnlyPairing: dialect === ALPHAFOLD3 || dialect === PROTENIX2 || dialect === MOL1,
+    af3QueryOnlyPairing: dialect === ALPHAFOLD3 || dialect.protenixScores === true,
     // (the Protenix lineage's MSA alphabet keeps unknown DNA (DN) apart from unknown RNA: its one-hot slot 31 - batch.js)
     dnaUnknownMsaSlot: dialect.protenixDnClass === true,
     // (OpenDDE with no alignment: make_dummy_feature's query row and profile are the restype itself - batch.js)

@@ -45,7 +45,7 @@ export function binEdges() {
  * contact probability.)
  */
 export function distogramHead(pair, pairMask, tokens, pairChannels, weights,
-                              contactClasses) {
+                              contactClasses, dialect = undefined) {
   const half = linear(pair, tokens * tokens, pairChannels, NUM_BINS,
                       weights.halfLogits);
   const logits = new Float32Array(tokens * tokens * NUM_BINS);
@@ -66,7 +66,8 @@ export function distogramHead(pair, pairMask, tokens, pairChannels, weights,
   if (contactClasses === undefined || contactClasses.length !== tokens) {
     throw new Error("the distogram head needs contactClasses, one per token");
   }
-  const contactBins = af3ContactBins(contactClasses, tokens, breaks);
+  const contactBins = af3ContactBins(contactClasses, tokens, breaks,
+    dialect?.protenixScores === true ? 8.0 : undefined);
 
   const contactProbs = new Float32Array(tokens * tokens);
   for (let index = 0; index < tokens * tokens; index += 1) {
@@ -133,6 +134,6 @@ export function runTrunk(input, weights, dialect, onBlock) {
     single: state.single,
     ...distogramHead(state.pair, pairMask, tokens,
                      weights.embedder.pairChannels, weights.distogram,
-                     input.contactClasses),
+                     input.contactClasses, dialect),
   };
 }

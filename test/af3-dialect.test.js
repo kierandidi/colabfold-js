@@ -361,6 +361,7 @@ it("the atomised-token conventions are the four the references show", () => {
     // openbind0 (of3): the unknown restype alone - its alignment keeps the letter - and a link between two atomised
     openbind0:    [false, "aatype", false, "both"],
     opendde:      [false, false, false, false],
+    protenix1:    [false, false, false, false],
     protenix2:    [false, false, false, false],
     // boltz2 gives an atomised token the unknown restype and leaves the
     // ALIGNMENT holding the parent residue; rf3 moves both.

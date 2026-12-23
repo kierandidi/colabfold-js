@@ -236,7 +236,8 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     ...(options.dedupeSelfMsa === undefined ? {} : {
       duplicateQueryRow: options.dedupeSelfMsa === false
         && (options.af3QueryOnlyPairing !== true
-            || (sequence !== "" && new Set(sequence.split(":").filter((_, c) => (options.chainKinds?.[c] ?? "protein") === "protein")).size <= 1)),
+            || ((sequence !== "" || (options.nativeNonproteinMsa === true && (options.ligands?.length ?? 0) > 0))
+                && new Set(sequence.split(":").filter((s, c) => s.length > 0 && (options.chainKinds?.[c] ?? "protein") === "protein")).size <= 1)),
       queryOnce: options.dedupeSelfMsa === true,
     }),
     // ...and OpenDDE's and protenix's MSA on a ligand and on a nucleic chain's all-gap rows; see featurise.js
@@ -278,10 +279,14 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       applyRf3Msa(batch, sequences, kinds, texts.paired, texts.unpaired,
         rf3ModificationKeys(modifications, sequences.length));
     }
-    // (Protenix-2, Mol-1 and OpenDDE: genuine Protenix's - msa_pair_as_unpair - over ColabFold's paired rows as given)
+    // (Protenix-1/2, Mol-1 and OpenDDE: raw job per-chain hits pair by UniProt/UniRef100 species; ColabFold merged/pre-paired rows stay row-aligned)
     else if (familyMsa === "protenix") {
-      applyProtenixMsa(batch, sequences.map((one, c) => ({ sequence: one, kind: kinds[c], paired: texts.paired[c],
-                                                            unpaired: texts.unpaired[c] })));
+      const rawPerChain = typeof alignment === "object" && alignment.perChain !== undefined && alignment.perChain.prePaired !== true;
+      const pxPaired = rawPerChain ? alignment.perChain.paired : texts.paired;
+      const pxUnpaired = rawPerChain ? alignment.perChain.unpaired : texts.unpaired;
+      applyProtenixMsa(batch, sequences.map((one, c) => ({ sequence: one, kind: kinds[c], paired: pxPaired[c],
+                                                            unpaired: pxUnpaired[c] })),
+        { pairBySpecies: rawPerChain });
     }
     else {
       const if2 = familyMsa === "intellifold2";

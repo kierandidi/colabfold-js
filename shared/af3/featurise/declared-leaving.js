@@ -1,3 +1,5 @@
+import { isRegisteredGlycan } from "./registered-glycans.js";
+
 /**
  * The leaving groups protenix and OpenDDE drop at each DECLARED bond, before tokenising (af3-any-model b61bd1d,
  * structure_cleaning.declared_bond_leaving_atoms, as protenix's remove_leaving_atoms): at each atom a declared bond
@@ -140,10 +142,11 @@ export function glycanO1Leaving(chainCount, ligands, bonds) {
   }
   return ligands.map((ligand, k) => {
     const asym = chainCount + k;
-    const parts = ligand.residues ?? [{ from: 0, count: ligand.atoms.length, glycan: ligand.glycan === true }];
+    const parts = ligand.residues ?? [{ code: ligand.code, from: 0, count: ligand.atoms.length, glycan: ligand.glycan === true }];
     const drop = new Set();
     parts.forEach((part, p) => {
-      if (part.glycan !== true) return;
+      const isGlycan = part.code !== undefined ? isRegisteredGlycan(part.code) : part.glycan === true;
+      if (!isGlycan) return;
       // (one component answers to any residue number, as declaredBondLeaving reads it)
       const isBonded = parts.length === 1
         ? [...bonded].some((key) => key.startsWith(`${asym}\u0000`)) : bonded.has(`${asym}\u0000${p + 1}`);

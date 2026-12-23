@@ -429,7 +429,7 @@ export class Af3TrunkGpu {
       // bins, uploads) happens while the GPU is still busy rather than after
       // the pass has drained.
       const head = await this.#prepareDistogram(input.pairMask, tokens,
-                                                weights.distogram, input.contactClasses);
+                                                weights.distogram, input.contactClasses, dialect);
       owned.push(...head.allocations);
       // 🔴 Mol-1: its PairMixer blocks at the pair's width, then the pairformer on a NARROWER pair of its own between
       // two bias-free adapters, the full pair rewritten from it after (shared/af3/dialect.js MOL1)
@@ -529,7 +529,7 @@ export class Af3TrunkGpu {
    * `run` encodes the head over the trunk's pair and reads the pair, single,
    * logits and contacts back in ONE submit. The allocations are the caller's.
    */
-  async #prepareDistogram(pairMask, tokens, weights, contactClasses) {
+  async #prepareDistogram(pairMask, tokens, weights, contactClasses, dialect) {
     const pairs = tokens * tokens;
     // 🔴 THE HEAD'S THREE NUMBERS ARE THE TENSOR'S. `half_logits` is
     // [pairChannels, bins], so AlphaFold 3's 128x64 and OpenDDE's 384x96 are
@@ -567,7 +567,8 @@ export class Af3TrunkGpu {
     // wrong. Same shape of mistake as the AF2 manifests that carried 2 and 22
     // where the head's breaks are 2.3125 and 21.6875.
     const binsBuffer = keep(this.allocator.upload("af3-disto.contact-bins",
-      af3ContactBins(contactClasses, tokens, binEdges(bins)), storage));
+      af3ContactBins(contactClasses, tokens, binEdges(bins),
+        dialect?.protenixScores === true ? 8.0 : undefined), storage));
     const weightBuffer = keep(this.allocator.upload("af3-disto.weights", packed, storage));
     // A pair's bins are its own, and one dispatch of them was 914 ms at 1000 tokens of IntelliFold-2 on an A10.
     const pieces = rowPieces(pairs, channels * bins, deviceTuning(this.device).pairHeadStepWork ?? DISTOGRAM_STEP_WORK)

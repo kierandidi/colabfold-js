@@ -36,6 +36,10 @@
 import { CHAIN_IDS, paeMatrix, safeJobName } from "./prediction-results.js";
 import { jobRequestJson } from "../input/job-json.js";
 import { coordinateAtoms } from "../../shared/heads/superpose-pdb.js";
+import { ALPHAFOLD3 } from "../../shared/af3/dialect.js";
+import {
+  af3FractionDisorderedFromPdb, af3HasClashFromPdb, protenixHasClashFromPdb,
+} from "../../shared/af3/structure/postprocess.js";
 
 /**
  * 🔴 TWO DECIMALS, WHICH IS WHAT THE SERVER WRITES. Not cosmetic: `full_data`
@@ -265,7 +269,7 @@ export function chainPairMaxContact(contactProbs, tokenChainIds, tokenResIds, ch
 }
 
 export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds,
-                                         tokenResIds }) {
+                                         tokenResIds, model, pdb, entities, dialect }) {
   // 🔴 THE CHAINS ARE THE TOKENS' CHAINS, NOT THE POLYMER COUNT. `chainLengths`
   // is built as `chains.map((chain) => chain.length)` over the SEQUENCE rows, so
   // it counts polymers and nothing else - while the scores are keyed by asym id
@@ -295,8 +299,14 @@ export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds
   // no admitted token - so a missing entry is "not scored" and is written as
   // null rather than as zero, which would read as an interface the model was
   // sure about and sure was bad.
+  const isProtenix = dialect?.protenixScores === true
+    || confidence.protenixScores === true
+    || (typeof model === "string" && /protenix|mol[- ]?1/i.test(model));
+  const isAf3 = !isProtenix && (dialect === ALPHAFOLD3
+    || confidence.af3Summary === true
+    || model === "AlphaFold 3");
   const pairs = confidence.chainPairIptm;
-  const af3Monomer = confidence.af3Summary === true && chains.length === 1 && confidence.chainPtm !== undefined;
+  const af3Monomer = isAf3 && chains.length === 1 && confidence.chainPtm !== undefined;
   if (af3Monomer || (pairs !== undefined && Object.keys(pairs).length > 0)) {
     summary.chain_pair_iptm = chains.map((_, a) => chains.map((__, b) => {
       // 🔴 THE DIAGONAL IS THE CHAIN AGAINST ITSELF, WHICH IS ITS OWN pTM, AND
@@ -370,25 +380,58 @@ export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds
       row.map((value) => (Number.isFinite(value) ? round2(value) : null)));
   }
 
-  if (confidence.iptm !== undefined && !Number.isNaN(Number(confidence.iptm))) {
+  const hasValidIptm = confidence.iptm !== undefined && !Number.isNaN(Number(confidence.iptm));
+  if (hasValidIptm) {
     summary.iptm = round2(confidence.iptm);
+  } else if (isProtenix && confidence.ptm !== undefined) {
+    summary.iptm = 0;
   }
   if (confidence.ptm !== undefined) summary.ptm = round2(confidence.ptm);
-  if (confidence.multimerScore !== undefined) {
+  const scoredHead = confidence.ptm !== undefined || (confidence.plddt !== undefined && confidence.plddt.length > 0);
+  let hasClash;
+  if (confidence.hasClash !== undefined) {
+    hasClash = Boolean(confidence.hasClash);
+  } else if (isProtenix && scoredHead) {
+    hasClash = typeof pdb === "string" ? protenixHasClashFromPdb(pdb) : false;
+  } else if (isAf3 && scoredHead && typeof pdb === "string") {
+    hasClash = af3HasClashFromPdb(pdb);
+  }
+  if (hasClash !== undefined) {
+    summary.has_clash = hasClash ? 1 : 0;
+  }
+  let disorder;
+  if (confidence.fractionDisordered !== undefined) {
+    disorder = confidence.fractionDisordered;
+  } else if (isProtenix && scoredHead) {
+    disorder = 0;
+  } else if (confidence.plddt !== undefined && confidence.plddt.length > 0) {
+    if (isAf3) {
+      disorder = af3FractionDisorderedFromPdb(pdb, confidence.plddt, entities);
+    } else {
+      let count = 0;
+      for (const value of confidence.plddt) if (value < 50) count += 1;
+      disorder = count / confidence.plddt.length;
+    }
+  }
+  if (disorder !== undefined) {
+    summary.fraction_disordered = round2(disorder);
+  }
+  if (confidence.rankingScore !== undefined) {
+    summary.ranking_score = round2(confidence.rankingScore);
+  } else if (confidence.multimerScore !== undefined) {
     summary.ranking_score = round2(confidence.multimerScore);
+  } else if (isProtenix && confidence.ptm !== undefined) {
+    const iptmValue = hasValidIptm ? Number(confidence.iptm) : 0;
+    summary.ranking_score = round2(0.8 * iptmValue + 0.2 * confidence.ptm - 100 * (hasClash ? 1 : 0));
+  } else if (isAf3 && confidence.ptm !== undefined) {
+    const base = hasValidIptm ? 0.8 * confidence.iptm + 0.2 * confidence.ptm : confidence.ptm;
+    summary.ranking_score = round2(base + 0.5 * (disorder ?? 0) - 100 * (hasClash ? 1 : 0));
   } else if (summary.iptm !== undefined && summary.ptm !== undefined) {
     summary.ranking_score = round2(0.8 * confidence.iptm + 0.2 * confidence.ptm);
   } else if (summary.ptm !== undefined) {
     summary.ranking_score = summary.ptm;
   }
   if (af3Monomer) summary.iptm = null;
-  // AF3's own definition: the fraction of residues the model is not confident
-  // are ordered at all.
-  if (confidence.plddt !== undefined && confidence.plddt.length > 0) {
-    let disordered = 0;
-    for (const value of confidence.plddt) if (value < 50) disordered += 1;
-    summary.fraction_disordered = round2(disordered / confidence.plddt.length);
-  }
   if (confidence.meanPlddt !== undefined) {
     summary.mean_plddt = round2(confidence.meanPlddt);
   }
@@ -633,6 +676,7 @@ export function buildFoldArchive({
   // guessed; the same is true of a file.
   const summary = summaryConfidencesJson({
     confidence, chainLengths, tokenChainIds: chainIds, tokenResIds: resIds,
+    model, pdb, entities,
   });
   // 🔴 TWO DIFFERENT QUESTIONS, AND ONE FLAG WAS ANSWERING BOTH. Whether the
   // FILE has anything in it decides whether to write it; whether the MODEL has

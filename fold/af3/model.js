@@ -15,6 +15,10 @@
  * for a single-sequence input rather than a stub.
  */
 import { startFromPdb } from "../../shared/af3/structure/warm-start.js";
+import {
+  af3FractionDisorderedFromBatch, af3HasClashFromBatch,
+  mol1RebuildCterminalOxygens, protenixHasClashFromBatch,
+} from "../../shared/af3/structure/postprocess.js";
 import { motifSlots } from "../../cpu/af3/diffusion/inpaint.js";
 import { ccdUrl, parseCcdComponent, ligandChain } from "../../shared/af3/featurise/ccd-component.js";
 import { smilesComponent, rdkitAromatic } from "../../shared/chem/component.js";
@@ -888,12 +892,41 @@ export async function foldAf3(options) {
   // confidence head, and the column is then zeros - so a caller-supplied
   // "B-FACTOR IS pLDDT" would put the word on a file that has none, which is
   // the mislabelling EF2-fast's own REMARK exists to prevent.
-  const finalPdb = fittedPdb(batch, result.positions, reference, slots,
+  const dialect = options.weights.trunk.dialect;
+  const outputPositions = dialect?.rebuildCterminalOxygens === true
+    ? mol1RebuildCterminalOxygens(batch, result.positions)
+    : result.positions;
+  const finalPdb = fittedPdb(batch, outputPositions, reference, slots,
                              result.scores?.plddt ?? null,
                              { links: options.bonds,
                                remark: [...(options.remark ?? []),
                                         ...(result.scores?.plddt === undefined
                                           ? [] : ["B-FACTOR IS pLDDT (0-100)."])] });
+
+  const af3Summary = dialect === ALPHAFOLD3;
+  const protenixScores = dialect?.protenixScores === true;
+  let hasClash;
+  let fractionDisordered;
+  let rankingScore;
+  if (result.scores !== undefined) {
+    if (af3Summary) {
+      hasClash = af3HasClashFromBatch(batch, result.positions);
+      fractionDisordered = af3FractionDisorderedFromBatch(batch, plddt);
+      const base = result.iptm !== undefined && !Number.isNaN(Number(result.iptm))
+        ? 0.8 * result.iptm + 0.2 * result.ptm : result.ptm;
+      if (base !== undefined) {
+        rankingScore = base + 0.5 * fractionDisordered - 100 * (hasClash ? 1 : 0);
+      }
+    } else if (protenixScores) {
+      hasClash = protenixHasClashFromBatch(batch, result.positions);
+      fractionDisordered = 0;
+      const iptmValue = result.iptm !== undefined && !Number.isNaN(Number(result.iptm))
+        ? result.iptm : 0;
+      if (result.ptm !== undefined) {
+        rankingScore = 0.8 * iptmValue + 0.2 * result.ptm - 100 * (hasClash ? 1 : 0);
+      }
+    }
+  }
 
   return {
     batch,
@@ -922,13 +955,17 @@ export async function foldAf3(options) {
     // `confidence`, the structure is coloured by chain, and the status line
     // says so.
     confidence: result.scores === undefined ? undefined : {
-      af3Summary: options.weights.trunk.dialect === ALPHAFOLD3,
+      af3Summary,
+      protenixScores,
       plddt,
       meanPlddt: result.meanPlddt,
       ptm: result.ptm,
       // NaN for a single chain - there is no interface to score - and the card
       // shows a dash for it rather than a number.
-      iptm: result.iptm,
+      iptm: protenixScores && Number.isNaN(Number(result.iptm)) ? 0 : result.iptm,
+      ...(hasClash === undefined ? {} : { hasClash }),
+      ...(fractionDisordered === undefined ? {} : { fractionDisordered }),
+      ...(rankingScore === undefined ? {} : { rankingScore }),
       // ...and one ipTM per interface, which the pooled one averages away on
       // more than two chains. Empty for a monomer; the same number as `iptm`
       // for exactly two chains. See shared/heads/tm-score.js.

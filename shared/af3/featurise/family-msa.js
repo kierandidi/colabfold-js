@@ -539,17 +539,30 @@ function pxFeaturize(m, kind) {
   return { rows, cols, msa, del };
 }
 
+// Stock Protenix species extraction regexes (protenix/data/msa/msa_utils.py:41-44)
+const PX_UNIPROT_SPECIES = /^(?:tr|sp)\|[A-Z0-9]{6,10}(?:_\d+)?\|[A-Z0-9]{1,10}_([A-Z0-9]{1,5})/;
+const PX_UNIREF_SPECIES = /^UniRef100_[^_]+_([^_/]+)/;
+
+/** Extract species ID from a UniProt or UniRef100 header, or "" if unrecognized. */
+export function protenixSpecies(description) {
+  const d = (description ?? "").trim();
+  const m = PX_UNIPROT_SPECIES.exec(d) ?? PX_UNIREF_SPECIES.exec(d);
+  return m ? m[1] : "";
+}
+
 /**
- * Replaces the batch's MSA with Protenix's; `chains` one per fold chain: {sequence, kind, paired, unpaired}. False, the
- * batch untouched, when no protein chain has an alignment.
+ * Replaces the batch's MSA with Protenix's; `chains` one per fold chain: {sequence, kind, paired, unpaired}.
+ * When `options.pairBySpecies === true` (raw per-chain search hits from a job JSON), chains whose paired MSAs carry
+ * UniProt or UniRef100 species headers are joined by species before cropping (MSAPairingEngine.pair_chains_by_species);
+ * anonymous pre-paired blocks stay row-for-row. False, the batch untouched, when no protein/RNA chain has an alignment.
  */
-export function applyProtenixMsa(b, chains) {
+export function applyProtenixMsa(b, chains, options = {}) {
   const T = b.tokens, C = chains.length, RESTYPES = b.profile.length / T;
   if (!chains.some((c) => (c.kind === "protein" || c.kind === "rna")
       && (pxParse(c.unpaired).seqs.length > 1 || (c.kind === "protein" && pxParse(c.paired).seqs.length > 1)))) return false;
   const needPairing = new Set(chains.filter((c) => c.kind === "protein").map((c) => c.sequence)).size > 1;
-  const MAX = 16384, MAXP = MAX / 2;
-  const up = [], pp = [], prof = [], delMean = [];
+  const MAX = 16384, MAXP = MAX / 2, MAX_PER_SPECIES = 600;
+  const up = [], pp = [], pmDescs = [], prof = [], delMean = [];
   chains.forEach((ch) => {
     const polymer = ["protein", "rna", "dna"].includes(ch.kind);
     const skip = !polymer || ch.sequence.length <= 4;
@@ -564,28 +577,77 @@ export function applyProtenixMsa(b, chains) {
     const um = withQuery(pxDedup(pxParse(!skip && (ch.kind === "protein" || ch.kind === "rna") ? u : "")));
     const pm = withQuery(pxParse(!skip && needPairing && ch.kind === "protein" ? p : ""));
     const uf = pxFeaturize(um, kind), pf = pxFeaturize(pm, kind);
-    up.push(uf); pp.push(pf);
+    up.push(uf); pp.push(pf); pmDescs.push(pm.descs);
     const L = uf.cols, pr = new Float64Array(L * 32), dm = new Float64Array(L);
     for (let r = 0; r < uf.rows; r += 1) for (let k = 0; k < L; k += 1) { pr[k * 32 + uf.msa[r * L + k]] += 1; dm[k] += uf.del[r * L + k]; }
     for (let i = 0; i < pr.length; i += 1) pr[i] /= uf.rows;
     for (let k = 0; k < L; k += 1) dm[k] /= uf.rows;
     prof.push(pr); delMean.push(dm);
   });
-  // the paired rows as ColabFold's MMseqs2 pairing aligned them - row k of every chain one organism; then the unpaired
-  // rows a paired row repeats dropped
+  // Pair raw per-chain search hits by species when headers carry UniProt/UniRef100 species IDs, otherwise align row-for-row
+  // (ColabFold's pre-paired MMseqs2 output or anonymous row-aligned blocks).
   let pairedRows = pp.map((f) => Array.from({ length: f.rows }, (_, r) => r));
   if (needPairing) {
-    let depth = 0;
-    pp.forEach((f, c) => {
-      if (chains[c].kind !== "protein" || f.rows <= 1) return;
-      if (depth && f.rows !== depth) {
-        throw new Error(`the protein chains' paired MSAs are ${depth} and ${f.rows} rows deep: a paired block is `
-          + "row-aligned across the chains (ColabFold's MMseqs2 pairing), each row one organism");
+    const chainSpeciesMap = pp.map((f, c) => {
+      const map = new Map();
+      if (options.pairBySpecies !== true || chains[c].kind !== "protein" || f.rows <= 1) return map;
+      for (let r = 1; r < f.rows; r += 1) {
+        const sp = protenixSpecies(pmDescs[c][r]);
+        if (sp === "") continue;
+        if (!map.has(sp)) map.set(sp, []);
+        map.get(sp).push(r);
       }
-      depth = f.rows;
+      return map;
     });
-    const rows = Math.min(Math.max(depth, 1), MAXP);
-    pairedRows = pp.map((f) => Array.from({ length: rows }, (_, r) => (r < f.rows ? r : -1)));
+    if (options.pairBySpecies === true && chainSpeciesMap.some((m) => m.size > 0)) {
+      const allSpeciesCounts = new Map(), speciesMinHits = new Map();
+      for (const map of chainSpeciesMap) {
+        for (const sp of [...map.keys()].sort()) {
+          allSpeciesCounts.set(sp, (allSpeciesCounts.get(sp) ?? 0) + 1);
+          speciesMinHits.set(sp, Math.min(speciesMinHits.get(sp) ?? MAX_PER_SPECIES, map.get(sp).length));
+        }
+      }
+      const ranked = new Map();
+      for (const [sp, count] of allSpeciesCounts) {
+        if (count <= 1) continue;
+        if (!ranked.has(count)) ranked.set(count, []);
+        ranked.get(count).push(sp);
+      }
+      const selected = [Array.from({ length: C }, () => 0)];
+      let currentTotal = 0;
+      for (const count of [...ranked.keys()].sort((a, b) => b - a)) {
+        const block = [];
+        for (const sp of ranked.get(count)) {
+          const hits = speciesMinHits.get(sp);
+          for (let k = 0; k < hits; k += 1) {
+            block.push(chainSpeciesMap.map((m) => (m.has(sp) ? m.get(sp)[k] : -1)));
+          }
+        }
+        const keyed = block.map((row, at) => {
+          let rank = 0;
+          for (const idx of row) rank += Math.log(Math.abs(idx) + 1e-10);
+          return { row, at, rank };
+        });
+        keyed.sort((a, b) => (a.rank - b.rank) || (a.at - b.at));
+        for (const { row } of keyed) selected.push(row);
+        currentTotal += block.length;
+        if (currentTotal >= MAXP) break;
+      }
+      const kept = selected.slice(0, MAXP);
+      pairedRows = Array.from({ length: C }, (_, c) => kept.map((row) => row[c]));
+    } else {
+      let depth = 0;
+      pp.forEach((f, c) => {
+        if (chains[c].kind !== "protein" || f.rows <= 1) return;
+        if (depth && f.rows !== depth) {
+          throw new Error(`the protein chains' paired MSAs are ${depth} and ${f.rows} rows deep: a paired block is `
+            + "row-aligned across the chains (ColabFold's MMseqs2 pairing), each row one organism");
+        }
+        depth = f.rows;
+      });
+      const rows = Math.min(Math.max(depth, 1), MAXP);
+      pairedRows = pp.map((f) => Array.from({ length: rows }, (_, r) => (r < f.rows ? r : -1)));
+    }
   }
   const pairedCell = (c, i, k, del) => {
     const r = pairedRows[c][i];

@@ -49,13 +49,17 @@ export function af3ContactClasses(batch, tokens) {
  * both prefixes and neither is the other, which is why the shared module takes
  * `binsUnder` from the caller.
  */
-export function af3ContactBins(classes, tokens, breaks) {
+export function af3ContactBins(classes, tokens, breaks, uniformThreshold = undefined) {
   const spacing = breaks[breaks.length - 1] - breaks[breaks.length - 2];
   const top = (bin) => (bin < breaks.length ? breaks[bin]
     : breaks[breaks.length - 1] + spacing);
-  return contactBinsByPair(classes, tokens, (angstroms) => {
+  const binsUnder = (angstroms) => {
     let count = 0;
     while (count <= breaks.length && top(count) <= angstroms + 1e-3) count += 1;
     return count;
-  });
+  };
+  if (uniformThreshold !== undefined) {
+    return new Int32Array(tokens * tokens).fill(binsUnder(uniformThreshold));
+  }
+  return contactBinsByPair(classes, tokens, binsUnder);
 }

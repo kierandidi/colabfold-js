@@ -6,10 +6,15 @@ import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import { componentStereoCentres, featuriseProtein } from "../shared/af3/featurise/featurise.js";
 import { parseCcdComponent } from "../shared/af3/featurise/ccd-component.js";
 import { STANDARD_COMPONENTS } from "../shared/af3/featurise/standard-components.js";
-import { applyProtenixMsa, boltzChainMsa } from "../shared/af3/featurise/family-msa.js";
+import { applyProtenixMsa, boltzChainMsa, protenixSpecies } from "../shared/af3/featurise/family-msa.js";
 import { CONTACT_CLASSES } from "../shared/af3/featurise/constraints.js";
 import { smilesComponent } from "../shared/chem/component.js";
 import { steerTokens } from "../fold/af3/model.js";
+import { buildFoldArchive, summaryConfidencesJson } from "../fold/output/fold-archive.js";
+import { af3HasClashFromBatch, mol1RebuildCterminalOxygens, protenixHasClashFromBatch } from "../shared/af3/structure/postprocess.js";
+import { af3ContactBins, af3ContactClasses } from "../shared/af3/featurise/contact-classes.js";
+import { buildTargetFeat } from "../webgpu/af3/fold.js";
+import { attentionSource } from "../webgl/esmc/tower.js";
 import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask } from "../shared/heads/tm-score.js";
 import { boltzTemplateMap, buildTemplate, gemmiMatchString, pdbSeqres, residuesFromCif } from "../fold/input/template-source.js";
 import { parseCIFAtoms, parseCIFPolySeq } from "../shared/input/mmcif-atoms.js";
@@ -56,23 +61,23 @@ const bbRows = (id0, grp, comp, ent, seq, x0) => [
   `${grp} ${id0 + 2} C . ${comp} A ${ent} ${seq} ? ${x0 + 2.5} 1 0 1 ${seq} ${comp} A C`,
 ];
 
-for (const [model, autoBond] of [["protenix2", 1], ["mol1", 1], ["opendde", 0]]) {
-  it(`${model} batch preserves automatic and explicit amide-cap policy`, () => {
+for (const model of ["protenix1", "protenix2", "mol1", "opendde"]) {
+  it(`${model} batch preserves stock amide-cap policy (no auto NH2 bond, honors explicit)`, () => {
     for (const explicit of [false, true]) {
       const { batch } = af3BatchFromA3m("ACX", null, {
         ...featuriserDialect(DIALECTS[model]), modifications: [{ ...NH2_CAP, chain: 0, position: 3 }],
         bonds: explicit ? [{ from: { asym: 0, residue: 2, atom: "C" }, to: { asym: 0, residue: 3, atom: "N" } }] : [],
       });
       for (const cell of [batch.tokens + 2, 2 * batch.tokens + 1]) {
-        assert.equal(batch.bondMatrix?.[cell] ?? 0, explicit ? 1 : autoBond);
+        assert.equal(batch.bondMatrix?.[cell] ?? 0, explicit ? 1 : 0);
       }
     }
   });
 }
 
-describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
-  it("sweeps all 9 DIALECTS with protein+RNA+SMILES+CCD+bond+modification+MSA+constraints", () => {
-    assert.equal(DIALECT_NAMES.length, 9);
+describe("Round-4 redteam matrix across all 10 AF3 dialects", () => {
+  it("sweeps all 10 DIALECTS with protein+RNA+SMILES+CCD+bond+modification+MSA+constraints", () => {
+    assert.equal(DIALECT_NAMES.length, 10);
     const a3m = ">q\nACDEACGU\n>h1\nACDFACGU\n";
     for (const name of DIALECT_NAMES) {
       const dialect = DIALECTS[name];
@@ -283,13 +288,13 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
     const nTok = ob0Adj.modifiedSpans[1].from + ob0Adj.modifiedSpans[1].atoms.findIndex((x) => x.name === "N");
     assert.equal(ob0Adj.bondMatrix[cTok * ob0Adj.tokens + nTok], 1);
     assert.equal(ob0Adj.bondMatrix[nTok * ob0Adj.tokens + cTok], 1);
-    // Protenix/Mol1/OpenDDE refuse explicit non-backbone adjacent polymer bond and have family-specific terminal NH2 connectivity
-    for (const d of ["protenix2", "mol1", "opendde"]) {
+    // Protenix/Mol1/OpenDDE refuse explicit non-backbone adjacent polymer bond and do not auto-link terminal NH2
+    for (const d of ["protenix1", "protenix2", "mol1", "opendde"]) {
       const f = featuriserDialect(DIALECTS[d]);
       assert.throws(() => featuriseProtein("ACDE", { ...f,
         bonds: [{ from: { asym: 0, residue: 1, atom: "CA" }, to: { asym: 0, residue: 2, atom: "CB" } }] }), /adjacent polymer/);
       const nh2 = featuriseProtein("ACX", { ...f, modifications: [{ chain: 0, position: 3, ...NH2_CAP }] });
-      assert.equal(nh2.bondMatrix?.[nh2.tokens + 2] ?? 0, d === "opendde" ? 0 : 1);
+      assert.equal(nh2.bondMatrix?.[nh2.tokens + 2] ?? 0, 0);
       const explicit = featuriseProtein("ACX", { ...f, modifications: [{ chain: 0, position: 3, ...NH2_CAP, type: "NON-POLYMER" }],
         bonds: [{ from: { asym: 0, residue: 2, atom: "C" }, to: { asym: 0, residue: 3, atom: "N" } }] });
       assert.equal(explicit.bondMatrix[explicit.tokens + 2], 1);
@@ -604,5 +609,194 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
     const pIdx = rn.findIndex((nm, i) => nm === "P" && rr[i] === 2);
     assert.ok(o3Idx >= 0 && pIdx >= 0);
     assert.equal(rg.isNaLinkBond(o3Idx, pIdx), false);
+  });
+});
+
+describe("Round-7 stock-parity contracts (AF3, Protenix v1/v2, Mol-1, ESMFold2)", () => {
+  it("keeps unregistered custom saccharide O1 while dropping registered glycan O1", () => {
+    const mkSugar = (code) => parseCcdComponent([
+      `data_${code}`, `_chem_comp.id ${code}`, `_chem_comp.type D-SACCHARIDE`,
+      "loop_", "_chem_comp_atom.atom_id", "_chem_comp_atom.type_symbol", "_chem_comp_atom.charge",
+      "_chem_comp_atom.pdbx_leaving_atom_flag", "_chem_comp_atom.pdbx_model_Cartn_x_ideal",
+      "_chem_comp_atom.pdbx_model_Cartn_y_ideal", "_chem_comp_atom.pdbx_model_Cartn_z_ideal",
+      "C1 C 0 N 0 0 0", "O1 O 0 Y 1.4 0 0", "C2 C 0 N -1.4 0 0",
+      "loop_", "_chem_comp_bond.atom_id_1", "_chem_comp_bond.atom_id_2", "_chem_comp_bond.value_order",
+      "C1 O1 SING", "C1 C2 SING",
+    ].join("\n"));
+    for (const [code, glycan, wantTokens] of [["NAG", true, 5], ["ZZSUGAR", false, 6]]) {
+      const lig = mkSugar(code);
+      assert.equal(lig.glycan, glycan);
+      const b = featuriseProtein("AAA", {
+        ...featuriserDialect(DIALECTS.alphafold3),
+        ligands: [lig],
+        bonds: [{ from: { asym: 0, residue: 2, atom: "CB" }, to: { asym: 1, residue: 1, atom: "C1" } }],
+      });
+      assert.equal(b.tokens, wantTokens, `${code} linked token count`);
+    }
+  });
+
+  it("matches stock AF3/Protenix/Mol-1 confidence summaries, clashes, frames, targetFeat mask, and contact bins", async () => {
+    // Float32 collinearity threshold in tokenFrameMask matches stock AF3 across degenerate & boundary triples
+    const frameCases = [
+      [[0, 0, 0], [0]], [[0, 0, 0, 1, 0, 0], [0, 0]], [[0, 0, 0, 1, 0, 0, 2, 0, 0], [0, 0, 0]],
+      [[0, 0, 0, 1, 0, 0, 0, 1, 0], [1, 1, 1]],
+      [[0, 0, 0, 1, 0, 0, 0.9063000082969666, 0.4226349890232086, 0], [0, 1, 1]], // float32 vs float64 25-deg boundary
+    ];
+    for (const [pos, want] of frameCases) {
+      const n = want.length, one = Array(n).fill(1);
+      assert.deepEqual(Array.from(tokenFrameMask({ tokens: n, dense: 1, refMask: one, refPos: Float32Array.from(pos),
+        isLigand: one, asymId: one, residueIndex: one })), want);
+    }
+    // buildTargetFeat uses predDenseAtomMask (not refMask) for atom_mask aggregation
+    const z = (n) => new Float32Array(n), g = { count: 3, indices: [0, 1, 2], mask: [1, 1, 0] };
+    const blk = { maskAtomActPerBlock: false, chainedAtomLayerNorm: false, keyMaskedAtomAttention: false, diffusionNoResidual: false,
+      ffwTransition1: z(4), ffwTransition2: z(2) };
+    for (const k of ["qProjection", "kProjection", "vProjection", "gatingQuery", "Transition2", "AdaptiveZeroCondWeights",
+      "AdaptiveZeroCondBias", "ffwAdaptiveZeroCondWeights", "ffwAdaptiveZeroCondBias"]) blk[k] = z(1);
+    for (const p of ["ffw", "q", "k"]) for (const s of ["SingleCondLayerNormScale", "SingleCondScaleWeights", "SingleCondScaleBias", "SingleCondBias"]) blk[p + s] = z(1);
+    const enc = { channels: 1, pairChannels: 1, perTokenChannels: 384, dimension: 1, heads: 1, pairNormPerBlock: false, blocks: [blk],
+      projectAtomFeaturesForAggr: z(384).fill(1), embedPairOffsets: z(3) };
+    for (const k of ["singleToPairCondRow", "singleToPairCondCol", "embedPairDistances", "embedPairOffsetsValid",
+      "pairMlp1", "pairMlp2", "pairMlp3", "pairInputLayerNormScale", "pairLogitsProjection"]) enc[k] = z(1);
+    const ref = { channels: 1, embedRefPos: z(3), embedRefMask: [2], embedRefCharge: z(1), embedRefElement: z(128), embedRefAtomName: z(256) };
+    for (const [rm, want] of [[[1, 1, 0], 2], [[1, 0, 0], 1]]) {
+      const v = await buildTargetFeat({
+        tokens: 1, dense: 3, shape: { tokens: 1, dense: 3, subsets: 1, queries: 3, keys: 3 },
+        refPos: z(9), refMask: rm, predDenseAtomMask: [1, 1, 0], refElement: [6, 8, 0], refAtomNameChars: z(12),
+        refSpaceUid: z(3), refCharge: z(3), aatype: [0], deletionMean: [0], profile: z(31),
+        tokenAtomsToQueries: g, queriesToKeys: g, queriesToTokenAtoms: g,
+      }, { reference: ref, encoder: enc, dialect: DIALECTS.alphafold3 });
+      assert.equal(v[63], want);
+    }
+    // AF3 vs Protenix/Mol-1 summary_confidences.json across monomer, clashing dimer, and non-clashing dimer
+    const mkPdb = (rows) => rows.map(([c, x], i) =>
+      `ATOM  ${String(i + 1).padStart(5)}  P    DA ${c}   1    ${x.toFixed(3).padStart(8)}   0.000   0.000  1.00 80.00           P`).join("\n") + "\nEND\n";
+    const summaryCases = [
+      ["AlphaFold 3", [["A", 0]], [0.7], 0.7, null, 0, 0, 0.7],
+      ["AlphaFold 3", [["A", 0], ["B", 0.5]], [0.7, 0.8, 0.8, 0.7], 0.75, 0.8, 1, 0, -99.21],
+      ["AlphaFold 3", [["A", 0], ["B", 20]], [0.7, 0.8, 0.8, 0.7], 0.75, 0.8, 0, 0, 0.79],
+      ["Protenix 2", [["A", 0]], [0.85], 0.85, 0, 0, 0, 0.17],
+      ["Protenix", [["A", 0], ["B", 0.5]], [0.7, 0.8, 0.8, 0.7], 0.75, 0.8, 1, 0, -99.21],
+      ["Mol-1", [["A", 0], ["B", 20]], [0.7, 0.8, 0.8, 0.7], 0.75, 0.8, 0, 0, 0.79],
+    ];
+    for (const [model, rows, terms, ptm, iptm, clash, dis, rank] of summaryCases) {
+      const n = rows.length;
+      const sc = af3TmScores({ tmAdjusted: terms, tmInterface: terms, tokens: n,
+        asymId: [1, 2].slice(0, n), seqMask: Array(n).fill(1), frame: Array(n).fill(1) });
+      const files = buildFoldArchive({
+        stem: "t", model, settings: { seed: 1 }, entities: [{ type: "dna", value: "A", copies: n }],
+        prediction: { pdb: mkPdb(rows), chainLengths: Array(n).fill(1),
+          confidence: { ...sc, plddt: Array(n).fill(80), predictedAlignedError: new Float32Array(n * n) } },
+      });
+      const s = JSON.parse(files.get("t_summary_confidences_0.json"));
+      assert.equal(s.ptm, ptm, `${model} ptm`);
+      assert.equal(s.iptm, iptm, `${model} iptm`);
+      assert.equal(s.has_clash, clash, `${model} has_clash`);
+      assert.equal(s.fraction_disordered, dis, `${model} fraction_disordered`);
+      assert.ok(Math.abs(s.ranking_score - rank) < 1e-4, `${model} ranking_score ${s.ranking_score} != ${rank}`);
+      if (model === "AlphaFold 3" || n > 1) assert.equal(s.chain_pair_iptm.length, n);
+    }
+    // Batch-level AF3 & Protenix clash detectors + Mol-1 C-terminal O/OXT rebuild + uniform 8A Protenix contact cutoffs
+    const dimer = featuriseProtein("AA:AA", featuriserDialect(DIALECTS.protenix2));
+    const close = new Float32Array(dimer.tokens * 24 * 3);
+    assert.equal(af3HasClashFromBatch(dimer, close), true);
+    assert.equal(protenixHasClashFromBatch(dimer, close), true);
+    const far = Float32Array.from(dimer.refPos, (v, i) => (Math.floor(i / (24 * 3)) >= 2 && i % 3 === 0 ? v + 50 : v));
+    assert.equal(af3HasClashFromBatch(dimer, far), false);
+    assert.equal(protenixHasClashFromBatch(dimer, far), false);
+    const mono = featuriseProtein("AA", featuriserDialect(DIALECTS.mol1));
+    const coords = Float32Array.from(mono.refPos);
+    // Corrupt C-terminal OXT on residue 1 and verify mol1RebuildCterminalOxygens reflects O across C->CA
+    const base = 1 * 24 * 3;
+    coords[base + 5 * 3] = -99;
+    const fixed = mol1RebuildCterminalOxygens(mono, coords);
+    const dist = (arr, a, b) => Math.hypot(arr[base + a * 3] - arr[base + b * 3],
+      arr[base + a * 3 + 1] - arr[base + b * 3 + 1], arr[base + a * 3 + 2] - arr[base + b * 3 + 2]);
+    assert.ok(Math.abs(dist(fixed, 2, 5) - dist(fixed, 2, 3)) < 1e-4 && fixed[base + 5 * 3] !== -99);
+    // Protenix uniform 8A contact bins vs AF3 pair-dependent thresholds (ligand-ligand 5A < 8A)
+    const breaks = Float32Array.from({ length: 63 }, (_, i) => 2.3125 + i * 0.3125);
+    const mixed = featuriseProtein("AA", { ...featuriserDialect(DIALECTS.protenix2), ligands: [SMILES_LIG] });
+    const cls = af3ContactClasses(mixed, mixed.tokens);
+    const af3Bins = af3ContactBins(cls, mixed.tokens, breaks);
+    const pxBins = af3ContactBins(cls, mixed.tokens, breaks, 8.0);
+    const ligPair = 2 * mixed.tokens + 3;
+    assert.ok(pxBins[ligPair] > af3Bins[ligPair] && pxBins.every((v) => v === pxBins[0]));
+    // Sampler spread order: caller schedule/sampler overrides defaults & dialect sampler on both WebGPU and WebGL2
+    const wgpuFold = readFileSync(new URL("../webgpu/af3/fold.js", import.meta.url), "utf8");
+    assert.match(wgpuFold, /\.\.\.DIFFUSION_DEFAULTS,\s*\.\.\.\(options\.schedule \?\? \{\}\)/);
+    const wglFold = readFileSync(new URL("../webgl/af3/model/fold.js", import.meta.url), "utf8");
+    assert.match(wglFold, /\.\.\.\(weights\.dialect\?\.sampler \?\? \{\}\),\s*\.\.\.\(call\.sampler \?\? \{\}\)/);
+  });
+
+  it("matches stock Protenix v1/v2/Mol-1 input features across bonded standard CCD, species pairing, MSE, conformers, NME, and ligand-only", () => {
+    const CYS = parseCcdComponent(STANDARD_COMPONENTS.CYS);
+    const MET = parseCcdComponent(STANDARD_COMPONENTS.MET);
+    const MSE = { ...MET, code: "MSE", parent: "MET", oneLetter: "M",
+      atoms: MET.atoms.map((a) => (a.name === "SD" ? { ...a, name: "SE", element: 34 } : a)) };
+    const NME = {
+      code: "NME", parent: null, glycan: false, oneLetter: null,
+      atoms: [{ name: "N", element: 7, charge: 0, leaving: false, stereo: false, x: 0, y: 0, z: 0 },
+              { name: "C", element: 6, charge: 0, leaving: false, stereo: false, x: 1.45, y: 0, z: 0 }],
+      bonds: [[0, 1]], graph: { names: ["N", "C"], elements: [7, 6], leaving: [false, false], bonds: [[0, 1]] },
+    };
+    assert.equal(protenixSpecies("sp|P12345|TEST_HUMAN desc"), "HUMAN");
+    assert.equal(protenixSpecies("UniRef100_A0A001_9606/1-5"), "9606");
+    for (const model of ["protenix1", "protenix2", "mol1"]) {
+      const f = featuriserDialect(DIALECTS[model]);
+      // #3: Bonded standard CCD residue (CYS) stays 1 token with symmetric bond
+      const linked = featuriseProtein("ACDEF", { ...f, ligands: [CYS],
+        bonds: [{ from: { asym: 0, residue: 2, atom: "SG" }, to: { asym: 1, residue: 1, atom: "SG" } }] });
+      assert.equal(linked.tokens, 6, `${model} linkCYS stays 6 tokens`);
+      assert.equal(linked.bondMatrix[1 * 6 + 5], 1);
+      assert.equal(linked.bondMatrix[5 * 6 + 1], 1);
+      // #4: Raw perChain with UniProt/UniRef100 species headers pairs by species, not row index
+      const spA = ">q\nACDEF\n>sp|P11111|A_HUMAN\nAAAAA\n>sp|P22222|B_MOUSE\nVVVVV\n";
+      const spB = ">q\nGHIKL\n>sp|P33333|C_MOUSE\nGGGGG\n>sp|P44444|D_HUMAN\nCCCCC\n";
+      const paired = af3BatchFromA3m("ACDEF:GHIKL", { perChain: { paired: [spA, spB], unpaired: ["", ""] } }, { ...f, modelName: model }).batch;
+      assert.equal(paired.sequences, 3);
+      // Row 1 pairs HUMAN (AAAAA + CCCCC), Row 2 pairs MOUSE (VVVVV + GGGGG)
+      assert.equal(paired.msa[1 * 10 + 0], 0); // A
+      assert.equal(paired.msa[1 * 10 + 5], 4); // C
+      assert.equal(paired.msa[2 * 10 + 0], 19); // V
+      assert.equal(paired.msa[2 * 10 + 5], 7); // G
+      // #8: Polymer MSE authored as X keeps X (20) in MSA/profile while target aatype is MET (12)
+      const mse = featuriseProtein("AXAAA", { ...f, modifications: [{ chain: 0, position: 2, ...MSE }] });
+      assert.equal(mse.aatype[1], 12);
+      assert.equal(mse.msa[1], 20);
+      assert.equal(mse.profile[1 * 31 + 20], 1);
+      // #9: Conformer augmentation rotates (centered + shift) @ R.T, allowing axis excursions > 1
+      const big = featuriseProtein("A".repeat(64), { ...f, conformerSeed: 1 });
+      let outside = 0;
+      for (let t = 0; t < 64; t += 1) {
+        let cx = 0, cy = 0, cz = 0, n = 0;
+        for (let s = 0; s < 24; s += 1) {
+          if (!big.refMask[t * 24 + s]) continue;
+          cx += big.refPos[(t * 24 + s) * 3]; cy += big.refPos[(t * 24 + s) * 3 + 1]; cz += big.refPos[(t * 24 + s) * 3 + 2]; n += 1;
+        }
+        if (Math.max(Math.abs(cx / n), Math.abs(cy / n), Math.abs(cz / n)) > 1) outside += 1;
+      }
+      assert.ok(outside > 0, `${model} rotated diagonal conformer shift exceeds [-1, 1]`);
+      // #10: Ala preceding terminal NME retains OXT
+      const nme = featuriseProtein("AAAAX", { ...f, modifications: [{ chain: 0, position: 5, ...NME }] });
+      assert.equal(nme.tokens, 6);
+      assert.equal(nme.refMask.reduce((s, v) => s + v, 0), 23);
+      // #11: Ligand-only batch duplicates query row
+      const ligOnly = af3BatchFromA3m("", null, { ...f, ligands: [SMILES_LIG], modelName: model }).batch;
+      assert.equal(ligOnly.sequences, 2);
+    }
+  });
+
+  it("enforces ESMFold2 WebGL2 multi-chain sequenceId masking and confidence token-bond bias contracts", () => {
+    for (const lanewise of [false, true]) {
+      const masked = attentionSource(6, 1, 64, lanewise, true);
+      const unmasked = attentionSource(6, 1, 64, lanewise, false);
+      assert.match(masked, /uniform sampler2D seqIdTex;/);
+      assert.match(masked, /if \(int\(round\(fetch1\(seqIdTex, j\)\)\) != rowSeq\) continue;/);
+      assert.doesNotMatch(unmasked, /seqIdTex/);
+    }
+    const ef2Fold = readFileSync(new URL("../webgl/esmfold2/model/fold.js", import.meta.url), "utf8");
+    assert.match(ef2Fold, /sequenceId:\s*lm\.sequenceId/);
+    assert.match(ef2Fold, /tokenBondSource\(tokens,\s*channels\)/);
+    assert.match(ef2Fold, /pairBias:\s*confidencePairBias/);
   });
 });

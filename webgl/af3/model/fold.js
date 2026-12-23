@@ -516,7 +516,7 @@ export function buildTargetFeat(execution, { batch, weights, flags, onStage }) {
   onStage?.("target-feat.conditioning", conditioning);
   const encoded = atomCrossAttentionEncoder(execution, {
     conditioning,
-    atomMask: weights.batchTensors.refMask,
+    atomMask: weights.batchTensors.atomMask ?? weights.batchTensors.refMask,
     refPos: weights.batchTensors.refPos,
     refSpaceUid: weights.batchTensors.refSpaceUid,
     gathers: weights.batchTensors.gathers,
@@ -722,6 +722,7 @@ export function* foldAf3Steps(execution, call) {
   const batchTensors = {
     refPos: upload(batch.refPos, "af3.batch.ref-pos"),
     refMask: upload(batch.refMask, "af3.batch.ref-mask"),
+    atomMask: upload(batch.predDenseAtomMask ?? batch.refMask, "af3.batch.atom-mask"),
     refElement: upload(batch.refElement, "af3.batch.ref-element"),
     refCharge: upload(batch.refCharge, "af3.batch.ref-charge"),
     refAtomNameChars: upload(batch.refAtomNameChars, "af3.batch.ref-names"),
@@ -747,7 +748,8 @@ export function* foldAf3Steps(execution, call) {
     // at 0.0007 on the ADJACENT pairs, which are 3.8 A apart in every protein.
     contactBins: upload(
       Float32Array.from(af3ContactBins(
-        af3ContactClasses(batch, tokens), tokens, binEdges(hostWeights.trunk.distogram.bins))),
+        af3ContactClasses(batch, tokens), tokens, binEdges(hostWeights.trunk.distogram.bins),
+        weights.dialect?.protenixScores === true ? 8.0 : undefined)),
       "af3.batch.contact-bins"),
     gathers: {
       tokenAtomsToQueries: uploadGather(batch.tokenAtomsToQueries, "af3.batch.ta2q"),
@@ -984,7 +986,7 @@ export function* foldAf3Steps(execution, call) {
   const headWeights = weights.diffusion;
   const headInput = {
     conditioning: undefined, // filled below, because the head needs its own copy
-    atomMask: batchTensors.refMask,
+    atomMask: batchTensors.atomMask,
     seqMask: batchTensors.seqMask,
     refPos: batchTensors.refPos,
     refSpaceUid: batchTensors.refSpaceUid,
@@ -1033,10 +1035,10 @@ export function* foldAf3Steps(execution, call) {
   // `call.positions` (a diagnostic): the confidence head scores these instead of what was sampled - another backend's
   // coordinates, so a confidence disagreement is separated from a sampler one
   const sampledPositions = yield* sampleOnWebGl2Steps(execution, headInput, {
-    steps, mask: batch.refMask, normal: call.normal ?? normalFrom(seed),
+    steps, mask: batch.predDenseAtomMask ?? batch.refMask, normal: call.normal ?? normalFrom(seed),
     ...SAMPLER_DEFAULTS,
-    ...(call.sampler ?? {}),
     ...(weights.dialect?.sampler ?? {}),
+    ...(call.sampler ?? {}),
     realign: weights.dialect?.realignSampler === true,
     onStep: call.onStep,
   });
@@ -1127,8 +1129,9 @@ export function* foldAf3Steps(execution, call) {
 
   let total = 0;
   let live = 0;
+  const liveMask = batch.predDenseAtomMask ?? batch.refMask;
   for (let atom = 0; atom < atoms; atom += 1) {
-    if (!(batch.refMask[atom] > 0)) continue;
+    if (!(liveMask[atom] > 0)) continue;
     total += plddt[atom];
     live += 1;
   }

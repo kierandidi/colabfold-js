@@ -1,3 +1,5 @@
+import { isRegisteredGlycan } from "./registered-glycans.js";
+
 /**
  * A chemical component from the PDB's dictionary, for ligands.
  *
@@ -274,11 +276,9 @@ export function parseCcdComponent(text) {
   // modified_rna example puts 2'-O-methylguanosine on a C, and its tokens are G's.
   const named = text.match(/_chem_comp\.mon_nstd_parent_comp_id\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
   const parent = named === undefined || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
-  // 🔴 A GLYCAN IS WHAT THE DICTIONARY'S TYPE SAYS IT IS: AF3's chemical_component_sets_gen.py calls a component a
-  // glycan when `_chem_comp.type` has the word "saccharide" in it ("D-saccharide, beta linking"), and drops such a
-  // ligand residue's O1 unless O1 is itself bonded (glycanO1Leaving). The value is usually QUOTED, with a comma in it.
-  const type = text.match(/_chem_comp\.type\s+(?:"([^"]*)"|'([^']*)'|(\S+))/);
-  const glycan = type !== null && /\bsaccharide\b/.test((type[1] ?? type[2] ?? type[3]).toLowerCase());
+  // 🔴 A GLYCAN IS ONE OF AF3's REGISTERED GLYCAN CCD CODES (GLYCAN_LINKING_LIGANDS | GLYCAN_OTHER_LIGANDS in
+  // chemical_component_sets.pickle), not any custom user-CCD entry whose _chem_comp.type mentions saccharide.
+  const glycan = isRegisteredGlycan(code);
   // (its one-letter code, which IntelliFold reads through the PROTEIN table whatever the chain: modifiedProteinLetter)
   const letter = text.match(/_chem_comp\.one_letter_code\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
   const oneLetter = letter === undefined || letter === "?" || letter === "." ? null : letter.toUpperCase();

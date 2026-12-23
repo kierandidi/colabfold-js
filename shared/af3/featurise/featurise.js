@@ -471,6 +471,8 @@ export function featuriseProtein(sequence, options = {}) {
     throw new Error("MSE is not supported yet for this model (AlphaFold 3 folds it as one methionine token with its "
       + "selenium in SD's place)");
   }
+  // Protenix converts MSE chemistry/target/SE endpoints to MET/SD while retaining the authored letter (e.g. X) in MSA/profile
+  const mseAuthoredLetters = new Map();
   if ((mse || mseLigand) && options.mseResidue === "met") {
     const polymers = sequence.split(":").filter((chain) => chain.length > 0);
     const renamed = [
@@ -484,6 +486,7 @@ export function featuriseProtein(sequence, options = {}) {
     for (const mod of options.modifications?.filter((one) => one.code === "MSE") ?? []) {
       const chain = polymers[mod.chain];
       if (chain !== undefined && mod.position >= 1 && mod.position <= chain.length) {
+        if (options.ccdRestype === true) mseAuthoredLetters.set(`${mod.chain}:${mod.position - 1}`, chain[mod.position - 1]);
         polymers[mod.chain] = chain.slice(0, mod.position - 1) + "M" + chain.slice(mod.position);
       }
     }
@@ -519,18 +522,15 @@ export function featuriseProtein(sequence, options = {}) {
   // (and AF3's own rule after it: a glycan residue's O1 goes unless it is bonded - glycanO1Leaving)
   const ligands = options.keepLigandLeavingAtoms === true ? leaving?.ligands ?? options.ligands ?? []
     : glycanO1Leaving(chains.length, leaving?.ligands ?? options.ligands ?? [], options.bonds);
-  // 🔴 THE PROTENIX FAMILY MAKES A FREE STANDARD RESIDUE ONE TOKEN (`ccdRestype`): a ligand whose code is in Protenix's
+  // 🔴 THE PROTENIX FAMILY MAKES A STANDARD CCD RESIDUE ONE TOKEN (`ccdRestype`): a ligand whose code is in Protenix's
   // STD_RESIDUES - the twenty amino acids and UNK, A G C U N, DA DG DC DT DN - and whose CCD type is a polymer's is
   // tokenised as that residue (protenix tokenizer.py; OpenDDE 1.1.0 and Mol-1 the same): a free DA and A and ALA beside a
-  // protein are three tokens, not 46. A bonded one stays atomised here: one token cannot say which atom the bond is on,
-  // and the bond comes apart (colabfold-cpp b671ae4, the amino acids)
+  // protein are three tokens, not 46. A bonded standard CCD residue (e.g. linked CYS SG-SG) also remains one token, with
+  // its named atom validated and the bond projected onto the two residue tokens (protenix json_to_feature.py / featurizer.py).
   const freeResidue = (k) => {
     const ligand = ligands[k];
     if (options.ccdRestype !== true || ligand.residues !== undefined || typeof ligand.smiles === "string"
         || ligand.atoms.length > DENSE) return false;
-    if ((options.bonds ?? []).some((bond) => bond.from.asym === chains.length + k || bond.to.asym === chains.length + k)) {
-      return false;
-    }
     const code = ligand.code;
     const standard = ["protein", "rna", "dna"].some((kind) => parentLetter(code, kind))
       || code === "UNK" || code === "N" || code === "DN";
@@ -672,10 +672,13 @@ export function featuriseProtein(sequence, options = {}) {
       if (source !== null && !protein && options.modifiedNucleotideKeepsOp3 === true) {
         source = { ...source, atoms: source.atoms.map((atom) => (atom.name === "OP3" ? { ...atom, leaving: false } : atom)) };
       }
+      // Stock Protenix adds terminal ACE/NME links after collecting polymer_bonds, so the residue preceding terminal NME keeps OXT.
+      const nmeNext = options.ccdRestype === true && protein && at === chain.length - 2
+        && modificationOf.get(`${chainIndex}:${at + 2}`)?.code === "NME";
       // (ESMFold2, `modifiedTerminalLast`: esm's prepare_input keeps a modified residue's leaving atoms only where it ENDS
       // the chain, a nucleotide's too - a 5' 2-methylguanosine loses its OP3)
       const endsHere = options.modifiedTerminalLast === true ? at === chain.length - 1
-        : protein ? at === chain.length - 1 : at === 0;
+        : protein ? (at === chain.length - 1 || nmeNext) : at === 0;
       const modification = asked === null ? null
         : polymerResidue(source, endsHere && !dropsTerminal
           && options.modifiedAsOneToken !== true && !atEnds, protein ? "OXT" : "OP3");
@@ -699,7 +702,7 @@ export function featuriseProtein(sequence, options = {}) {
         // (`drop_atoms=('OXT',)`), so `terminalAtoms: "nucleic"` keeps a nucleotide's and no other.
         terminal: options.terminalAtoms === false || (options.terminalAtoms === "nucleic" && protein) || dropsTerminal ? false
           : (chainKinds[chainIndex] === "protein"
-            ? at === chain.length - 1
+            ? (at === chain.length - 1 || nmeNext)
             : at === 0),
         modification,
         // 🔴 boltz2 KEEPS A MODIFIED RESIDUE IN ONE TOKEN. Every other family
@@ -1264,7 +1267,8 @@ export function featuriseProtein(sequence, options = {}) {
       throw new Error(`${where}: chain ${asym} is not one this batch has`);
     }
     if (asym >= chainLengths.length) {
-      const ligand = ligands[asym - chainLengths.length];
+      const k = asym - chainLengths.length;
+      const ligand = ligands[k];
       if (ligand === undefined) throw new Error(`${where}: no chain ${asym}`);
       // a component chain is addressed by residue as well as atom (C1 is in every sugar)
       const parts = partsOf(ligand);
@@ -1274,7 +1278,7 @@ export function featuriseProtein(sequence, options = {}) {
       if (slot < 0) {
         throw new Error(`${where}: ${part.code} has no atom ${atom}`);
       }
-      return ligandStart[asym - chainLengths.length] + part.from + slot;
+      return freeResidue(k) ? ligandStart[k] : ligandStart[k] + part.from + slot;
     }
     let global = residue - 1;
     for (let before = 0; before < asym; before += 1) global += chainLengths[before];
@@ -1405,7 +1409,7 @@ export function featuriseProtein(sequence, options = {}) {
     // 🔴 A DECLARED BOND IS COVALENT (code 5), not single: AF3's `_bond_orders_for_layout`
     // gives every link between two residues BOND_ORDER_COVALENT - a glycosidic bond and a
     // covalent inhibitor's alike - and boltz2's bond-type plane reads it
-    if (added && from === to) continue;
+    if (from === to) continue;
     declaredBonds.push({ from, to, order: added ? 5 : bond.order ?? 5, bothWays: added });
     if (!fromLigand && !toLigand && bond.from.asym === bond.to.asym
         && Math.abs(bond.from.residue - bond.to.residue) === 1) {
@@ -1461,7 +1465,8 @@ export function featuriseProtein(sequence, options = {}) {
         if (graph === undefined || graph.names.length === 0) return null;
         const slots = new Map();
         ligand.atoms.slice(part.from, part.from + part.count).forEach((one, at) => {
-          slots.set(one.name, [...(slots.get(one.name) ?? []), (ligandStart[k] + part.from + at) * DENSE]);
+          const flat = freeResidue(k) ? ligandStart[k] * DENSE + at : (ligandStart[k] + part.from + at) * DENSE;
+          slots.set(one.name, [...(slots.get(one.name) ?? []), flat]);
         });
         return { code: part.code ?? ligand.code, graph, kind: "ligand", length: 0, slots };
       }
@@ -1868,7 +1873,7 @@ export function featuriseProtein(sequence, options = {}) {
         unitEntity.set(r, found.entity);
       });
       ligands.forEach((ligand, k) => {
-        const r = find(k), from = ligandStart[k], to = from + ligand.atoms.length;
+        const r = find(k), from = ligandStart[k], to = from + (freeResidue(k) ? 1 : ligand.atoms.length);
         asymId.fill(asymId[ligandStart[r]], from, to);
         entityId.fill(unitEntity.get(r), from, to);
       });
@@ -1959,6 +1964,15 @@ export function featuriseProtein(sequence, options = {}) {
   if (options.modifiedProteinLetter === true) {
     for (const span of modifiedSpans) {
       queryRow.fill(proteinLetterAatype(residues[span.residue].modification.oneLetter), span.from, span.from + span.count);
+    }
+  }
+  // Protenix converts MSE chemistry/target to MET/SD while preserving the authored sequence letter (e.g. X) in MSA/profile
+  if (mseAuthoredLetters.size > 0) {
+    for (let token = 0; token < polymerTokens; token += 1) {
+      const residue = residueOfToken[token];
+      if (residue < 0) continue;
+      const authored = mseAuthoredLetters.get(`${chainOfResidue[residue]}:${withinChain[residue]}`);
+      if (authored !== undefined) queryRow[token] = parentAatype(residues[residue].kind, authored);
     }
   }
   // (boltz2's query row on a ligand token is its res_type, protein UNK, where AF3 writes the gap: `ligandMsaUnk`)
@@ -2286,9 +2300,8 @@ export function featuriseProtein(sequence, options = {}) {
     };
     for (const span of modifiedSpans) restore(span.from, span.atoms);
     for (let index = 0; index < ligands.length; index += 1) {
-      const base = polymerTokens + ligands.slice(0, index)
-        .reduce((sum, earlier) => sum + earlier.atoms.length, 0);
-      restore(base, ligands[index].atoms);
+      if (freeResidue(index)) continue;
+      restore(ligandStart[index], ligands[index].atoms);
     }
   }
 
@@ -2528,13 +2541,14 @@ export function featuriseProtein(sequence, options = {}) {
                        2 * (b * c + a * d), a * a - b * b + c * c - d * d, 2 * (c * d - a * b),
                        2 * (b * d - a * c), 2 * (c * d + a * b), a * a - b * b - c * c + d * d, x, y, z]);
     }
+    // Stock Protenix applies (centered + shift) @ R.T (protenix/utils/geometry.py:64-71) so diagonal cube shifts rotate with the conformer
     for (let slot = 0; slot < tokens * DENSE; slot += 1) {
       if (refMask[slot] === 0) continue;
       const m = motion.get(refSpaceUid[slot]);
-      const x = refPos[slot * 3], y = refPos[slot * 3 + 1], z = refPos[slot * 3 + 2];
-      refPos[slot * 3] = m[0] * x + m[1] * y + m[2] * z + m[9];
-      refPos[slot * 3 + 1] = m[3] * x + m[4] * y + m[5] * z + m[10];
-      refPos[slot * 3 + 2] = m[6] * x + m[7] * y + m[8] * z + m[11];
+      const x = refPos[slot * 3] + m[9], y = refPos[slot * 3 + 1] + m[10], z = refPos[slot * 3 + 2] + m[11];
+      refPos[slot * 3] = m[0] * x + m[1] * y + m[2] * z;
+      refPos[slot * 3 + 1] = m[3] * x + m[4] * y + m[5] * z;
+      refPos[slot * 3 + 2] = m[6] * x + m[7] * y + m[8] * z;
     }
   }
 
@@ -2578,10 +2592,12 @@ export function featuriseProtein(sequence, options = {}) {
     if (options.unresolvedLeavingAtoms !== true) return refMask;
     const mask = Float32Array.from(refMask);
     const groups = declaredLigandLeavingAtoms(chains.length, ligands, options.bonds);
-    let base = polymerTokens;
     ligands.forEach((ligand, k) => {
-      for (const atom of groups[k]) mask[(base + atom) * DENSE] = 0;
-      base += ligand.atoms.length;
+      if (freeResidue(k)) {
+        for (const atom of groups[k]) mask[ligandStart[k] * DENSE + atom] = 0;
+      } else {
+        for (const atom of groups[k]) mask[(ligandStart[k] + atom) * DENSE] = 0;
+      }
     });
     return mask;
   }

@@ -429,12 +429,15 @@ export function tokenFrameMask({ tokens, dense, isLigand, asymId, residueIndex, 
     const xa = at(cost[0][1]) ?? [0, 0, 0];
     const xc = at(cost[1][1]) ?? [0, 0, 0];
     const base = xt ?? [0, 0, 0];
-    const v1 = [0, 1, 2].map((d) => xa[d] - base[d]);
-    const v2 = [0, 1, 2].map((d) => xc[d] - base[d]);
-    const n1 = Math.hypot(...v1);
-    const n2 = Math.hypot(...v2);
-    if (n1 < 1e-8 || n2 < 1e-8) { ok[t] = 0; continue; }
-    const cos = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2);
+    const f32 = Math.fround;
+    const v1 = [0, 1, 2].map((d) => f32(f32(xa[d]) - f32(base[d])));
+    const v2 = [0, 1, 2].map((d) => f32(f32(xc[d]) - f32(base[d])));
+    const n1 = f32(Math.sqrt(f32(f32(f32(v1[0] * v1[0]) + f32(v1[1] * v1[1])) + f32(v1[2] * v1[2]))));
+    const n2 = f32(Math.sqrt(f32(f32(f32(v2[0] * v2[0]) + f32(v2[1] * v2[1])) + f32(v2[2] * v2[2]))));
+    if (n1 <= 1e-8 || n2 <= 1e-8) { ok[t] = 0; continue; }
+    const u1 = v1.map((x) => f32(x / n1));
+    const u2 = v2.map((x) => f32(x / n2));
+    const cos = f32(f32(f32(u1[0] * u2[0]) + f32(u1[1] * u2[1])) + f32(u1[2] * u2[2]));
     ok[t] = 1 - Math.abs(cos) < 0.0937 ? 0 : 1;
   }
   return ok;
