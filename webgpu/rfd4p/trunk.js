@@ -124,7 +124,11 @@ function checkSpec(spec) {
   for (const [k, v] of Object.entries(want)) {
     if (spec[k] !== v) throw new Error(`rfd4p trunk: config ${k}=${spec[k]}, kernels are built for ${v}`);
   }
-  if (spec.pairWrite !== 'hadamard' || spec.triMultGate !== 'sigmoid' || !spec.useTriMult || !spec.useQkNorm) {
+  const hasAnyPairUpdate = spec.hasPairUpdate.some(Boolean);
+  if (hasAnyPairUpdate && (spec.pairWrite !== 'hadamard' || spec.triMultGate !== 'sigmoid' || !spec.useTriMult)) {
+    throw new Error('rfd4p trunk: unsupported pair update variant for WebGPU kernels; use CPU or WebGL');
+  }
+  if (!spec.useQkNorm) {
     throw new Error('rfd4p trunk: unsupported trunk variant for WebGPU kernels; use CPU or WebGL');
   }
 }
@@ -179,15 +183,26 @@ export class Rfd4pTrunkGpu {
       }
       return out;
     };
+    const opt = (k) => (src[k] ? src[k].data ?? src[k] : null);
     const mat = (k, label = k) => e.weight(label, get(k), this.half);
     const vec = (k) => e.weight(k, get(k), false);
+    const ovec = (k) => (opt(k) ? e.weight(k, opt(k), false) : null);
+    const zvec = (k, len) => opt(k) ?? new Float32Array(len);
     const adaln = (p, dim) => {
       const wn = get(`${p}.norm_cond.weight`);
-      const wg = cat(get(`${p}.to_gamma.0.weight`), get(`${p}.to_beta.weight`));
+      const wgRaw = cat(get(`${p}.to_gamma.0.weight`), get(`${p}.to_beta.weight`));
+      const wg = new Float32Array(wgRaw);
       for (let i = 0; i < wg.length; i += 1) wg[i] *= wn[i % C];
+      const gammaB = zvec(`${p}.to_gamma.0.bias`, dim);
+      const betaB = zvec(`${p}.to_beta.bias`, dim);
       return {
+        normCond: vec(`${p}.norm_cond.weight`),
+        normCondB: ovec(`${p}.norm_cond.bias`),
         gb: e.weight(`${p}.gb`, wg, this.half),
-        gbBias: e.weight(`${p}.gb.bias`, cat(get(`${p}.to_gamma.0.bias`), new Float32Array(dim))),
+        gbBias: e.weight(`${p}.gb.bias`, cat(gammaB, new Float32Array(dim))),
+        gbRaw: e.weight(`${p}.gb.raw`, wgRaw, this.half),
+        gbBiasRaw: e.weight(`${p}.gb.bias.raw`, cat(gammaB, betaB)),
+        hasBetaBias: Boolean(opt(`${p}.to_beta.bias`)),
       };
     };
     const condW = get('nn.cond_factory.linear_out.weight');
@@ -210,29 +225,55 @@ export class Rfd4pTrunkGpu {
         pairWStatic[rowOff + k] = pairW[rowOff + k];
       }
     }
+    const hasRecycle = this.spec.heads.recycling;
     const w = {
       condLin: e.weight('nn.cond_factory.linear_out.weight', condW, this.half, C, 128),
       tc: [1, 2].map((k) => ({ sw: mat(`nn.transition_c_${k}.swish_linear.0.weight`), out: mat(`nn.transition_c_${k}.linear_out.weight`) })),
       seqLin: e.weight('nn.init_repr_factory.linear_out.weight', seqW, this.half, D, 64),
       pairLin: e.weight('nn.pair_repr_builder.init_repr_factory.linear_out.weight', pairWStatic, this.half, P),
+      pairLnW: vec('nn.pair_repr_builder.init_repr_factory.ln_out.weight'),
+      pairLnB: ovec('nn.pair_repr_builder.init_repr_factory.ln_out.bias'),
       pairLnBins: e.weight('nn.pair_repr_builder.init_repr_factory.ln_bins', pairLnBins, false),
       pairCondLin: mat('nn.pair_repr_builder.cond_factory.linear_out.weight'),
       pairCondLn: vec('nn.pair_repr_builder.cond_factory.ln_out.weight'),
+      pairCondLnB: ovec('nn.pair_repr_builder.cond_factory.ln_out.bias'),
       pairAdaln: adaln('nn.pair_repr_builder.adaln', P),
-      sCycNorm: vec('nn.s_cycle_norm.weight'),
-      sCycProj: mat('nn.s_cycle_proj.weight'),
-      zCycNorm: vec('nn.z_cycle_norm.weight'),
-      zCycNormScaled: e.weight(
-        'nn.z_cycle_norm.scaled',
-        Float32Array.from(get('nn.z_cycle_norm.weight'), (x) => x * Math.sqrt(P)),
-        false,
-      ),
-      zCycProj: mat('nn.z_cycle_proj.weight'),
+      sCycNorm: hasRecycle ? vec('nn.s_cycle_norm.weight') : null,
+      sCycNormB: hasRecycle ? ovec('nn.s_cycle_norm.bias') : null,
+      sCycNormWB: hasRecycle
+        ? e.weight('nn.s_cycle_norm.wb', cat(get('nn.s_cycle_norm.weight'), zvec('nn.s_cycle_norm.bias', D)), false)
+        : null,
+      sCycProj: hasRecycle ? mat('nn.s_cycle_proj.weight') : null,
+      zCycNorm: hasRecycle ? vec('nn.z_cycle_norm.weight') : null,
+      zCycNormB: hasRecycle ? ovec('nn.z_cycle_norm.bias') : null,
+      zCycNormScaled: hasRecycle
+        ? e.weight(
+            'nn.z_cycle_norm.scaled',
+            Float32Array.from(get('nn.z_cycle_norm.weight'), (x) => x * Math.sqrt(P)),
+            false,
+          )
+        : null,
+      zCycProj: hasRecycle ? mat('nn.z_cycle_proj.weight') : null,
       heads: [
-        { norm: vec('nn.ca_linear.0.weight'), lin: mat('nn.ca_linear.1.weight') },
-        { norm: vec('nn.local_latents_linear.0.weight'), lin: mat('nn.local_latents_linear.1.weight') },
+        {
+          norm: vec('nn.ca_linear.0.weight'),
+          normB: ovec('nn.ca_linear.0.bias'),
+          lin: mat('nn.ca_linear.1.weight'),
+          linB: ovec('nn.ca_linear.1.bias'),
+        },
+        {
+          norm: vec('nn.local_latents_linear.0.weight'),
+          normB: ovec('nn.local_latents_linear.0.bias'),
+          lin: mat('nn.local_latents_linear.1.weight'),
+          linB: ovec('nn.local_latents_linear.1.bias'),
+        },
         this.spec.heads.sequenceReadout
-          ? { norm: vec('nn.sequence_readout.0.weight'), lin: mat('nn.sequence_readout.1.weight') }
+          ? {
+              norm: vec('nn.sequence_readout.0.weight'),
+              normB: ovec('nn.sequence_readout.0.bias'),
+              lin: mat('nn.sequence_readout.1.weight'),
+              linB: ovec('nn.sequence_readout.1.bias'),
+            }
           : null,
       ],
       headsFastLin: e.weight(
@@ -256,7 +297,6 @@ export class Rfd4pTrunkGpu {
       layers: [],
       pairs: [],
     };
-    const opt = (k) => (src[k] ? src[k].data ?? src[k] : null);
     for (let i = 0; i < this.nlayers; i += 1) {
       yield;
       w.layers.push(uploadTokenLayer(e, get, opt, `nn.transformer_layers.${i}`, this.half, C, { tokenDim: D, pairDim: P }));
@@ -288,23 +328,27 @@ export class Rfd4pTrunkGpu {
           lnOut: vec(`${q}.tri_mult_${d}.layer_norm_out.weight`),
           z: mat(`${q}.tri_mult_${d}.linear_z.weight`),
         });
+        const lnBVal = zvec(`${q}.layer_norm_in.bias`, D);
+        const trLnBVal = zvec(`${q}.transition_out.layer_norm.bias`, P);
+        const l1BVal = zvec(`${q}.transition_out.linear_1.bias`, 2 * P);
+        const l2BVal = zvec(`${q}.transition_out.linear_2.bias`, P);
         w.pairs[i] = {
           lnW: vec(`${q}.layer_norm_in.weight`),
-          lnB: vec(`${q}.layer_norm_in.bias`),
-          lnWB: e.weight(`${q}.layer_norm_in.wb`, cat(get(`${q}.layer_norm_in.weight`), get(`${q}.layer_norm_in.bias`)), false),
+          lnB: e.weight(`${q}.layer_norm_in.bias`, lnBVal, false),
+          lnWB: e.weight(`${q}.layer_norm_in.wb`, cat(get(`${q}.layer_norm_in.weight`), lnBVal), false),
           linX: mat(`${q}.linear_x.weight`),
           out: tri('out'),
           in: tri('in'),
           trLnW: vec(`${q}.transition_out.layer_norm.weight`),
-          trLnB: vec(`${q}.transition_out.layer_norm.bias`),
+          trLnB: e.weight(`${q}.transition_out.layer_norm.bias`, trLnBVal, false),
           l1: mat(`${q}.transition_out.linear_1.weight`),
-          l1B: vec(`${q}.transition_out.linear_1.bias`),
+          l1B: e.weight(`${q}.transition_out.linear_1.bias`, l1BVal, false),
           l1Fused: this.half
             ? (() => {
                 const lnW = get(`${q}.transition_out.layer_norm.weight`);
-                const lnB = get(`${q}.transition_out.layer_norm.bias`);
+                const lnB = trLnBVal;
                 const w1 = get(`${q}.transition_out.linear_1.weight`);
-                const b1 = get(`${q}.transition_out.linear_1.bias`);
+                const b1 = l1BVal;
                 const wScaled = new Float32Array(w1.length);
                 for (let j = 0; j < w1.length; j += 1) wScaled[j] = w1[j] * lnW[j % P];
                 const wQuant = typeof Float16Array !== 'undefined' ? new Float16Array(wScaled) : wScaled;
@@ -327,30 +371,33 @@ export class Rfd4pTrunkGpu {
               })()
             : null,
           l2: mat(`${q}.transition_out.linear_2.weight`),
-          l2B: vec(`${q}.transition_out.linear_2.bias`),
+          l2B: e.weight(`${q}.transition_out.linear_2.bias`, l2BVal, false),
         };
       }
     }
-    for (let i = 1; i + 1 < this.nlayers; i += 1) {
-      if (w.layers[i].usesBias2 || this.spec.hasPairUpdate[i]) continue;
-      if (!w.layers[i].toBias || !w.layers[i + 1].toBias) continue;
-      const m0 = `nn.transformer_layers.${i}.mhba.mha`;
-      const m1 = `nn.transformer_layers.${i + 1}.mhba.mha`;
-      const scaleBias = (wn, wb) => {
-        const out = new Float32Array(wb.length);
-        const s = Math.sqrt(P);
-        for (let j = 0; j < wb.length; j += 1) out[j] = wb[j] * wn[j % P] * s;
-        return out;
-      };
-      w.layers[i].toBiasDual = e.weight(
-        `${m0}.to_bias_dual.weight`,
-        cat(
-          scaleBias(get(`${m0}.pair_norm.weight`), get(`${m0}.to_bias.weight`)),
-          scaleBias(get(`${m1}.pair_norm.weight`), get(`${m1}.to_bias.weight`)),
-        ),
-        this.half,
-      );
-      w.layers[i + 1].usesBias2 = true;
+    if (this.normType === 'rms') {
+      for (let i = 1; i + 1 < this.nlayers; i += 1) {
+        if (w.layers[i].usesBias2 || this.spec.hasPairUpdate[i]) continue;
+        if (!w.layers[i].toBias || !w.layers[i + 1].toBias) continue;
+        if (w.layers[i].pairNormB || w.layers[i].toBiasB || w.layers[i + 1].pairNormB || w.layers[i + 1].toBiasB) continue;
+        const m0 = `nn.transformer_layers.${i}.mhba.mha`;
+        const m1 = `nn.transformer_layers.${i + 1}.mhba.mha`;
+        const scaleBias = (wn, wb) => {
+          const out = new Float32Array(wb.length);
+          const s = Math.sqrt(P);
+          for (let j = 0; j < wb.length; j += 1) out[j] = wb[j] * wn[j % P] * s;
+          return out;
+        };
+        w.layers[i].toBiasDual = e.weight(
+          `${m0}.to_bias_dual.weight`,
+          cat(
+            scaleBias(get(`${m0}.pair_norm.weight`), get(`${m0}.to_bias.weight`)),
+            scaleBias(get(`${m1}.pair_norm.weight`), get(`${m1}.to_bias.weight`)),
+          ),
+          this.half,
+        );
+        w.layers[i + 1].usesBias2 = true;
+      }
     }
     this.w = w;
   }
@@ -451,83 +498,205 @@ export class Rfd4pTrunkGpu {
       await e.linear({ x: B.seqF, w: w.seqLin, y: B.sInit, rows: n, inC: seqStride, outC: D }),
       // compact pair conditioning -> AdaLN gamma/beta, one row
       await e.linear({ x: B.pairCondF, w: w.pairCondLin, y: B.zcond, rows: 1, inC: dims.pairCond, outC: C }),
-      ...(this.half && e.hasF16 && normType === 'rms'
-        ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
+      ...(normType === 'rms' && !w.pairCondLnB && !w.pairAdaln.normCondB && !w.pairAdaln.hasBetaBias
+        ? (this.half && e.hasF16
+            ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
+            : [
+                await e.norm({ type: 'rms', x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, preNorm: true }),
+                await e.linear({ x: B.zcondN, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias }),
+              ])
         : [
-            await e.norm({ type: normType, x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, preNorm: true }),
-            await e.linear({ x: B.zcondN, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias }),
+            await e.norm({ type: normType, x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, b: w.pairCondLnB }),
+            await e.norm({ type: normType, x: B.zcondN, y: B.zcond, rows: 1, width: C, w: w.pairAdaln.normCond, b: w.pairAdaln.normCondB }),
+            await e.linear({ x: B.zcond, w: w.pairAdaln.gbRaw, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBiasRaw }),
           ]),
     ];
+    const l0 = w.layers[0];
+    const initComputedLayer0Bias =
+      normType === 'rms' && !w.pairLnB && Boolean(l0.toBias) && !l0.pairNormB && !l0.toBiasB;
     for (const [r0, rows] of chunks) {
-      init.push(
-        await e.pairToBias({
-          z: B.zInit,
-          wBias: w.layers[0].toBias,
-          bias: B.bias,
-          zInitAda: { wLnBins: w.pairLnBins, gb: B.zgb, zStatic: B.zInitStatic, seqF: B.seqF, n, seqStride },
-          zF16: triF16,
-          rows,
-          nn,
-          r0,
-        }),
-      );
+      if (initComputedLayer0Bias) {
+        init.push(
+          await e.pairToBias({
+            z: B.zInit,
+            wBias: l0.toBias,
+            bias: B.bias,
+            zInitAda: { wLnBins: w.pairLnBins, gb: B.zgb, zStatic: B.zInitStatic, seqF: B.seqF, n, seqStride },
+            zF16: triF16,
+            rows,
+            nn,
+            r0,
+          }),
+        );
+      } else {
+        init.push(
+          await e.zInitBinAdd({
+            zStatic: B.zInitStatic,
+            wLnBins: w.pairLnBins,
+            seqF: B.seqF,
+            zOut: B.zInit,
+            rows,
+            n,
+            seqStride,
+            r0,
+            zF16: triF16,
+          }),
+          await e.norm({
+            type: normType, x: B.zInit, y: B.zc, rows, width: P,
+            w: w.pairLnW, b: w.pairLnB, inF16: triF16, outF16: triF16, xOff: r0 * P,
+          }),
+          await e.norm({
+            type: normType, x: B.zc, y: B.zInit, rows, width: P,
+            inF16: triF16, outF16: triF16, yOff: r0 * P, adaln: { gb: B.zgb, off: 0, stride: 0 },
+          }),
+        );
+      }
     }
     this.initProgram = e.program(init);
 
     // --- one trunk pass for each c ---------------------------------------------------------------------
+    const useHeadFast =
+      normType === 'rms' && !w.heads[0].normB && !w.heads[0].linB && !w.heads[1].normB && !w.heads[1].linB;
     const condRowStride = condRows === 1 ? 0 : 2 * D;
     this.passPrograms = [];
-    for (const [firstCycle, hasNextCycle] of [
+    const passConfigs = [
       [true, false],
       [false, false],
       [false, true],
       [true, true],
-    ]) {
+    ];
+    for (const [firstCycle, hasNextCycle] of passConfigs) {
+      if (!this.spec.heads.recycling && (!firstCycle || hasNextCycle)) {
+        this.passPrograms.push(null);
+        continue;
+      }
       const condOff = firstCycle ? 0 : condRows * 2 * D;
       const layer0Norm = {
         type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.layers[0].nodeNorm, b: w.layers[0].nodeNormB,
         adaln: { gb: B.condBuf, off: condOff, stride: condRowStride, postNorm: true },
       };
       const steps = [...(await this.recycleIn(firstCycle, layer0Norm))];
-      const chunks = [];
+      const passChunks = [];
+      let activeZIsInit = firstCycle;
+      const firstHasSBias = Boolean(firstCycle && this.spec.heads.recycling && w.sCycNormB);
+      const firstHasZBias = Boolean(firstCycle && this.spec.heads.recycling && w.zCycNormB);
+      if (firstHasSBias) {
+        steps.push(
+          await e.linear({ x: w.sCycNormB, w: w.sCycProj, y: B.sT, rows: 1, inC: D, outC: D }),
+          await e.map(
+            'add-s-cyc-bias',
+            n * D,
+            [{ buffer: B.sInit }, { buffer: B.sT }, { buffer: B.s, write: true }],
+            'b2[i] = b0[i] + b1[i % U(0u)];',
+            [D],
+          ),
+        );
+      }
+      if (firstHasZBias) {
+        const zWords = triF16 ? Math.ceil((nn * P) / 2) : nn * P;
+        steps.push(
+          await e.linear({ x: w.zCycNormB, w: w.zCycProj, y: B.zc, rows: 1, inC: P, outC: P }),
+          await e.map(
+            `add-z-cyc-bias${triF16 ? '-f16' : ''}`,
+            zWords,
+            [
+              { buffer: B.zInit, type: triF16 ? 'u32' : 'f32' },
+              { buffer: B.zc },
+              { buffer: B.z, write: true, type: triF16 ? 'u32' : 'f32' },
+            ],
+            triF16
+              ? `let c0 = (i * 2u) % U(0u);
+  let v = unpack2x16float(b0[i]) + vec2<f32>(b1[c0], b1[c0 + 1u]);
+  b2[i] = pack2x16float(v);`
+              : 'b2[i] = b0[i] + b1[i % U(0u)];',
+            [P],
+          ),
+        );
+        activeZIsInit = false;
+      }
       for (let i = 0; i < this.nlayers; i += 1) {
-        const nextL = i + 1 < this.nlayers ? w.layers[i + 1] : null;
+        const isLast = i === this.nlayers - 1;
+        const L = w.layers[i];
+        const nextL = !isLast ? w.layers[i + 1] : null;
         const nextNorm = nextL
           ? { type: normType, x: B.s, y: B.xn, rows: n, width: D, w: nextL.nodeNorm, b: nextL.nodeNormB,
               adaln: { gb: B.condBuf, off: (i + 1) * batchCondRows * LAYER_COND_FLOATS + condOff, stride: condRowStride, postNorm: true } }
-          : (w.heads[2] ? { type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[2].norm } : null);
+          : (w.heads[2] && useHeadFast ? { type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[2].norm, b: w.heads[2].normB } : null);
         const Q = w.pairs[i];
         const nextNorm2 = Q
           ? { type: 'ln', x: B.s, y: B.sT, rows: n, width: D, w: Q.lnW, b: Q.lnB, wb: Q.lnWB }
-          : (!nextL && hasNextCycle ? { type: normType, x: B.s, y: B.sT, rows: n, width: D, w: w.sCycNorm, wb: w.sCycNorm } : null);
-        steps.push(...(await this.attentionLayer(i, B.condBuf, firstCycle && i === 0, {
+          : (isLast && hasNextCycle ? { type: normType, x: B.s, y: B.sT, rows: n, width: D, w: w.sCycNorm, b: w.sCycNormB, wb: w.sCycNormWB } : null);
+        const reuseInitBias = firstCycle && i === 0 && initComputedLayer0Bias && !firstHasZBias;
+        const fuseFinalZc =
+          isLast && hasNextCycle && this.chunks.length === 1 && normType === 'rms' && !w.zCycNormB &&
+          !Q && Boolean(L.toBias) && !L.usesBias2 && !reuseInitBias && !L.pairNormB && !L.toBiasB;
+        steps.push(...(await this.attentionLayer(i, B.condBuf, {
+          useZInit: activeZIsInit,
+          reuseInitBias,
+          fuseFinalZc,
           skipFirstNorm: i > 0 || !firstCycle,
-          xIn: firstCycle && i === 0 ? B.sInit : null,
-          hasNextCycle,
+          xIn: firstCycle && i === 0 && !firstHasSBias ? B.sInit : null,
           condOff,
           condStride: condRowStride,
           nextNorm,
           nextNorm2,
         })));
-        if (Q) steps.push(...(await this.pairUpdate(i, firstCycle && i === 0, true)));
+        if (Q) {
+          steps.push(...(await this.pairUpdate(i, activeZIsInit, true)));
+          activeZIsInit = false;
+          if (isLast && hasNextCycle) {
+            steps.push(await e.norm({ type: normType, x: B.s, y: B.sT, rows: n, width: D, w: w.sCycNorm, b: w.sCycNormB }));
+          }
+        }
+        if (isLast && hasNextCycle) {
+          if (this.chunks.length === 1 && !fuseFinalZc) {
+            steps.push(
+              await e.norm({
+                type: normType, x: activeZIsInit ? B.zInit : B.z, y: B.zc, rows: nn, width: P,
+                w: w.zCycNorm, b: w.zCycNormB, inF16: triF16, outF16: triF16,
+              }),
+            );
+          } else if (this.chunks.length > 1 && activeZIsInit) {
+            const copyWords = triF16 ? Math.ceil((nn * P) / 2) : nn * P;
+            steps.push(
+              await e.map(
+                'copy-z-init',
+                copyWords,
+                [{ buffer: B.zInit, type: 'u32' }, { buffer: B.z, write: true, type: 'u32' }],
+                'b1[i] = b0[i];',
+              ),
+            );
+          }
+        }
         // Bound each command buffer (macOS GPU watchdog): a cycle is several programs of LAYERS_PER_SUBMIT layers.
         if ((i + 1) % LAYERS_PER_SUBMIT === 0 && i + 1 < this.nlayers) {
-          chunks.push(e.program(steps));
+          passChunks.push(e.program(steps));
           steps.length = 0;
         }
       }
-      chunks.push(e.program(steps));
-      this.passPrograms.push(chunks);
+      passChunks.push(e.program(steps));
+      this.passPrograms.push(passChunks);
     }
 
     // --- heads -------------------------------------------------------------------------------------------
-    const headFastStep = await e.headFast({ s: B.s, wLin: w.headsFastLin, out: B.out, n });
-    const heads = [headFastStep];
+    const fastDim = 3 + this.latentDim;
+    const headFastSteps = useHeadFast
+      ? [await e.headFast({ s: B.s, wLin: w.headsFastLin, out: B.out, n, latentDim: this.latentDim })]
+      : [
+          await e.norm({ type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[0].norm, b: w.heads[0].normB }),
+          await e.linear({ x: B.xn, w: w.heads[0].lin, bias: w.heads[0].linB, y: B.out, rows: n, inC: D, outC: 3, yOff: 0 }),
+          await e.norm({ type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[1].norm, b: w.heads[1].normB }),
+          await e.linear({ x: B.xn, w: w.heads[1].lin, bias: w.heads[1].linB, y: B.out, rows: n, inC: D, outC: this.latentDim, yOff: 3 * n }),
+        ];
+    const heads = [...headFastSteps];
     if (w.heads[2]) {
-      heads.push(await e.linear({ x: B.xn, w: w.heads[2].lin, y: B.out, rows: n, inC: D, outC: this.nTypes, yOff: 35 * n }));
+      if (!useHeadFast) {
+        heads.push(await e.norm({ type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[2].norm, b: w.heads[2].normB }));
+      }
+      heads.push(await e.linear({ x: B.xn, w: w.heads[2].lin, bias: w.heads[2].linB, y: B.out, rows: n, inC: D, outC: this.nTypes, yOff: fastDim * n }));
     }
     this.headProgram = e.program(heads);
-    this.headFastProgram = e.program([headFastStep]);
+    this.headFastProgram = e.program(headFastSteps);
     this.insertionProgram = w.insQ && w.insK
       ? e.program([
           await e.linear({ x: B.s, w: w.insQ, y: B.sT, rows: n, inC: D, outC: D, label: 'ins_q' }),
@@ -541,7 +710,7 @@ export class Rfd4pTrunkGpu {
     this.simStepProgram = e.program([
       await e.map(
         'sim-step',
-        n * 35,
+        n * fastDim,
         [
           { buffer: B.seqF, write: true },
           { buffer: B.out, write: true },
@@ -550,10 +719,12 @@ export class Rfd4pTrunkGpu {
         ],
         `let n = U(0u);
   let stride = U(1u);
+  let latDim = U(2u);
+  let outDim = U(3u);
   let isBb = i < n * 3u;
   let j = select(i - n * 3u, i, isBb);
-  let tok = select(j / 32u, j / 3u, isBb);
-  let c = select(j % 32u, j % 3u, isBb);
+  let tok = select(j / latDim, j / 3u, isBb);
+  let c = select(j % latDim, j % 3u, isBb);
   let em = b3[select(n + tok, tok, isBb)];
   let seqIdx = tok * stride + select(3u, 0u, isBb) + c;
   var x_next = 0.0;
@@ -582,30 +753,49 @@ export class Rfd4pTrunkGpu {
   }
   b0[seqIdx] = x_next;
   b1[i] = x_next;
-  b1[n * ${this.outDim}u + i] = x1;`,
-        [n, seqStride],
+  b1[n * outDim + i] = x1;`,
+        [n, seqStride, this.latentDim, this.outDim],
       ),
     ]);
   }
 
-  /** One token layer with the pair bias [H, n, n] = to_bias(RMS_w(z)), fused without materializing B.zc. */
-  async attentionLayer(i, condBuf, useZInit = false, opts = {}) {
+  /** One token layer with the pair bias `[H, n, n] = to_bias(norm(z))`. */
+  async attentionLayer(i, condBuf, opts = {}) {
     const e = this.engine;
     const nn = this.n * this.n;
     const B = this.buf;
     const L = this.w.layers[i];
-    const zBuf = useZInit ? B.zInit : B.z;
+    const zBuf = opts.useZInit ? B.zInit : B.z;
     if (!L.toBias) {
       return this.blocks.layer(L, B.s, condBuf, i, null, [], opts);
     }
-    if (useZInit) {
+    if (opts.reuseInitBias) {
       return this.blocks.layer(L, B.s, condBuf, i, B.bias, [], opts);
     }
     if (L.usesBias2) {
       return this.blocks.layer(L, B.s, condBuf, i, B.bias2, [], opts);
     }
+    if (this.normType !== 'rms' || L.pairNormB || L.toBiasB) {
+      const biasF16 = Boolean(L.half && e.hasSubgroupMatrix && e.hasF16 && this.n <= 512);
+      const biasSteps = [];
+      for (const [r0, rows] of this.chunks) {
+        biasSteps.push(
+          await e.norm({
+            type: this.normType, x: zBuf, y: B.zc, rows, width: P,
+            w: L.pairNormW, b: L.pairNormB, inF16: this.triF16, outF16: this.triF16, xOff: r0 * P,
+          }),
+          await e.gemm({
+            m: rows, n: H, k: P, a: B.zc, b: L.toBiasRaw, c: B.bias, bias: L.toBiasB,
+            f16: L.half, aF16: this.triF16, cF16: biasF16,
+            A: { off: 0, m: P, k: 1 }, B: { n: P, k: 1 }, C: { off: r0, m: 1, n: nn },
+            label: 'pairToBias-ln',
+          }),
+        );
+      }
+      return this.blocks.layer(L, B.s, condBuf, i, B.bias, biasSteps, opts);
+    }
     const dual = Boolean(L.toBiasDual);
-    const outZc = i === this.nlayers - 1 && opts.hasNextCycle && this.chunks.length === 1
+    const outZc = opts.fuseFinalZc
       ? { wZc: this.w.zCycNormScaled, zc: B.zc, f16: this.triF16 }
       : null;
     const biasSteps = [];
@@ -835,7 +1025,7 @@ export class Rfd4pTrunkGpu {
           // carbons came back at relRMS 0.19 and the latents at 0.69, IDENTICALLY for two
           // equal chunks and for four ragged ones, which is the signature of a code path
           // rather than an accumulation and is what located it.
-          await e.norm({ type: this.normType, x: B.z, y: B.zc, rows, width: P, w: w.zCycNorm, inF16: triF16, outF16: triF16, xOff: r0 * P }),
+          await e.norm({ type: this.normType, x: B.z, y: B.zc, rows, width: P, w: w.zCycNorm, b: w.zCycNormB, inF16: triF16, outF16: triF16, xOff: r0 * P }),
         );
       }
       steps.push(
@@ -935,6 +1125,9 @@ export class Rfd4pTrunkGpu {
     const wantLogits = opts.logits !== false && Boolean(this.w.heads[2]);
     const passes = needPairStatic ? [this.pairStaticProgram, this.initProgram] : [this.initProgram];
     const totalCycles = Math.max(1, nRecycle);
+    if (totalCycles > 1 && !this.spec.heads.recycling) {
+      throw new Error(`rfd4p trunk: nRecycle=${totalCycles} requested but model has no recycling weights`);
+    }
     for (let cycle = 0; cycle < totalCycles; cycle += 1) {
       const hasNext = cycle + 1 < totalCycles;
       passes.push(this.passPrograms[cycle === 0 ? (hasNext ? 3 : 0) : (hasNext ? 2 : 1)]);

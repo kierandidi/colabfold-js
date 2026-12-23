@@ -1297,8 +1297,11 @@ function formatCifAtomName(atomName) {
  * 3-decimal round-half-to-even formatting.
  */
 function formatCifCoord(val) {
-  if (!Number.isFinite(val)) return '0.000';
-  const f = Math.fround(val);
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Invalid mmCIF coordinate: expected finite number, got ${val}`);
+  }
+  const f = Math.fround(n);
   const scaled = f * 1000.0;
   const fl = Math.floor(scaled);
   const diff = scaled - fl;
@@ -1483,13 +1486,25 @@ export function toPdbString(atomsOrResult, options = {}) {
     const resName = String(a.resName || 'UNK').slice(0, 3).padStart(3, ' ');
     const resSeq = String(a.resId ?? 1).slice(-4).padStart(4, ' ');
     const insCode = String(a.insCode || ' ').slice(0, 1);
+    const formatPdbCoord = (val, axis) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) {
+        throw new Error(`Invalid PDB ${axis} coordinate at atom ${i}: expected finite number, got ${val}`);
+      }
+      if (n < -999.999 || n > 9999.999) {
+        throw new Error(
+          `PDB ${axis} coordinate ${n} at atom ${i} exceeds fixed-width PDB range [-999.999, 9999.999]; export to mmCIF instead`,
+        );
+      }
+      return n.toFixed(3).padStart(8, ' ');
+    };
     const formatPdbNum = (val, width, decimals, minVal, maxVal, fallback = 0) => {
       const v = Number.isFinite(val) ? Math.min(maxVal, Math.max(minVal, val)) : fallback;
       return v.toFixed(decimals).padStart(width, ' ');
     };
-    const xStr = formatPdbNum(Number(a.x), 8, 3, -999.999, 9999.999);
-    const yStr = formatPdbNum(Number(a.y), 8, 3, -999.999, 9999.999);
-    const zStr = formatPdbNum(Number(a.z), 8, 3, -999.999, 9999.999);
+    const xStr = formatPdbCoord(a.x, 'x');
+    const yStr = formatPdbCoord(a.y, 'y');
+    const zStr = formatPdbCoord(a.z, 'z');
     const occStr = formatPdbNum(a.occupancy, 6, 2, -99.99, 999.99, 1.0);
     const bStr = formatPdbNum(a.bFactor, 6, 2, -99.99, 999.99, 0.0);
     const elemField = elem.slice(0, 2).padStart(2, ' ');

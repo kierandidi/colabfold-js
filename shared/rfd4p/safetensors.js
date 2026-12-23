@@ -42,14 +42,38 @@ export function parseSafetensors(buffer) {
     }
     const at = base + s;
     const bytes = e - s;
+    if (!Array.isArray(info.shape)) {
+      throw new RangeError(`${name}: missing or malformed shape`);
+    }
+    let elemCount = 1n;
+    for (const dim of info.shape) {
+      if (!Number.isInteger(dim) || dim < 0 || !Number.isSafeInteger(dim)) {
+        throw new RangeError(`${name}: invalid shape dimension ${dim}`);
+      }
+      elemCount *= BigInt(dim);
+    }
+    let dtypeBytes;
+    if (info.dtype === 'I64') {
+      dtypeBytes = 8;
+    } else if (info.dtype === 'F16' || info.dtype === 'BF16') {
+      dtypeBytes = 2;
+    } else {
+      const Ctor = CTORS[info.dtype];
+      if (!Ctor) throw new Error(`${name}: unsupported safetensors dtype ${info.dtype}`);
+      dtypeBytes = Ctor.BYTES_PER_ELEMENT;
+    }
+    const expectedBytes = elemCount * BigInt(dtypeBytes);
+    if (expectedBytes !== BigInt(bytes)) {
+      throw new RangeError(
+        `${name}: shape [${info.shape.join(', ')}] with dtype ${info.dtype} requires ${expectedBytes} bytes, got ${bytes}`,
+      );
+    }
     let data;
     if (info.dtype === 'I64') {
-      if (bytes % 8 !== 0) throw new RangeError(`${name}: byte length ${bytes} not divisible by 8`);
       const src = new DataView(buffer, at, bytes);
       data = new Int32Array(bytes / 8);
       for (let i = 0; i < data.length; i += 1) data[i] = Number(src.getBigInt64(i * 8, true));
     } else if (info.dtype === 'F16' || info.dtype === 'BF16') {
-      if (bytes % 2 !== 0) throw new RangeError(`${name}: byte length ${bytes} not divisible by 2`);
       const src = new DataView(buffer, at, bytes);
       data = new Float32Array(bytes / 2);
       for (let i = 0; i < data.length; i += 1) {
@@ -58,10 +82,6 @@ export function parseSafetensors(buffer) {
       }
     } else {
       const Ctor = CTORS[info.dtype];
-      if (!Ctor) throw new Error(`${name}: unsupported safetensors dtype ${info.dtype}`);
-      if (bytes % Ctor.BYTES_PER_ELEMENT !== 0) {
-        throw new RangeError(`${name}: byte length ${bytes} not divisible by ${Ctor.BYTES_PER_ELEMENT}`);
-      }
       data = at % Ctor.BYTES_PER_ELEMENT === 0
         ? new Ctor(buffer, at, bytes / Ctor.BYTES_PER_ELEMENT)
         : new Ctor(buffer.slice(at, at + bytes));

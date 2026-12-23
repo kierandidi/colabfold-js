@@ -185,6 +185,10 @@ export class Rfd4pGeneratorGpu {
     let targetBackbone = null;
     const resampleTargetBackbone = inverseFoldingMethod === RESAMPLED_FORWARD_MARGINAL;
 
+    const nnCfg = this.cfg.nn;
+    const latentDim = this.trunk.spec.latentDim;
+    const nResidueTypes = this.trunk.spec.nResidueTypes;
+
     if (isPartial) {
       if (partialTDict.bb_ca === undefined) partialTDict.bb_ca = 0.0;
       if (partialTDict.local_latents === undefined) partialTDict.local_latents = 0.0;
@@ -198,6 +202,7 @@ export class Rfd4pGeneratorGpu {
         moleculeIid,
         rng,
         centeringScale,
+        latentDim,
       });
       x = corrupted.xt;
       sched = buildPartialSchedule(partialTDict, nsteps, sampling, {
@@ -225,13 +230,13 @@ export class Rfd4pGeneratorGpu {
         moleculeIid,
         rng,
         centeringScale,
+        latentDim,
       });
     }
 
-    const nnCfg = this.cfg.nn;
     const distCfg = { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max };
     const featCache = {};
-    const simBuf = new Float32Array(16 + n * 35);
+    const simBuf = new Float32Array(16 + n * (3 + latentDim));
     let gpuStepLoop = false;
     let lastLogits = null;
     let lastInsertion = null;
@@ -272,6 +277,7 @@ export class Rfd4pGeneratorGpu {
           noiseAlignChirality: nnCfg.noise_align_chirality,
           cache: featCache,
           rowStride: this.trunk.w.seqLin.stride || 0,
+          latentDim,
         }).data;
         if (s === 0) {
           gpuStepLoop =
@@ -316,7 +322,7 @@ export class Rfd4pGeneratorGpu {
           const r = t === 0 ? 0 : tsrRatio(t, stepCfg.tsr_k, stepCfg.tsr_sigma);
           const stochastic = t !== 0 && !(t > stepCfg.t_lim_ode || t < stepCfg.t_lim_ode_below);
           const std = stochastic ? Math.sqrt(2 * gt * stepCfg.sc_scale_noise * dt) : 0;
-          const len = dm === 'bb_ca' ? n * 3 : n * 32;
+          const len = dm === 'bb_ca' ? n * 3 : n * latentDim;
           simBuf[pOff] = t;
           simBuf[pOff + 1] = dt;
           simBuf[pOff + 2] = gt;
@@ -343,11 +349,11 @@ export class Rfd4pGeneratorGpu {
           if (out.logits) lastLogits = out.logits;
           if (out.insertion) lastInsertion = out.insertion;
         }
-        const convergence = monitor?.observe(s, out.x1.bb_ca, sequenceForDecoder(batch, n, lastLogits)) ?? null;
+        const convergence = monitor?.observe(s, out.x1.bb_ca, sequenceForDecoder(batch, n, lastLogits, nResidueTypes)) ?? null;
         if (opts.onStep) {
           let liveDecoded = null;
           if (wantDecodeStep && (!convergence?.stop || decodeEvery > 0)) {
-            const liveSeq = sequenceForDecoder(batch, n, lastLogits);
+            const liveSeq = sequenceForDecoder(batch, n, lastLogits, nResidueTypes);
             const dec = await this.decoder.decode(batch, { n, caNm: out.x1.bb_ca, z: out.x1.local_latents, seq: liveSeq });
             liveDecoded = formatSampleLocalLatents(batch, { n, caNm: out.x1.bb_ca, decoded: dec });
           }
@@ -371,7 +377,7 @@ export class Rfd4pGeneratorGpu {
       const out = await this.trunk.forward(n, f, depths[s], { insertion: wantInsertion, logits: wantLogits });
       for (let i = 0; i < n; i += 1) {
         if (!emit.bb_ca[i]) out.bb_ca.fill(0, i * 3, i * 3 + 3);
-        if (!emit.local_latents[i]) out.local_latents.fill(0, i * 32, i * 32 + 32);
+        if (!emit.local_latents[i]) out.local_latents.fill(0, i * latentDim, (i + 1) * latentDim);
       }
       if (out.logits) lastLogits = out.logits;
       if (out.insertion) lastInsertion = out.insertion;
@@ -386,7 +392,7 @@ export class Rfd4pGeneratorGpu {
           dt: ts[s + 1] - ts[s],
           gt: sched[dm].gt[s],
           emit: emit[dm],
-          dim: dm === 'bb_ca' ? 3 : 32,
+          dim: dm === 'bb_ca' ? 3 : latentDim,
           step: sched[dm].step,
           rng,
         });
@@ -410,11 +416,11 @@ export class Rfd4pGeneratorGpu {
         x1.bb_ca = Float32Array.from(targetBackbone);
       }
 
-      const convergence = monitor?.observe(s, x1.bb_ca, sequenceForDecoder(batch, n, lastLogits)) ?? null;
+      const convergence = monitor?.observe(s, x1.bb_ca, sequenceForDecoder(batch, n, lastLogits, nResidueTypes)) ?? null;
       if (opts.onStep) {
         let liveDecoded = null;
         if (wantDecodeStep && (!convergence?.stop || decodeEvery > 0)) {
-          const liveSeq = sequenceForDecoder(batch, n, lastLogits);
+          const liveSeq = sequenceForDecoder(batch, n, lastLogits, nResidueTypes);
           const dec = await this.decoder.decode(batch, { n, caNm: x1.bb_ca, z: x1.local_latents, seq: liveSeq });
           liveDecoded = formatSampleLocalLatents(batch, { n, caNm: x1.bb_ca, decoded: dec });
         }
@@ -435,7 +441,7 @@ export class Rfd4pGeneratorGpu {
       if (converged(s, x1, convergence)) break;
     }
 
-    const seq = sequenceForDecoder(batch, n, lastLogits);
+    const seq = sequenceForDecoder(batch, n, lastLogits, nResidueTypes);
     const decoded = await this.decoder.decode(batch, { n, caNm: x.bb_ca, z: x.local_latents, seq });
     const formatted = formatSampleLocalLatents(batch, { n, caNm: x.bb_ca, decoded });
     const inputAtoms = opts.inputAtoms ?? batch.__atoms ?? null;

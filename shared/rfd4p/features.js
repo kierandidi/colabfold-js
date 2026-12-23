@@ -329,9 +329,26 @@ export function defaultRandperm(k) {
 export function trunkSeqFeatures(batch, opts) {
   const { n, xt, feats, weights, prefix = 'nn.init_repr_factory', randperm = defaultRandperm, cache = null, rowStride = 0 } = opts;
   const noiseAlignChirality = opts.noiseAlignChirality ?? true;
+  const latentDim = opts.latentDim ?? (xt?.local_latents && n > 0 ? xt.local_latents.length / n : 32);
+  if (feats.includes('xt_local_latents')) {
+    if (!Number.isInteger(latentDim) || latentDim <= 0) {
+      throw new RangeError(`trunkSeqFeatures: invalid latentDim ${latentDim}`);
+    }
+    if (!xt?.local_latents || xt.local_latents.length !== n * latentDim) {
+      throw new RangeError(
+        `trunkSeqFeatures: xt.local_latents length ${xt?.local_latents?.length ?? 0} does not match expected ${n * latentDim} (${n} * ${latentDim})`,
+      );
+    }
+  }
   const mask = need(batch, 'padding_mask');
 
-  if (cache && cache.seqData && cache.seqN === n && cache.seqStride === (rowStride || cache.seqDim)) {
+  if (
+    cache &&
+    cache.seqData &&
+    cache.seqN === n &&
+    cache.seqStride === (rowStride || cache.seqDim) &&
+    cache.seqLatentDim === latentDim
+  ) {
     const { seqData: data, seqDim: dim, seqStride: stride, caOff, latOff, grpOff, chirOff, crdUniq, crdGroups } = cache;
     const { bb_ca: ca, local_latents: lat } = xt;
     let permMap = null;
@@ -353,9 +370,9 @@ export function trunkSeqFeatures(batch, opts) {
         data[row + caOff + 2] = ca[s + 2];
       }
       if (latOff >= 0) {
-        const s = i * 32;
+        const s = i * latentDim;
         const d0 = row + latOff;
-        for (let k = 0; k < 32; k += 1) data[d0 + k] = lat[s + k];
+        for (let k = 0; k < latentDim; k += 1) data[d0 + k] = lat[s + k];
       }
       if (permMap) {
         const s = i * 37;
@@ -403,7 +420,7 @@ export function trunkSeqFeatures(batch, opts) {
       case 'xt_bb_ca':
         return { dim: 3, fill: (i, d, o) => copy(xt.bb_ca, i * 3, 3, d, o) };
       case 'xt_local_latents':
-        return { dim: 32, fill: (i, d, o) => copy(xt.local_latents, i * 32, 32, d, o) };
+        return { dim: latentDim, fill: (i, d, o) => copy(xt.local_latents, i * latentDim, latentDim, d, o) };
       case 'token_type': {
         const table = emb();
         return { dim: 32, fill: (i, d, o) => embedRow(table, 32, tokenType[i], d, o) };
@@ -579,6 +596,7 @@ export function trunkSeqFeatures(batch, opts) {
     cache.seqDim = res.dim;
     cache.seqStride = rowStride || res.dim;
     cache.seqN = n;
+    cache.seqLatentDim = latentDim;
     cache.caOff = caOff;
     cache.latOff = latOff;
     cache.grpOff = grpOff;

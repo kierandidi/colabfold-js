@@ -100,6 +100,10 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
       ? e.weight(`${m}.qk_norm.bias`, cat(opt(`${m}.q_layer_norm.bias`), opt(`${m}.k_layer_norm.bias`)), false)
       : null,
     pairNormVal: opt(`${m}.pair_norm.weight`),
+    pairNormW: opt(`${m}.pair_norm.weight`) ? vec(`${m}.pair_norm.weight`) : null,
+    pairNormB: ovec(`${m}.pair_norm.bias`),
+    toBiasRaw: opt(`${m}.to_bias.weight`) ? mat(`${m}.to_bias.weight`) : null,
+    toBiasB: ovec(`${m}.to_bias.bias`),
     toBias: opt(`${m}.to_bias.weight`)
       ? e.weight(
           `${m}.to_bias.weight`,

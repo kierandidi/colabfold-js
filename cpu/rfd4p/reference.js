@@ -1000,6 +1000,11 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
   let targetBackbone = null;
   const resampleTargetBackbone = inverseFoldingMethod === RESAMPLED_FORWARD_MARGINAL;
 
+  const nnCfg = cfg.nn;
+  const trunkSpec = resolveTrunkSpec(nnCfg, weights);
+  const latentDim = trunkSpec.latentDim;
+  const nResidueTypes = trunkSpec.nResidueTypes;
+
   if (isPartial) {
     if (partialTDict.bb_ca === undefined) partialTDict.bb_ca = 0.0;
     if (partialTDict.local_latents === undefined) partialTDict.local_latents = 0.0;
@@ -1032,6 +1037,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       moleculeIid,
       rng,
       centeringScale,
+      latentDim,
     });
     x = corrupted.xt;
     sched = buildPartialSchedule(partialTDict, nsteps, sampling, {
@@ -1059,10 +1065,10 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       moleculeIid,
       rng,
       centeringScale,
+      latentDim,
     });
   }
 
-  const nnCfg = cfg.nn;
   const distCfg = { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max };
   const featCache = {};
   // A backend that adds the Cα distance bins itself (`pairDistsOnGpu`, the WebGL2 one, as Rfd4pGeneratorGpu does) is
@@ -1100,6 +1106,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         weights,
         randperm: (len) => rng.randperm(len, s),
         noiseAlignChirality: nnCfg.noise_align_chirality,
+        latentDim,
       }).data,
       cond0: trunkCondFeatures(batch, {
         n, t: tt, recycleRemaining: null, feats: nnCfg.feats_cond_seq, weights,
@@ -1127,7 +1134,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
     });
     for (let i = 0; i < n; i += 1) {
       if (!emit.bb_ca[i]) out.bb_ca.fill(0, i * 3, i * 3 + 3);
-      if (!emit.local_latents[i]) out.local_latents.fill(0, i * 32, i * 32 + 32);
+      if (!emit.local_latents[i]) out.local_latents.fill(0, i * latentDim, (i + 1) * latentDim);
     }
     lastLogits = out.logits;
     if (out.insertion) lastInsertion = out.insertion;
@@ -1142,7 +1149,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         dt: ts[s + 1] - ts[s],
         gt: sched[dm].gt[s],
         emit: emit[dm],
-        dim: dm === 'bb_ca' ? 3 : 32,
+        dim: dm === 'bb_ca' ? 3 : latentDim,
         step: sched[dm].step,
         rng,
       });
@@ -1166,12 +1173,12 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       x1.bb_ca = Float32Array.from(targetBackbone);
     }
 
-    const convergence = monitor?.observe(s, x1.bb_ca, sequenceForDecoder(batch, n, lastLogits)) ?? null;
+    const convergence = monitor?.observe(s, x1.bb_ca, sequenceForDecoder(batch, n, lastLogits, nResidueTypes)) ?? null;
     if (opts.onStep) {
       let liveDecoded = null;
       // Not on the step the run stops at (the design itself is decoded below).
       if (wantDecodeStep && (!convergence?.stop || decodeEvery > 0)) {
-        const liveSeq = sequenceForDecoder(batch, n, lastLogits);
+        const liveSeq = sequenceForDecoder(batch, n, lastLogits, nResidueTypes);
         const dec = await decodeLatents(batch, {
           n, caNm: x1.bb_ca, z: x1.local_latents, seq: liveSeq, weights, cfg: cfg.autoencoder_config.nn_ae.decoder,
         });
@@ -1198,7 +1205,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
     }
   }
 
-  const seq = sequenceForDecoder(batch, n, lastLogits);
+  const seq = sequenceForDecoder(batch, n, lastLogits, nResidueTypes);
   const decoded = await decodeLatents(batch, {
     n, caNm: x.bb_ca, z: x.local_latents, seq, weights, cfg: cfg.autoencoder_config.nn_ae.decoder,
   });

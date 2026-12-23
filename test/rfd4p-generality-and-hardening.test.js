@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
 import { resolveAutoencoderSpec, resolveRfd4pModelSpec, resolveTrunkSpec, toCpuNormType, toGpuNormType } from '../shared/rfd4p/model-spec.js';
-import { noiseSchedule, scheduleTsrSafe, tsrRatio } from '../shared/rfd4p/flow.js';
+import { noiseSchedule, sampleInitialNoise, scheduleTsrSafe, seededRng, simulationStep, tsrRatio } from '../shared/rfd4p/flow.js';
+import { corruptBatch } from '../shared/rfd4p/partial.js';
 import { fetchSafetensors, fetchShardedWeights, parseSafetensors } from '../shared/rfd4p/safetensors.js';
 import { trunkSeqFeatures } from '../shared/rfd4p/features.js';
 import { parseConditionSpecYaml } from '../shared/rfd4p/pipeline/spec.js';
@@ -15,7 +16,10 @@ import { parseCifBlock } from '../shared/rfd4p/pipeline/cif.js';
 import { toCifString, toPdbString } from '../shared/rfd4p/output.js';
 import { forwardTrunkCpu, pairReprUpdate, triangleMultiplicativeUpdate } from '../cpu/rfd4p/reference.js';
 import { encodeLatentsCpu, encoderSeqFeatures } from '../cpu/rfd4p/encoder.js';
-import { decodeLatentsCpu } from '../cpu/rfd4p/decoder.js';
+import { decodeLatentsCpu, sequenceForDecoder } from '../cpu/rfd4p/decoder.js';
+import { Rfd4pEngine } from '../webgpu/rfd4p/engine.js';
+import { Rfd4pTrunkGpu } from '../webgpu/rfd4p/trunk.js';
+import { Rfd4pModelGL } from '../webgl/rfd4p/model.js';
 
 function t(shape, fill = 0.05) {
   const len = shape.reduce((a, b) => a * b, 1);
@@ -222,16 +226,621 @@ test('hardening regressions: flow, safetensors, features, yaml/cif, output, enco
   assert.deepEqual(parseCifBlock('data_first\n_entry.id FIRST\ndata_second\n_entry.id SECOND\n').entry.id, ['FIRST']);
   assert.ok(parseCifBlock('data_t\n_entry.id T\n;unclosed\n_atom_site.id 1\n').atom_site);
 
-  const atoms = [
-    { atomName: 'CA', resName: 'ALA', chainId: 'A1', resId: 10000, insCode: '', element: 'C', x: -12345.678, y: 2, z: 3, bFactor: 0, occupancy: 1 },
-    { atomName: 'CA', resName: 'GLY', chainId: 'A2', resId: 1, insCode: '', element: 'C', x: NaN, y: 0, z: 0, bFactor: 0, occupancy: 1 },
+  const validAtoms = [
+    { atomName: 'CA', resName: 'ALA', chainId: 'A1', resId: 10000, insCode: '', element: 'C', x: -123.456, y: 2, z: 3, bFactor: 0, occupancy: 1 },
+    { atomName: 'CA', resName: 'GLY', chainId: 'A2', resId: 1, insCode: '', element: 'C', x: 9999.999, y: -999.999, z: 0, bFactor: 0, occupancy: 1 },
   ];
-  const pdb = toPdbString(atoms);
-  assert.ok(!pdb.includes('NaN') && !toCifString(atoms).includes('NaN'));
+  const pdb = toPdbString(validAtoms);
   for (const line of pdb.split('\n').filter((l) => l.startsWith('ATOM'))) assert.ok(line.length <= 80);
+
+  const largeAtoms = [
+    { atomName: 'CA', resName: 'ALA', chainId: 'A', resId: 1, insCode: '', element: 'C', x: -12345.678, y: 123456.789, z: 3, bFactor: 0, occupancy: 1 },
+  ];
+  assert.throws(() => toPdbString(largeAtoms), /exceeds fixed-width PDB range.*mmCIF/i);
+  assert.throws(
+    () => toPdbString([{ ...largeAtoms[0], x: 10000.0, y: 0 }]),
+    /exceeds fixed-width PDB range.*mmCIF/i,
+  );
+  const largeCif = toCifString(largeAtoms);
+  assert.ok(largeCif.includes('-12345.678') && largeCif.includes('123456.789'));
+
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    const badAtoms = [{ ...validAtoms[0], x: bad }];
+    assert.throws(() => toPdbString(badAtoms), /Invalid PDB.*finite/);
+    assert.throws(() => toCifString(badAtoms), /Invalid mmCIF.*finite/);
+  }
 });
 
-test('WebGPU, WebGL, and exporter hardening invariants', () => {
+function makeMockGpuDevice({ subgroups = true, f16 = false } = {}) {
+  const shaders = new Map();
+  const buffers = [];
+  const bindGroups = [];
+  const written = new Map();
+  const features = new Set();
+  if (subgroups) features.add('subgroups');
+  if (f16) features.add('shader-f16');
+  const device = {
+    features,
+    adapterInfo: subgroups ? { subgroupMinSize: 32, subgroupMaxSize: 32 } : {},
+    limits: {
+      maxStorageBufferBindingSize: 2 * 1024 * 1024 * 1024,
+      minStorageBufferOffsetAlignment: 256,
+    },
+    shaders,
+    buffers,
+    bindGroups,
+    written,
+    createBuffer(desc) {
+      const buf = {
+        ...desc,
+        _bytes: new Uint8Array(desc.size),
+        destroy() {},
+        async mapAsync() {},
+        getMappedRange(offset = 0, size = desc.size - offset) {
+          return buf._bytes.buffer.slice(offset, offset + size);
+        },
+        unmap() {},
+      };
+      buffers.push(buf);
+      return buf;
+    },
+    createShaderModule({ label, code }) {
+      shaders.set(label, code);
+      return { label, code };
+    },
+    async createComputePipelineAsync({ label, compute }) {
+      return {
+        label,
+        shader: compute.module,
+        getBindGroupLayout() { return {}; },
+      };
+    },
+    createBindGroup(desc) {
+      const bg = { ...desc };
+      bindGroups.push(bg);
+      return bg;
+    },
+    createCommandEncoder() {
+      return {
+        beginComputePass() {
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            dispatchWorkgroups() {},
+            end() {},
+          };
+        },
+        copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+          dst._bytes.set(src._bytes.subarray(srcOff, srcOff + size), dstOff);
+        },
+        finish() { return {}; },
+      };
+    },
+    queue: {
+      writeBuffer(buf, offset, data, dataOffset = 0, size = undefined) {
+        const src = data instanceof ArrayBuffer
+          ? new Uint8Array(data, dataOffset, size ?? (data.byteLength - dataOffset))
+          : new Uint8Array(data.buffer, data.byteOffset + dataOffset, size ?? (data.byteLength - dataOffset));
+        buf._bytes.set(src, offset);
+        written.set(buf, new Uint8Array(buf._bytes));
+      },
+      submit() {},
+      async onSubmittedWorkDone() {},
+    },
+  };
+  return device;
+}
+
+function makeFullTrunkWeights({
+  nlayers = 2,
+  latentDim = 6,
+  nTypes = 21,
+  hasPairUpdate = [true, false],
+  hasPairToSingle = null,
+  withSeqHead = true,
+  withRecycling = true,
+  withBiases = false,
+  condIn = 64,
+  seqIn = 40,
+  pairIn = 40,
+  pairCondIn = 16,
+} = {}) {
+  const D = 768; const P = 384; const C = 256; const H = 12; const TRI = 256;
+  const zero = (shape) => ({ data: new Float32Array(shape.reduce((a, b) => a * b, 1)), shape });
+  const ones = (shape) => {
+    const data = new Float32Array(shape.reduce((a, b) => a * b, 1));
+    data.fill(0.01);
+    return { data, shape };
+  };
+  const w = {
+    'nn.cond_factory.linear_out.weight': zero([C, condIn]),
+    'nn.init_repr_factory.linear_out.weight': zero([D, seqIn]),
+    'nn.pair_repr_builder.init_repr_factory.linear_out.weight': zero([P, pairIn]),
+    'nn.pair_repr_builder.init_repr_factory.ln_out.weight': ones([P]),
+    'nn.pair_repr_builder.cond_factory.linear_out.weight': zero([C, pairCondIn]),
+    'nn.pair_repr_builder.cond_factory.ln_out.weight': ones([C]),
+    'nn.pair_repr_builder.adaln.norm_cond.weight': ones([C]),
+    'nn.pair_repr_builder.adaln.to_gamma.0.weight': zero([P, C]),
+    'nn.pair_repr_builder.adaln.to_gamma.0.bias': zero([P]),
+    'nn.pair_repr_builder.adaln.to_beta.weight': zero([P, C]),
+    'nn.ca_linear.0.weight': ones([D]),
+    'nn.ca_linear.1.weight': zero([3, D]),
+    'nn.local_latents_linear.0.weight': ones([D]),
+    'nn.local_latents_linear.1.weight': zero([latentDim, D]),
+  };
+  if (withBiases) {
+    w['nn.pair_repr_builder.init_repr_factory.ln_out.bias'] = ones([P]);
+    w['nn.pair_repr_builder.cond_factory.ln_out.bias'] = ones([C]);
+    w['nn.pair_repr_builder.adaln.norm_cond.bias'] = ones([C]);
+    w['nn.pair_repr_builder.adaln.to_beta.bias'] = ones([P]);
+    w['nn.ca_linear.0.bias'] = ones([D]);
+    w['nn.ca_linear.1.bias'] = ones([3]);
+    w['nn.local_latents_linear.0.bias'] = ones([D]);
+    w['nn.local_latents_linear.1.bias'] = ones([latentDim]);
+  }
+  if (withSeqHead) {
+    w['nn.sequence_readout.0.weight'] = ones([D]);
+    w['nn.sequence_readout.1.weight'] = zero([nTypes, D]);
+    if (withBiases) {
+      w['nn.sequence_readout.0.bias'] = ones([D]);
+      w['nn.sequence_readout.1.bias'] = ones([nTypes]);
+    }
+  }
+  if (withRecycling) {
+    w['nn.s_cycle_norm.weight'] = ones([D]);
+    w['nn.s_cycle_proj.weight'] = zero([D, D]);
+    w['nn.z_cycle_norm.weight'] = ones([P]);
+    w['nn.z_cycle_proj.weight'] = zero([P, P]);
+    if (withBiases) {
+      w['nn.s_cycle_norm.bias'] = ones([D]);
+      w['nn.z_cycle_norm.bias'] = ones([P]);
+    }
+  }
+  for (const k of [1, 2]) {
+    w[`nn.transition_c_${k}.swish_linear.0.weight`] = zero([4 * C, C]);
+    w[`nn.transition_c_${k}.linear_out.weight`] = zero([C, 2 * C]);
+  }
+  for (let i = 0; i < nlayers; i += 1) {
+    const p = `nn.transformer_layers.${i}`;
+    for (const q of ['mhba.adaln', 'transition.adaln']) {
+      w[`${p}.${q}.norm_cond.weight`] = ones([C]);
+      w[`${p}.${q}.to_gamma.0.weight`] = zero([D, C]);
+      w[`${p}.${q}.to_gamma.0.bias`] = zero([D]);
+      w[`${p}.${q}.to_beta.weight`] = zero([D, C]);
+      if (withBiases) {
+        w[`${p}.${q}.norm_cond.bias`] = ones([C]);
+        w[`${p}.${q}.to_beta.bias`] = ones([D]);
+      }
+    }
+    w[`${p}.mhba.mha.node_norm.weight`] = ones([D]);
+    w[`${p}.mhba.mha.to_qkv.weight`] = zero([3 * D, D]);
+    w[`${p}.mhba.mha.to_g.weight`] = zero([D, D]);
+    w[`${p}.mhba.mha.q_layer_norm.weight`] = ones([D]);
+    w[`${p}.mhba.mha.k_layer_norm.weight`] = ones([D]);
+    w[`${p}.mhba.mha.to_out_node.weight`] = zero([D, D]);
+    w[`${p}.mhba.scale_output.to_adaln_zero_gamma.0.weight`] = zero([D, C]);
+    w[`${p}.mhba.scale_output.to_adaln_zero_gamma.0.bias`] = zero([D]);
+    w[`${p}.transition.scale_output.to_adaln_zero_gamma.0.weight`] = zero([D, C]);
+    w[`${p}.transition.scale_output.to_adaln_zero_gamma.0.bias`] = zero([D]);
+    w[`${p}.transition.transition.swish_linear.0.weight`] = zero([8 * D, D]);
+    w[`${p}.transition.transition.linear_out.weight`] = zero([D, 4 * D]);
+    const hasP2S = hasPairToSingle ? hasPairToSingle[i] : true;
+    if (hasP2S) {
+      w[`${p}.mhba.mha.pair_norm.weight`] = ones([P]);
+      w[`${p}.mhba.mha.to_bias.weight`] = zero([H, P]);
+      if (withBiases) {
+        w[`${p}.mhba.mha.pair_norm.bias`] = ones([P]);
+        w[`${p}.mhba.mha.to_bias.bias`] = ones([H]);
+      }
+    }
+    if (hasPairUpdate[i]) {
+      const q = `nn.pair_update_layers.${i}`;
+      w[`${q}.layer_norm_in.weight`] = ones([D]);
+      w[`${q}.layer_norm_in.bias`] = zero([D]);
+      w[`${q}.linear_x.weight`] = zero([2 * P, D]);
+      for (const d of ['tri_mult_out', 'tri_mult_in']) {
+        w[`${q}.${d}.layer_norm_in.weight`] = ones([P]);
+        w[`${q}.${d}.layer_norm_out.weight`] = ones([TRI]);
+        for (const s of ['a_p', 'a_g', 'b_p', 'b_g']) w[`${q}.${d}.linear_${s}.weight`] = zero([TRI, P]);
+        w[`${q}.${d}.linear_z.weight`] = zero([P, TRI]);
+        w[`${q}.${d}.linear_g.weight`] = zero([P, P]);
+      }
+      w[`${q}.transition_out.layer_norm.weight`] = ones([P]);
+      w[`${q}.transition_out.layer_norm.bias`] = zero([P]);
+      w[`${q}.transition_out.linear_1.weight`] = zero([2 * P, P]);
+      w[`${q}.transition_out.linear_1.bias`] = zero([2 * P]);
+      w[`${q}.transition_out.linear_2.weight`] = zero([P, 2 * P]);
+      w[`${q}.transition_out.linear_2.bias`] = zero([P]);
+    }
+  }
+  return w;
+}
+
+function makeMockGLContext() {
+  const calls = [];
+  const mkTensor = (size, half = false, data = null) => ({
+    size,
+    half,
+    data: data ? Float32Array.from(data) : new Float32Array(size),
+    freed: false,
+    free() { this.freed = true; },
+  });
+  return {
+    calls,
+    upload(data, opts = {}) {
+      calls.push({ op: 'upload', size: data.length, opts });
+      return mkTensor(data.length, opts.half ?? false, data);
+    },
+    tensor(size, half = false) {
+      return mkTensor(size, half);
+    },
+    kernel(name, glsl, out, opts = {}) {
+      calls.push({ op: 'kernel', name, glsl, out, inputs: opts.inputs ?? {}, ints: opts.ints ?? {}, floats: opts.floats ?? {} });
+      return out;
+    },
+    elementwise(name, expr, size, opts = {}) {
+      const out = mkTensor(size, opts.half ?? false);
+      calls.push({ op: 'elementwise', name, expr, size, pre: opts.pre ?? '', out, inputs: opts.inputs ?? {}, ints: opts.ints ?? {}, floats: opts.floats ?? {} });
+      return out;
+    },
+    read(t) { return Float32Array.from(t.data); },
+    async readAsync(t) { return Float32Array.from(t.data); },
+    async idle() {},
+    destroy() {},
+  };
+}
+
+test('Finding 1 & 2: non-32 latentDim, non-147 nResidueTypes, and optional sequenceReadout across shared, CPU, and WebGPU', async () => {
+  const n = 3; const lat = 6; const nTypes = 21;
+  const cfg = { nn: { latent_z_dim: lat, n_residue_types: nTypes } };
+  const emit = { bb_ca: new Uint8Array([1, 1, 1]), local_latents: new Uint8Array([1, 1, 1]) };
+  const rng = seededRng(42);
+  const xt0 = sampleInitialNoise({
+    n, emit, coordCondMask: new Uint8Array(n), moleculeIid: new Int32Array([0, 0, 0]), rng, latentDim: lat,
+  });
+  assert.equal(xt0.bb_ca.length, n * 3);
+  assert.equal(xt0.local_latents.length, n * lat);
+  const steppedLl = simulationStep({
+    x: xt0.local_latents, v: new Float32Array(n * lat).fill(0.1), t: 0.2, dt: 0.1, gt: 0.0,
+    emit: emit.local_latents, dim: lat, step: { sampling_mode: 'vf', sc_scale_noise: 0 }, rng,
+  });
+  assert.equal(steppedLl.length, n * lat);
+
+  const corrupted = corruptBatch({
+    n,
+    x1: { bb_ca: new Float32Array(n * 3), local_latents: new Float32Array(n * lat).fill(1.25) },
+    partialTDict: { bb_ca: 0.4, local_latents: 0.4 },
+    emit,
+    coordCondMask: new Uint8Array(n),
+    moleculeIid: new Int32Array([0, 0, 0]),
+    rng,
+    latentDim: lat,
+  });
+  assert.equal(corrupted.x0.local_latents.length, n * lat);
+  assert.equal(corrupted.xt.local_latents.length, n * lat);
+
+  const batch = {
+    padding_mask: new Uint8Array([1, 1, 1]),
+    token_type: new Int32Array([0, 0, 0]),
+    condition_sequence_1_residue: new Int32Array([0, 0, 2]),
+    is_in_context_conditioning: new Uint8Array([0, 0, 0]),
+    supports_local_latent: new Uint8Array([1, 1, 1]),
+    atom37_mask: new Uint8Array(n * 37).fill(1),
+  };
+  const feat = trunkSeqFeatures(batch, { n, xt: xt0, feats: ['xt_bb_ca', 'xt_local_latents'], weights: {}, latentDim: lat });
+  assert.equal(feat.dim, 3 + lat);
+  assert.throws(
+    () => trunkSeqFeatures(batch, { n, xt: { bb_ca: new Float32Array(n * 3), local_latents: new Float32Array(n * 32) }, feats: ['xt_bb_ca', 'xt_local_latents'], weights: {}, latentDim: lat }),
+    /expected/,
+  );
+
+  // Absent optional sequenceReadout (`seqLogits == null`) must not dereference null.
+  const seqNoHead = sequenceForDecoder(batch, n, null, nTypes);
+  assert.deepEqual(Array.from(seqNoHead), [0, 0, 2]);
+  const logits21 = new Float32Array(n * nTypes);
+  logits21[0 * nTypes + 19] = 5;
+  logits21[1 * nTypes + 4] = 5;
+  logits21[2 * nTypes + 11] = 5;
+  const seqWithHead = sequenceForDecoder(batch, n, logits21, nTypes);
+  assert.deepEqual(Array.from(seqWithHead), [19, 4, 2]);
+
+  // WebGPU trunk parameterized latentDim = 6 and latentDim = 40 (> 32 tiling).
+  for (const testLat of [6, 40]) {
+    const dev = makeMockGpuDevice({ subgroups: true, f16: false });
+    const w = makeFullTrunkWeights({ nlayers: 2, latentDim: testLat, nTypes, hasPairUpdate: [true, false] });
+    const trunk = new Rfd4pTrunkGpu(dev, w, {
+      token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 2, tri_mult_c: 256,
+      latent_z_dim: testLat, n_residue_types: nTypes,
+    });
+    const dims = { seq: 40, cond: 64, pair: 40, pairCond: 16 };
+    await trunk.record(n, dims, true);
+    const headStep = trunk.headFastProgram.steps[0];
+    assert.equal(headStep.label, 'headFast');
+    const headWgsl = headStep.pipeline.shader.code;
+    assert.match(headWgsl, new RegExp(`for \\(var c0 = 0u; c0 < ${testLat}u; c0 \\+= 32u\\)`));
+    assert.match(headWgsl, new RegExp(`\\(rBase \\+ 0u\\) \\* ${testLat}u \\+ col`));
+    assert.match(headWgsl, /var<workgroup> outTile: array<f32, 512>;/);
+
+    const simStep = trunk.simStepProgram.steps[0];
+    const simWgsl = simStep.pipeline.shader.code;
+    assert.match(simWgsl, /let latDim = U\(2u\);/);
+    assert.match(simWgsl, /let outDim = U\(3u\);/);
+    assert.doesNotMatch(simWgsl, /\b32u\b/);
+    const simU = new Uint32Array(dev.written.get(simStep.bindGroup.entries[0].resource.buffer).buffer);
+    assert.equal(simU[0], n * (3 + testLat));
+    assert.equal(simU[4], n);
+    assert.equal(simU[6], testLat);
+    assert.equal(simU[7], 3 + testLat + nTypes);
+
+    assert.equal(trunk.buf.out.floats, n * (3 + testLat + nTypes + 3 + testLat));
+    const res = await trunk.forward(n, {
+      seq: new Float32Array(n * 40),
+      cond0: new Float32Array(n * 64),
+      cond1: new Float32Array(n * 64),
+      pair: new Float32Array(n * n * 40),
+      pairCond: new Float32Array(16),
+    }, 1, { simBuf: new Float32Array(16 + n * (3 + testLat)) });
+    assert.equal(res.bb_ca.length, n * 3);
+    assert.equal(res.local_latents.length, n * testLat);
+    assert.equal(res.logits.length, n * nTypes);
+    assert.equal(res.x1.local_latents.length, n * testLat);
+  }
+});
+
+test('Finding 3 & 4: WebGPU exact layernorm paths and generalized pair-update schedules (activeZIsInit & fuseFinalZc)', async () => {
+  // Finding 3: layernorm with biases must bypass all RMS-only fused kernels.
+  const devLn = makeMockGpuDevice({ subgroups: true, f16: false });
+  const wLn = makeFullTrunkWeights({ nlayers: 2, latentDim: 6, nTypes: 21, hasPairUpdate: [false, false], withBiases: true });
+  const trunkLn = new Rfd4pTrunkGpu(devLn, wLn, {
+    token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 2, tri_mult_c: 256,
+    latent_z_dim: 6, n_residue_types: 21, norm_type: 'layernorm', update_pair_repr: false,
+  });
+  await trunkLn.record(4, { seq: 40, cond: 64, pair: 40, pairCond: 16 }, true);
+  assert.ok(trunkLn.initProgram.steps.some((s) => s.label.startsWith('zInitBinAdd')));
+  assert.ok(!trunkLn.initProgram.steps.some((s) => s.label === 'pairToBias'));
+  const firstPassLn = trunkLn.passPrograms[3].flatMap((p) => p.steps);
+  assert.ok(firstPassLn.some((s) => s.label === 'add-s-cyc-bias'));
+  assert.ok(firstPassLn.some((s) => s.label.startsWith('add-z-cyc-bias')));
+  assert.ok(firstPassLn.some((s) => s.label === 'pairToBias-ln'));
+  assert.ok(!firstPassLn.some((s) => s.label === 'pairToBias'));
+  assert.ok(!trunkLn.headFastProgram.steps.some((s) => s.label === 'headFast'));
+  assert.ok(trunkLn.headFastProgram.steps.filter((s) => s.label.startsWith('ln ')).length >= 2);
+
+  // Finding 4A: no pair update at layer 0, pair update at layer 1 (`[false, true, false]`).
+  // Layer 1 must read B.zInit (not uninitialized B.z); layer 2 must read B.z (updated by layer 1).
+  const dev4a = makeMockGpuDevice({ subgroups: true, f16: false });
+  const w4a = makeFullTrunkWeights({ nlayers: 3, latentDim: 6, nTypes: 21, hasPairUpdate: [false, true, false] });
+  const trunk4a = new Rfd4pTrunkGpu(dev4a, w4a, {
+    token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 3, tri_mult_c: 256,
+    latent_z_dim: 6, n_residue_types: 21, update_pair_repr: true,
+  });
+  await trunk4a.record(4, { seq: 40, cond: 64, pair: 40, pairCond: 16 }, true);
+  const p2bSteps4a = trunk4a.passPrograms[0].flatMap((p) => p.steps).filter((s) => s.label === 'pairToBias');
+  assert.equal(p2bSteps4a.length, 2); // layer 0 reused initProgram bias; layer 1 & layer 2 run pairToBias
+  assert.equal(p2bSteps4a[0].bindGroup.entries[1].resource.buffer, trunk4a.buf.zInit);
+  assert.equal(p2bSteps4a[1].bindGroup.entries[1].resource.buffer, trunk4a.buf.z);
+
+  // Finding 4B: pair update on final layer (`[false, true]`) with recycling must NOT fuse stale zc before pair update,
+  // and must compute B.zc from updated B.z after the final pair update.
+  const dev4b = makeMockGpuDevice({ subgroups: true, f16: false });
+  const w4b = makeFullTrunkWeights({ nlayers: 2, latentDim: 6, nTypes: 21, hasPairUpdate: [false, true] });
+  const trunk4b = new Rfd4pTrunkGpu(dev4b, w4b, {
+    token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 2, tri_mult_c: 256,
+    latent_z_dim: 6, n_residue_types: 21, update_pair_repr: true,
+  });
+  await trunk4b.record(4, { seq: 40, cond: 64, pair: 40, pairCond: 16 }, true);
+  const cycle0Next4b = trunk4b.passPrograms[3].flatMap((p) => p.steps);
+  const lastNormZc4b = cycle0Next4b.filter((s) => s.label.startsWith('rms ') && s.bindGroup.entries[2]?.resource.buffer === trunk4b.buf.zc);
+  assert.equal(lastNormZc4b.length, 1);
+  assert.equal(lastNormZc4b[0].bindGroup.entries[1].resource.buffer, trunk4b.buf.z);
+
+  // Finding 4C: final layer uses `bias2` (dual bias from layer 1) with recycling -> must explicitly compute B.zc.
+  const dev4c = makeMockGpuDevice({ subgroups: true, f16: false });
+  const w4c = makeFullTrunkWeights({ nlayers: 3, latentDim: 6, nTypes: 21, hasPairUpdate: [true, false, false] });
+  const trunk4c = new Rfd4pTrunkGpu(dev4c, w4c, {
+    token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 3, tri_mult_c: 256,
+    latent_z_dim: 6, n_residue_types: 21, update_pair_repr: true,
+  });
+  assert.equal(trunk4c.w.layers[2].usesBias2, true);
+  await trunk4c.record(4, { seq: 40, cond: 64, pair: 40, pairCond: 16 }, true);
+  const cycle0Next4c = trunk4c.passPrograms[3].flatMap((p) => p.steps);
+  const lastNormZc4c = cycle0Next4c.filter((s) => s.label.startsWith('rms ') && s.bindGroup.entries[2]?.resource.buffer === trunk4c.buf.zc);
+  assert.equal(lastNormZc4c.length, 1);
+  assert.equal(lastNormZc4c[0].bindGroup.entries[1].resource.buffer, trunk4c.buf.z);
+
+  // Finding 4D: no pair updates at all (`[false, false]`) with recycling -> B.zc must read B.zInit, never uninitialized B.z.
+  const dev4d = makeMockGpuDevice({ subgroups: true, f16: false });
+  const w4d = makeFullTrunkWeights({ nlayers: 2, latentDim: 6, nTypes: 21, hasPairUpdate: [false, false] });
+  const trunk4d = new Rfd4pTrunkGpu(dev4d, w4d, {
+    token_dim: 768, pair_repr_dim: 384, dim_cond: 256, nheads: 12, nlayers: 2, tri_mult_c: 256,
+    latent_z_dim: 6, n_residue_types: 21, update_pair_repr: false,
+  });
+  await trunk4d.record(4, { seq: 40, cond: 64, pair: 40, pairCond: 16 }, true);
+  const cycle0Next4d = trunk4d.passPrograms[3].flatMap((p) => p.steps);
+  const p2bFinal4d = cycle0Next4d.filter((s) => s.label === 'pairToBias');
+  assert.equal(p2bFinal4d.length, 1);
+  assert.equal(p2bFinal4d[0].bindGroup.entries[1].resource.buffer, trunk4d.buf.zInit);
+  assert.ok(p2bFinal4d[0].pipeline.label.includes('-zc'), 'final layer fuses zc directly from active B.zInit');
+});
+
+test('Finding 3, 5, 8: WebGL layernorm fallback, non-4-multiple _pairWrite, AE pairFeats + _pairToSingle, P=0 skip, contiguous _pairBias', async () => {
+  const n = 2; const D = 8; const C = 4; const H = 2; const TRI = 4; const lat = 6; const nTypes = 20;
+
+  // Finding 8A: P === 0 trunk with zero pair weights must succeed without touching nn.pair_repr_builder.*.
+  {
+    const ctx = makeMockGLContext();
+    const w0 = {
+      'nn.cond_factory.linear_out.weight': t([C, 4]),
+      'nn.init_repr_factory.linear_out.weight': t([D, 4]),
+      'nn.ca_linear.0.weight': t([D], 0.1), 'nn.ca_linear.1.weight': t([3, D]),
+      'nn.local_latents_linear.0.weight': t([D], 0.1), 'nn.local_latents_linear.1.weight': t([lat, D]),
+    };
+    addCondTransitions(w0, 'nn', C);
+    addTokenLayer(w0, 'nn.transformer_layers.0', { D, C, P: 0, H });
+    const gl = new Rfd4pModelGL(w0, { ctx });
+    const out = await gl.forwardTrunk(
+      n,
+      { cond0: t([n, 4]).data, seq: t([n, 4]).data },
+      new Uint8Array([1, 1]),
+      { token_dim: D, pair_repr_dim: 0, dim_cond: C, nheads: H, nlayers: 1, latent_z_dim: lat, n_residue_types: nTypes },
+      1,
+    );
+    assert.equal(out.bb_ca.length, n * 3);
+    assert.equal(out.local_latents.length, n * lat);
+    assert.equal(out.logits, null);
+    assert.ok(!ctx.calls.some((c) => c.name?.startsWith('pairbias')));
+  }
+
+  // Finding 8B & 3: contiguous _pairBias batching skips layers without to_bias, and layernorm bypasses RMS-only _pairBias.
+  for (const normType of ['rmsnorm', 'layernorm']) {
+    const P = 8;
+    const ctx = makeMockGLContext();
+    const w = {
+      'nn.cond_factory.linear_out.weight': t([C, 4]),
+      'nn.init_repr_factory.linear_out.weight': t([D, 4]),
+      'nn.pair_repr_builder.init_repr_factory.linear_out.weight': t([P, 4]),
+      'nn.pair_repr_builder.init_repr_factory.ln_out.weight': t([P], 0.1),
+      'nn.pair_repr_builder.cond_factory.linear_out.weight': t([C, 2]),
+      'nn.pair_repr_builder.cond_factory.ln_out.weight': t([C], 0.1),
+      'nn.pair_repr_builder.adaln.norm_cond.weight': t([C], 0.1),
+      'nn.pair_repr_builder.adaln.to_gamma.0.weight': t([P, C]),
+      'nn.pair_repr_builder.adaln.to_gamma.0.bias': t([P], 0.01),
+      'nn.pair_repr_builder.adaln.to_beta.weight': t([P, C]),
+      'nn.ca_linear.0.weight': t([D], 0.1), 'nn.ca_linear.1.weight': t([3, D]),
+      'nn.local_latents_linear.0.weight': t([D], 0.1), 'nn.local_latents_linear.1.weight': t([lat, D]),
+    };
+    addCondTransitions(w, 'nn', C);
+    // Layers 0, 2, 3 have pair bias; layer 1 does NOT.
+    addTokenLayer(w, 'nn.transformer_layers.0', { D, C, P, H });
+    addTokenLayer(w, 'nn.transformer_layers.1', { D, C, P: 0, H });
+    addTokenLayer(w, 'nn.transformer_layers.2', { D, C, P, H });
+    addTokenLayer(w, 'nn.transformer_layers.3', { D, C, P, H });
+    if (normType === 'layernorm') {
+      w['nn.transformer_layers.0.mhba.mha.pair_norm.bias'] = t([P], 0.02);
+      w['nn.transformer_layers.0.mhba.mha.to_bias.bias'] = t([H], 0.02);
+    }
+    const gl = new Rfd4pModelGL(w, { ctx });
+    const pbBatches = [];
+    const origPB = gl._pairBias.bind(gl);
+    gl._pairBias = (z, rows, pDim, hDim, layers, pref) => {
+      pbBatches.push([...layers]);
+      return origPB(z, rows, pDim, hDim, layers, pref);
+    };
+    await gl.forwardTrunk(
+      n,
+      { cond0: t([n, 4]).data, seq: t([n, 4]).data, pair: t([n * n, 4]).data, pairCond: t([2]).data },
+      new Uint8Array([1, 1]),
+      { token_dim: D, pair_repr_dim: P, dim_cond: C, pair_cond_factory_dim: C, nheads: H, nlayers: 4, latent_z_dim: lat, norm_type: normType, update_pair_repr: false },
+      1,
+    );
+    if (normType === 'rmsnorm') {
+      assert.deepEqual(pbBatches, [[0], [2, 3]]);
+    } else {
+      assert.deepEqual(pbBatches, []);
+      assert.ok(ctx.calls.some((c) => c.name === 'normstats-ln-v' || c.name === 'normstats1-ln'));
+    }
+  }
+
+  // Finding 5A: _pairWrite with P % 4 !== 0 (P = 6) uses scalar pairwrite1 instead of vec4 pairwrite4.
+  {
+    const ctx = makeMockGLContext();
+    const gl = new Rfd4pModelGL({}, { ctx });
+    const z = ctx.tensor(n * n * 6);
+    const pij = ctx.tensor(n * 2 * 6);
+    const pm = ctx.tensor(n * n);
+    gl._pairWrite({ n, P: 6, z, pij, pm, pairWrite: 'sum' });
+    assert.ok(ctx.calls.some((c) => c.op === 'elementwise' && c.name === 'pairwrite1-sum'));
+    assert.ok(!ctx.calls.some((c) => c.name === 'pairwrite4-sum'));
+  }
+
+  // Finding 5B: WebGL AE encode/decode accepts pairFeats, projects or uploads them, runs _pairToSingle, and rejects bad length.
+  {
+    const P = 6; // non-multiple of 4 as well!
+    const batch = {
+      padding_mask: new Uint8Array([1, 1]), is_in_context_conditioning: new Uint8Array([0, 0]),
+      supports_local_latent: new Uint8Array([1, 1]), token_type: new Int32Array([0, 0]),
+      atom37_mask: new Uint8Array(n * 37).fill(1), coords_nm: t([n * 37 * 3]).data,
+    };
+    const dw = {
+      'autoencoder.decoder.init_repr_factory.linear_out.weight': t([D, 3 + lat]),
+      'autoencoder.decoder.init_pair_repr_factory.linear_out.weight': t([P, 5]),
+      'autoencoder.decoder.pair_to_single.0.norm.weight': t([P], 0.1),
+      'autoencoder.decoder.pair_to_single.0.linear.weight': t([D, P]),
+      'autoencoder.decoder.logit_linear.0.weight': t([D], 0.1), 'autoencoder.decoder.logit_linear.1.weight': t([nTypes, D]),
+      'autoencoder.decoder.struct_linear.0.weight': t([D], 0.1), 'autoencoder.decoder.struct_linear.1.weight': t([111, D]),
+      'autoencoder.decoder.atom_presence_linear.0.weight': t([D], 0.1), 'autoencoder.decoder.atom_presence_linear.1.weight': t([37, D]),
+    };
+    addCondTransitions(dw, 'autoencoder.decoder', C);
+    addTokenLayer(dw, 'autoencoder.decoder.transformer_layers.0', { D, C, P, H });
+    addPairUpdate(dw, 'autoencoder.decoder.pair_update_layers.0', { D, P, TRI });
+    const ctx = makeMockGLContext();
+    const gl = new Rfd4pModelGL(dw, { ctx });
+    const cfg = { token_dim: D, dim_cond: C, nheads: H, nlayers: 1, latent_z_dim: lat, n_residue_types: nTypes, pair_repr_dim: P, tri_mult_c: TRI, feats_seq: ['ca_coors_nm', 'z_latent_seq'] };
+    const dec = await gl.decode(batch, {
+      n, caNm: new Float32Array(n * 3), z: new Float32Array(n * lat), seq: new Int32Array([0, 0]), cfg,
+      pairFeats: t([n * n * 5]).data,
+    });
+    assert.equal(dec.residueType.length, n);
+    assert.ok(ctx.calls.some((c) => c.name === 'pair2single-pool'));
+    assert.ok(ctx.calls.some((c) => c.name === 'pair2single-add'));
+    assert.ok(ctx.calls.some((c) => c.name === 'pairwrite1-hadamard'));
+
+    // Without init_pair_repr_factory weight, mismatched pairFeats length must throw loudly.
+    delete dw['autoencoder.decoder.init_pair_repr_factory.linear_out.weight'];
+    const gl2 = new Rfd4pModelGL(dw, { ctx: makeMockGLContext() });
+    await assert.rejects(
+      () => gl2.decode(batch, {
+        n, caNm: new Float32Array(n * 3), z: new Float32Array(n * lat), seq: new Int32Array([0, 0]), cfg,
+        pairFeats: new Float32Array(7),
+      }),
+      /pairFeats length 7 does not match/,
+    );
+  }
+});
+
+test('Finding 9: WebGPU gemmSource with noSubgroups and inNorm=ln emits zero subgroup builtins', async () => {
+  const dev = makeMockGpuDevice({ subgroups: false, f16: false });
+  const eng = new Rfd4pEngine(dev);
+  assert.equal(eng.noSubgroups, true);
+  eng.gemmVariant = { ...eng.gemmVariant, direct: false };
+  const a = eng.buffer('a', 64 * 64);
+  const b = eng.weight('b', new Float32Array(128 * 64), false);
+  const c = eng.buffer('c', 64 * 128);
+  const bias = eng.weight('bias', new Float32Array(2 * 128), false);
+  const step = await eng.gemm({
+    m: 64, n: 128, k: 64, a, b, c, bias, inNorm: 'ln', noSmall: true,
+    A: { m: 64, k: 1 }, B: { n: 64, k: 1 }, C: { m: 128, n: 1 },
+  });
+  const code = step.pipeline.shader.code;
+  assert.match(code, /var<workgroup> lnRed: array<vec4<f32>, 128>;/);
+  assert.doesNotMatch(code, /enable subgroups;/);
+  assert.doesNotMatch(code, /\bsubgroup\w*/);
+});
+
+test('Finding 10: parseSafetensors validates shape byte-size agreement and rejects invalid shapes', () => {
+  const mkSt = (headerObj, payloadBytes) => {
+    const hdr = new TextEncoder().encode(JSON.stringify(headerObj));
+    const buf = new ArrayBuffer(8 + hdr.byteLength + payloadBytes);
+    new DataView(buf).setBigUint64(0, BigInt(hdr.byteLength), true);
+    new Uint8Array(buf, 8, hdr.byteLength).set(hdr);
+    return buf;
+  };
+  // Mismatched byte lengths (too short and too long).
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: [4], data_offsets: [0, 8] } }, 32)), /requires 16 bytes, got 8/);
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: [4], data_offsets: [0, 32] } }, 32)), /requires 16 bytes, got 32/);
+  // Negative, non-integer, non-array, and huge shapes.
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: [-2, 2], data_offsets: [0, 16] } }, 16)), /invalid shape/);
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: [1.5], data_offsets: [0, 4] } }, 16)), /invalid shape/);
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: 'bad', data_offsets: [0, 4] } }, 16)), /missing or malformed shape/);
+  assert.throws(() => parseSafetensors(mkSt({ x: { dtype: 'F32', shape: [1e12, 1e12], data_offsets: [0, 4] } }, 16)), /requires .* bytes, got 4/);
+  // Valid 0-D scalar and zero-sized tensor.
+  const okScalar = parseSafetensors(mkSt({ s: { dtype: 'F32', shape: [], data_offsets: [0, 4] } }, 4));
+  assert.equal(okScalar.tensors.s.data.length, 1);
+  const okEmpty = parseSafetensors(mkSt({ e: { dtype: 'F32', shape: [0, 4], data_offsets: [0, 0] } }, 0));
+  assert.equal(okEmpty.tensors.e.data.length, 0);
+});
+
+test('WebGPU, WebGL, and exporter hardening invariants (including Finding 6)', () => {
   const trunkSrc = fs.readFileSync('webgpu/rfd4p/trunk.js', 'utf8');
   assert.match(trunkSrc.slice(trunkSrc.indexOf('simStepProgram'), trunkSrc.indexOf('simStepProgram') + 2000), /if\s*\(t\s*>\s*0\.0\)/);
   const engineSrc = fs.readFileSync('webgpu/rfd4p/engine.js', 'utf8');
@@ -241,15 +850,53 @@ test('WebGPU, WebGL, and exporter hardening invariants', () => {
   assert.match(fs.readFileSync('webgl/rfd4p/model.js', 'utf8'), /`to-zplanes-\$\{P\}`/);
 
   const pyRes = JSON.parse(execFileSync('python3', ['-c', `
-import json, numpy as np, tools.export_rfd4p_model as m
+import json, struct, tempfile, pathlib, numpy as np, tools.export_rfd4p_model as m
 qs, ss = m.quantise_int8(np.full((1, 64), 1e-6, dtype=np.float32))
 qz, sz = m.quantise_int8(np.zeros((1, 64), dtype=np.float32))
+ql, sl = m.quantise_int8(np.full((1, 64), 8e6, dtype=np.float32))
+def write_st(path, tensors):
+  hdr = {}
+  chunks = []
+  off = 0
+  for k, arr in tensors.items():
+    raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+    hdr[k] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+    chunks.append(raw)
+    off += len(raw)
+  hb = json.dumps(hdr).encode("utf-8")
+  path.write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(chunks))
+def raises_ve(fn, needle=None):
+  try:
+    fn()
+    return False
+  except ValueError as err:
+    return (needle is None) or (needle in str(err))
+with tempfile.TemporaryDirectory() as td:
+  tdp = pathlib.Path(td)
+  nan_st = tdp / "nan.safetensors"
+  write_st(nan_st, {"nn.bad.weight": np.array([np.nan], dtype=np.float32)})
+  big_st = tdp / "big.safetensors"
+  write_st(big_st, {"nn.transformer_layers.0.mhba.mha.to_qkv.weight": np.full((64, 64), 1e7, dtype=np.float32)})
+  nan_bundle = raises_ve(lambda: m.export_bundle(nan_st, None, tdp / "out_nan", fmt="f16"), "nn.bad.weight")
+  big_bundle = raises_ve(lambda: m.export_bundle(big_st, None, tdp / "out_big", fmt="int8"), "to_qkv.weight")
 print(json.dumps({
   "ae_dec_pair": bool(m.QUANTIZE_LAYER_RE.search("autoencoder.decoder.pair_update_layers.0.tri_mult_out.linear_a_p.weight")),
   "ae_enc_p2s": bool(m.QUANTIZE_LAYER_RE.search("autoencoder.encoder.pair_to_single.0.linear.weight")),
   "init_pair": bool(m.QUANTIZE_LAYER_RE.search("autoencoder.encoder.init_pair_repr_factory.linear_out.weight")),
   "small_nonzero": bool(float(ss[0]) > 0 and int(qs[0]) > 0),
   "zero_exact": bool(float(sz[0]) == 0.0 and int(qz[0]) == 0),
+  "valid_large": bool(np.isfinite(float(sl[0])) and float(sl[0]) <= 65504.0 and int(ql[0]) == 127),
+  "reject_nan": raises_ve(lambda: m.quantise_int8(np.array([[np.nan] * 64], dtype=np.float32))),
+  "reject_inf": raises_ve(lambda: m.quantise_int8(np.array([[np.inf] * 64], dtype=np.float32))),
+  "reject_neg_inf": raises_ve(lambda: m.quantise_int8(np.array([[-np.inf] * 64], dtype=np.float32))),
+  "reject_overflow": raises_ve(lambda: m.quantise_int8(np.full((1, 64), 1e7, dtype=np.float32))),
+  "reject_bundle_nan": nan_bundle,
+  "reject_bundle_overflow": big_bundle,
 }))`], { encoding: 'utf8' }));
-  assert.deepEqual(pyRes, { ae_dec_pair: true, ae_enc_p2s: true, init_pair: false, small_nonzero: true, zero_exact: true });
+  assert.deepEqual(pyRes, {
+    ae_dec_pair: true, ae_enc_p2s: true, init_pair: false,
+    small_nonzero: true, zero_exact: true, valid_large: true,
+    reject_nan: true, reject_inf: true, reject_neg_inf: true, reject_overflow: true,
+    reject_bundle_nan: true, reject_bundle_overflow: true,
+  });
 });

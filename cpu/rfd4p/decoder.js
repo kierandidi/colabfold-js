@@ -67,6 +67,7 @@ export function aeMasks(batch, n) {
  */
 export function sequenceForDecoder(batch, n, seqLogits, nTypes = 147) {
   const seq = Int32Array.from(data(batch, COND.SEQ));
+  if (!seqLogits) return seq;
   const tokenType = data(batch, 'token_type');
   const { emit } = aeMasks(batch, n);
   for (let i = 0; i < n; i += 1) {
@@ -75,7 +76,8 @@ export function sequenceForDecoder(batch, n, seqLogits, nTypes = 147) {
     let best = 0;
     let bestV = -Infinity;
     for (let r = 0; r < nTypes; r += 1) {
-      const v = allowed[r] ? seqLogits[i * nTypes + r] : -3.4028234663852886e38;
+      const isAllowed = allowed ? r < allowed.length && allowed[r] : true;
+      const v = isAllowed ? seqLogits[i * nTypes + r] : -3.4028234663852886e38;
       if (v > bestV) {
         bestV = v;
         best = r;
@@ -167,8 +169,9 @@ export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg, pairFea
  * cond_residue_type), `[n, 214]`, before `linear_out`.
  */
 export function decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg }) {
-  const nTypes = cfg.n_residue_types ?? 147;
-  const latentDim = cfg.latent_z_dim ?? 32;
+  const spec = resolveAutoencoderSpec('decoder', cfg, weights);
+  const nTypes = cfg.n_residue_types ?? spec.nResidueTypes;
+  const latentDim = cfg.latent_z_dim ?? (z && n > 0 ? z.length / n : spec.latentDim);
   const ttDim = cfg.token_type_emb_dim ?? 32;
   const tokenType = data(batch, 'token_type');
   const dims = { ca_coors_nm: 3, z_latent_seq: latentDim, token_type: ttDim, cond_residue_type: nTypes };

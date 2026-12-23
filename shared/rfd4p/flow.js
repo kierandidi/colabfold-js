@@ -173,8 +173,9 @@ export function flowEmitMasks(m, n) {
  * @param {ArrayLike<number>} o.moleculeIid
  * @param {{randn: (k: number) => ArrayLike<number>}} o.rng
  * @param {number} [o.centeringScale]
+ * @param {number} [o.latentDim=32]
  */
-export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, centeringScale = 0.2 }) {
+export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, centeringScale = 0.2, latentDim = 32 }) {
   const bb = Float32Array.from(rng.randn(n * 3));
   let cnt = 0;
   const mean = [0, 0, 0];
@@ -201,8 +202,8 @@ export function sampleInitialNoise({ n, emit, coordCondMask, moleculeIid, rng, c
       for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] + f32(centeringScale * off[k]));
     }
   }
-  const ll = Float32Array.from(rng.randn(n * 32));
-  for (let i = 0; i < n; i += 1) if (!emit.local_latents[i]) ll.fill(0, i * 32, i * 32 + 32);
+  const ll = Float32Array.from(rng.randn(n * latentDim));
+  for (let i = 0; i < n; i += 1) if (!emit.local_latents[i]) ll.fill(0, i * latentDim, (i + 1) * latentDim);
   return { bb_ca: bb, local_latents: ll };
 }
 

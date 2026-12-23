@@ -299,6 +299,7 @@ export function sampleNoisedTargetBackbone({
  * @param {ArrayLike<number>} o.moleculeIid
  * @param {{randn: (k: number) => ArrayLike<number>}} o.rng
  * @param {number} [o.centeringScale]
+ * @param {number} [o.latentDim]
  * @returns {{x0: {bb_ca: Float32Array, local_latents: Float32Array}, x1: {bb_ca: Float32Array, local_latents: Float32Array}, xt: {bb_ca: Float32Array, local_latents: Float32Array}, t: {bb_ca: number, local_latents: number}}}
  */
 export function corruptBatch({
@@ -310,22 +311,27 @@ export function corruptBatch({
   moleculeIid,
   rng,
   centeringScale = 0.2,
+  latentDim = null,
 }) {
   const tBb = f32(partialTDict.bb_ca ?? 0.0);
   const tLl = f32(partialTDict.local_latents ?? 0.0);
+  const latDim = latentDim ?? (x1?.local_latents && n > 0 ? x1.local_latents.length / n : 32);
+  if (!Number.isInteger(latDim) || latDim <= 0) {
+    throw new RangeError(`corruptBatch: invalid latentDim ${latDim}`);
+  }
 
   const x1Bb = Float32Array.from(x1.bb_ca);
   const x1Ll = Float32Array.from(x1.local_latents);
   for (let i = 0; i < n; i += 1) {
     if (!emit.bb_ca[i]) x1Bb.fill(0, i * 3, i * 3 + 3);
-    if (!emit.local_latents[i]) x1Ll.fill(0, i * 32, i * 32 + 32);
+    if (!emit.local_latents[i]) x1Ll.fill(0, i * latDim, (i + 1) * latDim);
   }
 
   // 1. sample_noise(training=True) for bb_ca and local_latents
   const x0Bb = zeroComBbNoise(n, emit.bb_ca, rng);
-  const x0Ll = Float32Array.from(rng.randn(n * 32));
+  const x0Ll = Float32Array.from(rng.randn(n * latDim));
   for (let i = 0; i < n; i += 1) {
-    if (!emit.local_latents[i]) x0Ll.fill(0, i * 32, i * 32 + 32);
+    if (!emit.local_latents[i]) x0Ll.fill(0, i * latDim, (i + 1) * latDim);
   }
 
   // 2. interpolate for bb_ca (applies x_0 stochastic offset) and local_latents
@@ -339,12 +345,12 @@ export function corruptBatch({
     }
   }
 
-  const xtLl = new Float32Array(n * 32);
+  const xtLl = new Float32Array(n * latDim);
   const oneMinusTLl = f32(1 - tLl);
   for (let i = 0; i < n; i += 1) {
     if (!emit.local_latents[i]) continue;
-    for (let k = 0; k < 32; k += 1) {
-      xtLl[i * 32 + k] = f32(f32(oneMinusTLl * x0Ll[i * 32 + k]) + f32(tLl * x1Ll[i * 32 + k]));
+    for (let k = 0; k < latDim; k += 1) {
+      xtLl[i * latDim + k] = f32(f32(oneMinusTLl * x0Ll[i * latDim + k]) + f32(tLl * x1Ll[i * latDim + k]));
     }
   }
 

@@ -32,22 +32,22 @@ export function fold2(groups) {
  * padded to 17 and 33 vec4s per k-row to eliminate shared-memory bank conflicts.
  * `half` B: float16 packed along k (sBk = 1, even offsets); `b16`: B panel staged as vec4<f16>.
  */
-function gemmSource(half, b16 = false, pair = null, gate = false, aF16 = false, cF16 = false, gF16 = false, fullK = false, vecEpilogue = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, inLn = false, variant = null, vecA = false, vecB = false) {
+function gemmSource(half, b16 = false, pair = null, gate = false, aF16 = false, cF16 = false, gF16 = false, fullK = false, vecEpilogue = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, inLn = false, variant = null, vecA = false, vecB = false, noSubgroups = false) {
   const rows = [0, 1, 2, 3];
   const EA = aF16 ? 'f16' : 'f32';
   const EB = b16 ? 'f16' : 'f32';
   // Elementwise B shares A's type, as in `gemmSubmatSource`; packed (`half`) B is read as words.
   const EBelem = aF16 ? 'f16' : 'f32';
   const isBase = Boolean(variant?.baseline);
-  const useShufTa2 = Boolean(!isBase && (variant?.shufTa2 ?? true) && vecA);
+  const useShufTa2 = Boolean(!isBase && !noSubgroups && (variant?.shufTa2 ?? true) && vecA);
   const useShufTa = useShufTa2;
-  const useVecB = Boolean(!isBase && (variant?.vecB ?? true) && vecB && half);
+  const useVecB = Boolean(!isBase && !noSubgroups && (variant?.vecB ?? true) && vecB && half);
   const usePrefA = Boolean(!isBase && (variant?.prefAll ?? true) && useShufTa && useVecB && b16);
   const usePrefB = Boolean(!isBase && (variant?.prefAll ?? true) && useVecB && b16);
   const EC = (vecEpilogue || pair?.cVec4) ? ((pair?.cF16 ?? cF16) ? 'vec2<u32>' : 'vec4<f32>') : ((pair?.cF16 ?? cF16) ? 'f16' : 'f32');
   const EG = vecEpilogue ? (gF16 ? 'vec2<u32>' : 'vec4<f32>') : (gF16 ? 'f16' : 'f32');
   const useF16 = b16 || aF16 || cF16 || gF16 || Boolean(pair?.cF16);
-  const useSubgroups = inLn || useShufTa || useVecB;
+  const useSubgroups = (inLn && !noSubgroups) || useShufTa || useVecB;
   return `${useF16 ? 'enable f16;\n' : ''}${useSubgroups ? 'enable subgroups;\n' : ''}
 struct P { m: u32, n: u32, k: u32, b1: u32,
   offA: u32, sA0: u32, sA1: u32, sAm: u32, sAk: u32,
@@ -72,6 +72,7 @@ fn bRow(v: u32) -> u32 { ${pair.bRow ?? 'return v;'} }
 ${pair.body}` : 'fn bRow(v: u32) -> u32 { return v; }'}
 var<workgroup> ta: array<vec4<${EB}>, ${16 * 17}>;
 var<workgroup> tb: array<vec4<${EB}>, ${16 * 33}>;
+${inLn && noSubgroups ? 'var<workgroup> lnRed: array<vec4<f32>, 128>;' : ''}
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let tilesN = (p.n + 127u) / 128u;
@@ -273,7 +274,32 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     }` : ''}
     workgroupBarrier();
   }
-  ${inLn ? `sumA += subgroupShuffleXor(sumA, 1u);
+  ${inLn ? (noSubgroups ? `if (tx >= 8u) { lnRed[tm4 * 8u + (tx - 8u)] = sumA; }
+  workgroupBarrier();
+  if (tx < 8u) { lnRed[tm4 * 8u + tx] = sumA + lnRed[tm4 * 8u + tx]; }
+  workgroupBarrier();
+  if (tx < 4u) { lnRed[tm4 * 8u + tx] += lnRed[tm4 * 8u + tx + 4u]; }
+  workgroupBarrier();
+  if (tx < 2u) { lnRed[tm4 * 8u + tx] += lnRed[tm4 * 8u + tx + 2u]; }
+  workgroupBarrier();
+  if (tx == 0u) { lnRed[tm4 * 8u] += lnRed[tm4 * 8u + 1u]; }
+  workgroupBarrier();
+  sumA = lnRed[tm4 * 8u];
+  workgroupBarrier();
+  if (tx >= 8u) { lnRed[tm4 * 8u + (tx - 8u)] = sqSumA; }
+  workgroupBarrier();
+  if (tx < 8u) { lnRed[tm4 * 8u + tx] = sqSumA + lnRed[tm4 * 8u + tx]; }
+  workgroupBarrier();
+  if (tx < 4u) { lnRed[tm4 * 8u + tx] += lnRed[tm4 * 8u + tx + 4u]; }
+  workgroupBarrier();
+  if (tx < 2u) { lnRed[tm4 * 8u + tx] += lnRed[tm4 * 8u + tx + 2u]; }
+  workgroupBarrier();
+  if (tx == 0u) { lnRed[tm4 * 8u] += lnRed[tm4 * 8u + 1u]; }
+  workgroupBarrier();
+  sqSumA = lnRed[tm4 * 8u];
+  let invK = 1.0 / f32(p.k);
+  let mean4 = sumA * invK;
+  let invStd4 = inverseSqrt(max(sqSumA * invK - mean4 * mean4, vec4<f32>(0.0)) + vec4<f32>(1e-5));` : `sumA += subgroupShuffleXor(sumA, 1u);
   sumA += subgroupShuffleXor(sumA, 2u);
   sumA += subgroupShuffleXor(sumA, 4u);
   sumA += subgroupShuffleXor(sumA, 8u);
@@ -283,7 +309,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   sqSumA += subgroupShuffleXor(sqSumA, 8u);
   let invK = 1.0 / f32(p.k);
   let mean4 = sumA * invK;
-  let invStd4 = inverseSqrt(max(sqSumA * invK - mean4 * mean4, vec4<f32>(0.0)) + vec4<f32>(1e-5));` : ''}
+  let invStd4 = inverseSqrt(max(sqSumA * invK - mean4 * mean4, vec4<f32>(0.0)) + vec4<f32>(1e-5));`) : ''}
   ${pair?.epilogueBody ? `${pair.epilogueBody}\n  return;` : pair ? `if (!inBatch) { return; }
   ${rows.map((i) => `{
     let m = m0 + tm + ${i}u;
@@ -2365,13 +2391,64 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 /**
- * Fused Trunk readout heads (`ca_linear` `[n, 3]` + `local_latents_linear` `[n, 32]`):
- * 4 subgroups (128 threads) process 4 rows/subgroup (16 rows/workgroup), computing the shared RMSNorm inverse std once,
- * applying `w_ca_norm` and `w_ll_norm` in registers, dotting with the `3 + 32 = 35` rows of `wLin` via `subgroupAdd(vec4<f32>)`,
- * and writing `out[0 .. 3*n]` and `out[3*n .. 35*n]` in a single dispatch.
+ * Add CA distance-bin weights from `wLnBins` onto `zStatic` (width = 384) without fusing RMSNorm,
+ * so LayerNorm and bias-bearing pair_repr_builder paths can run exact `norm` steps afterwards.
  */
-function headFastSource(half) {
+function zInitBinAddSource(zF16 = false) {
+  const zt = zF16 ? 'vec2<u32>' : 'vec4<f32>';
+  return `${zF16 ? 'enable f16;\n' : ''}enable subgroups;
+struct P { rows: u32, r0: u32, n: u32, seqStride: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> zStatic: array<${zt}>;
+@group(0) @binding(2) var<storage, read> wLnBins: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> seqF: array<f32>;
+@group(0) @binding(4) var<storage, read_write> zOut: array<${zt}>;
+${zF16 ? `fn unpack4(u: vec2<u32>) -> vec4<f32> {
+  let lo = unpack2x16float(u.x);
+  let hi = unpack2x16float(u.y);
+  return vec4<f32>(lo.x, lo.y, hi.x, hi.y);
+}
+fn pack4f16(v: vec4<f32>) -> vec2<u32> {
+  return vec2<u32>(bitcast<u32>(vec2<f16>(v.xy)), bitcast<u32>(vec2<f16>(v.zw)));
+}` : ''}
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let flat = wid.x + wid.y * 65535u;
+  let sg = li / 32u;
+  let lane = li % 32u;
+  let row = flat * 4u + sg;
+  let live = row < p.rows;
+  let rIdx = p.r0 + min(row, p.rows - 1u);
+  let ri = (rIdx / p.n) * p.seqStride;
+  let rj = (rIdx % p.n) * p.seqStride;
+  let dx = seqF[ri] - seqF[rj];
+  let dy = seqF[ri + 1u] - seqF[rj + 1u];
+  let dz = seqF[ri + 2u] - seqF[rj + 2u];
+  let dist = sqrt(dx * dx + dy * dy + dz * dz);
+  let lim = 0.1 + (2.9 * f32(lane)) / 28.0;
+  let bin = r32MaxU(select(0u, lane + 1u, lane < 29u && lim < dist));
+  if (!live) { return; }
+  let binOff = (1u + bin) * 96u + lane;
+  let zb = rIdx * 96u + lane;
+  ${[0, 32, 64].map((o) => `{
+    let v = ${zF16 ? `unpack4(zStatic[zb + ${o}u])` : `zStatic[zb + ${o}u]`} + wLnBins[binOff + ${o}u];
+    zOut[zb + ${o}u] = ${zF16 ? 'pack4f16(v)' : 'v'};
+  }`).join('\n  ')}
+}`;
+}
+
+/**
+ * Fused Trunk readout heads (`ca_linear` `[n, 3]` + `local_latents_linear` `[n, latentDim]`):
+ * 4 subgroups (128 threads) process 4 rows/subgroup (16 rows/workgroup), computing the shared RMSNorm inverse std once,
+ * applying `w_ca_norm` and `w_ll_norm` in registers, dotting with the `3 + latentDim` rows of `wLin` via `r32Add4`,
+ * and writing `out[0 .. 3*n]` and `out[3*n .. (3+latentDim)*n]` in a single dispatch.
+ */
+function headFastSource(half, latentDim = 32) {
+  if (!Number.isInteger(latentDim) || latentDim < 1) {
+    throw new Error(`headFastSource: invalid latentDim ${latentDim}`);
+  }
   const mIdx = [0, 1, 2, 3, 4, 5];
+  const multiTile = latentDim > 32;
   return `enable subgroups;
 struct P { n: u32, eps768: f32, pad0: u32, pad1: u32 };
 @group(0) @binding(0) var<uniform> p: P;
@@ -2411,27 +2488,33 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
       if (rBase + 3u < p.n) { out[(rBase + 3u) * 3u + c] = sum4.w; }
     }
   }
-  for (var c = 0u; c < 32u; c += 1u) {
-    let wb = (3u + c) * 192u + lane;
-    ${mIdx.map((m) => `let b_${m} = ${half ? `unpack4(wLin[wb + ${m * 32}u])` : `wLin[wb + ${m * 32}u]`};`).join('\n    ')}
-    let d4 = vec4<f32>(
-      ${[0, 1, 2, 3].map((k) => mIdx.map((m) => `dot(s${m}_${k}, b_${m})`).join(' + ')).join(',\n      ')}
-    );
-    let sum4 = r32Add4(d4);
-    if (lane == 0u) {
-      let tb = sg * 128u + c;
-      outTile[tb] = sum4.x;
-      outTile[tb + 32u] = sum4.y;
-      outTile[tb + 64u] = sum4.z;
-      outTile[tb + 96u] = sum4.w;
-    }
-  }
-  workgroupBarrier();
-  if (!live) { return; }
   let llBase = 3u * p.n;
-  ${[0, 1, 2, 3].map((k) => `if (rBase + ${k}u < p.n) {
-    out[llBase + (rBase + ${k}u) * 32u + lane] = outTile[(sg * 4u + ${k}u) * 32u + lane];
-  }`).join('\n  ')}
+  for (var c0 = 0u; c0 < ${latentDim}u; c0 += 32u) {
+    let cEnd = min(c0 + 32u, ${latentDim}u);
+    for (var c = c0; c < cEnd; c += 1u) {
+      let wb = (3u + c) * 192u + lane;
+      ${mIdx.map((m) => `let b_${m} = ${half ? `unpack4(wLin[wb + ${m * 32}u])` : `wLin[wb + ${m * 32}u]`};`).join('\n      ')}
+      let d4 = vec4<f32>(
+        ${[0, 1, 2, 3].map((k) => mIdx.map((m) => `dot(s${m}_${k}, b_${m})`).join(' + ')).join(',\n        ')}
+      );
+      let sum4 = r32Add4(d4);
+      if (lane == 0u) {
+        let tb = sg * 128u + (c - c0);
+        outTile[tb] = sum4.x;
+        outTile[tb + 32u] = sum4.y;
+        outTile[tb + 64u] = sum4.z;
+        outTile[tb + 96u] = sum4.w;
+      }
+    }
+    workgroupBarrier();
+    let col = c0 + lane;
+    if (live && col < ${latentDim}u) {
+      ${[0, 1, 2, 3].map((k) => `if (rBase + ${k}u < p.n) {
+        out[llBase + (rBase + ${k}u) * ${latentDim}u + col] = outTile[(sg * 4u + ${k}u) * 32u + lane];
+      }`).join('\n      ')}
+    }
+    ${multiTile ? 'workgroupBarrier();' : ''}
+  }
 }`;
 }
 
@@ -2998,10 +3081,10 @@ export class Rfd4pEngine {
       return this.step(dKey, dSrc, dGroups, bufs, u, spec.label ?? `gemm ${m}x${n}x${k}${B0 * B1 > 1 ? `[${B0 * B1}]` : ''}`);
     }
     const vKey = !submat && !small && this.gemmVariant ? `-v${JSON.stringify(this.gemmVariant)}` : '';
-    const key = `${small ? 'gemm-s' : 'gemm'}${submat ? `-sm${this.submat8 ? '8' : ''}${half ? '-h' : '-f'}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${vecIO ? '-v' : (vecB ? '-vb' : '')}${vecEpilogue ? '-ve' : ''}${inLn ? '-ln' : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}` : `${wordB ? '-h' : ''}${b16 ? '-b16' : ''}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${fullK ? '-fk' : ''}${vecAStock ? '-va' : ''}${vecBStock ? '-vb' : ''}${vecEpilogue ? '-ve' : ''}${inLn ? '-ln' : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}${vKey}`}${spec.pair ? `-p-${spec.pair.key}` : ''}${hasGate ? `-g${gF16 ? '16' : ''}` : ''}`;
+    const key = `${small ? 'gemm-s' : 'gemm'}${submat ? `-sm${this.submat8 ? '8' : ''}${half ? '-h' : '-f'}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${vecIO ? '-v' : (vecB ? '-vb' : '')}${vecEpilogue ? '-ve' : ''}${inLn ? '-ln' : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}` : `${wordB ? '-h' : ''}${b16 ? '-b16' : ''}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${fullK ? '-fk' : ''}${vecAStock ? '-va' : ''}${vecBStock ? '-vb' : ''}${vecEpilogue ? '-ve' : ''}${inLn ? `-ln${this.noSubgroups ? '-nsg' : ''}` : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}${vKey}`}${spec.pair ? `-p-${spec.pair.key}` : ''}${hasGate ? `-g${gF16 ? '16' : ''}` : ''}`;
     let src = submat
       ? gemmSubmatSource(spec.pair ?? null, hasGate, half, small ? 32 : 64, vecIO, aF16, gF16, cF16, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, vecIO || vecB, vecEpilogue, inLn, this.submat8)
-      : (small ? gemmSmallSource(wordB, b16, hasGate, aF16, cF16, gF16) : gemmSource(wordB, b16, spec.pair ?? null, hasGate, aF16, cF16, gF16, fullK, vecEpilogue, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, inLn, this.gemmVariant, vecAStock, vecBStock));
+      : (small ? gemmSmallSource(wordB, b16, hasGate, aF16, cF16, gF16) : gemmSource(wordB, b16, spec.pair ?? null, hasGate, aF16, cF16, gF16, fullK, vecEpilogue, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, inLn, this.gemmVariant, vecAStock, vecBStock, this.noSubgroups));
     // The call's K compiled in rather than read from the uniform block: 1.014-1.016x a stock trunk pass at n = 100 / 208,
     // bit-identical (bench-kernels, 3 interleaved rounds, M2). `constAll` (every size and stride) was no steadier; a
     // variant `{constK: false}` measures without it.
@@ -3646,17 +3729,36 @@ fn pairOut(m: u32, n0: u32, tn0: u32, r0: vec4<f32>, r1: vec4<f32>) {
   }
 
   /**
-   * Fused Trunk readout heads (`ca_linear` `[n, 3]` + `local_latents_linear` `[n, 32]`).
+   * Add CA distance-bin weights onto `zStatic` into `zOut` (width = 384).
    */
-  headFast({ s, wLin, out, n, eps = 1e-5 }) {
+  zInitBinAdd({ zStatic, wLnBins, seqF, zOut, rows, n, seqStride, r0 = 0, zF16 = false }) {
+    const f16Z = Boolean(zF16 && this.hasF16);
+    const u = new Uint32Array([rows, r0, n, seqStride]);
+    return this.step(
+      `z-init-bin-add${f16Z ? '-z16' : ''}`,
+      zInitBinAddSource(f16Z),
+      Math.ceil(rows / 4),
+      [zStatic, wLnBins, seqF, zOut],
+      u,
+      `zInitBinAdd ${rows}x384`,
+    );
+  }
+
+  /**
+   * Fused Trunk readout heads (`ca_linear` `[n, 3]` + `local_latents_linear` `[n, latentDim]`).
+   */
+  headFast({ s, wLin, out, n, latentDim = 32, eps = 1e-5 }) {
+    if (!Number.isInteger(latentDim) || latentDim < 1) {
+      throw new Error(`headFast: invalid latentDim ${latentDim}`);
+    }
     const half = wLin.half === true;
     const u = new Uint32Array(4);
     const f = new Float32Array(u.buffer);
     u[0] = n;
     f[1] = 768 * eps;
     return this.step(
-      `head-fast${half ? '-h' : ''}`,
-      headFastSource(half),
+      `head-fast-${latentDim}${half ? '-h' : ''}`,
+      headFastSource(half, latentDim),
       Math.ceil(n / 16),
       [s, wLin, out],
       u,

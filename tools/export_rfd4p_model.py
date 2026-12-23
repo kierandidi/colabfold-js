@@ -44,6 +44,7 @@ QUANTIZE_LAYER_RE = re.compile(
 )
 
 MIN_F16_SCALE = np.float32(np.nextafter(np.float16(0), np.float16(1)))
+MAX_F16_VALUE = np.float32(np.finfo(np.float16).max)
 
 
 def parse_safetensors_header(f) -> tuple[int, dict, dict]:
@@ -90,10 +91,24 @@ def keep_float32(name: str, shape: list[int]) -> bool:
 def quantise_int8(values: np.ndarray, block: int = BLOCK) -> tuple[np.ndarray, np.ndarray]:
     """Symmetric per-block int8 with float16 scale (matching ../localfold/tools/quantize_model.py)."""
     flat = values.reshape(-1).astype(np.float32, copy=False)
+    if not np.all(np.isfinite(flat)):
+        raise ValueError("quantise_int8: input tensor contains non-finite values (NaN or Inf)")
+    if flat.size == 0:
+        return np.empty(0, dtype=np.int8), np.empty(0, dtype="<f2")
     padded = -flat.size % block
     grid = np.concatenate([flat, np.zeros(padded, np.float32)]).reshape(-1, block) if padded else flat.reshape(-1, block)
     amax = np.abs(grid).max(axis=1, keepdims=True)
-    raw_scale = (amax / 127.0).astype("<f2").astype(np.float32)
+    scale_f32 = amax / np.float32(127.0)
+    if np.any(scale_f32 > MAX_F16_VALUE):
+        raise ValueError(
+            f"quantise_int8: block scale overflows float16 (max scale {float(scale_f32.max()):.6g} > {float(MAX_F16_VALUE):.0f})"
+        )
+    raw_scale_f16 = scale_f32.astype("<f2")
+    if not np.all(np.isfinite(raw_scale_f16)):
+        raise ValueError(
+            f"quantise_int8: block scale overflows float16 (max scale {float(scale_f32.max()):.6g} > {float(MAX_F16_VALUE):.0f})"
+        )
+    raw_scale = raw_scale_f16.astype(np.float32)
     scale = np.where((amax > 0) & (raw_scale == 0), MIN_F16_SCALE, raw_scale)
     safe = np.where(scale == 0, 1.0, scale)
     codes = np.clip(np.rint(grid / safe), -127, 127).astype(np.int8)
@@ -176,6 +191,8 @@ def export_bundle(
                 elements = prod(shape)
                 if values.size != elements:
                     raise RuntimeError(f"{name}: expected {elements} elements, got {values.size}")
+                if not np.all(np.isfinite(values)):
+                    raise ValueError(f"{name}: tensor contains non-finite values (NaN or Inf)")
 
                 is_f32 = keep_float32(name, shape) or fmt == "f32"
                 est_bytes = elements * 4 if is_f32 else (elements * 2 if fmt == "f16" else elements + -(-elements // BLOCK) * 2)
@@ -187,10 +204,22 @@ def export_bundle(
                     rec["dtype"] = "float32"
                     emit(values.astype("<f4", copy=False).tobytes(), align=4)
                 elif fmt == "f16":
+                    if np.any(np.abs(values) > MAX_F16_VALUE):
+                        raise ValueError(
+                            f"{name}: tensor values overflow float16 (max |v| = {float(np.abs(values).max()):.6g} > {float(MAX_F16_VALUE):.0f})"
+                        )
+                    f16_vals = values.astype("<f2")
+                    if not np.all(np.isfinite(f16_vals)):
+                        raise ValueError(
+                            f"{name}: tensor values overflow float16 (max |v| = {float(np.abs(values).max()):.6g} > {float(MAX_F16_VALUE):.0f})"
+                        )
                     rec["dtype"] = "float16"
-                    emit(values.astype("<f2").tobytes(), align=4)
+                    emit(f16_vals.tobytes(), align=4)
                 else:
-                    codes, scales = quantise_int8(values, BLOCK)
+                    try:
+                        codes, scales = quantise_int8(values, BLOCK)
+                    except ValueError as exc:
+                        raise ValueError(f"{name}: {exc}") from exc
                     rec["dtype"] = "int8"
                     rec["block"] = BLOCK
                     emit(codes.tobytes(), align=2)
