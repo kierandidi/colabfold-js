@@ -91,6 +91,7 @@ function baseScheduleTsrSafe(mode, nsteps, p, eps = 1e-3) {
 
 /** `get_schedule_tsr_safe` with `_schedule_with_tail_multiplier`. */
 export function scheduleTsrSafe({ mode, p, tail_steps = 0, tail_step_multiplier = 1 }, nsteps) {
+  if (!Number.isFinite(nsteps) || nsteps <= 0) return new Float64Array(0);
   const m = tail_step_multiplier;
   const tsSteps = nsteps >= tail_steps * m ? tail_steps : Math.floor(nsteps / (2 * Math.max(1, m)));
   if (!tsSteps) return baseScheduleTsrSafe(mode, nsteps, p);
@@ -106,14 +107,18 @@ export function scheduleTsrSafe({ mode, p, tail_steps = 0, tail_step_multiplier 
 
 /** `compute_tsr_ratio`. */
 export function tsrRatio(t, k, sigma) {
-  const snr = (t * t) / ((1 - t) * (1 - t));
-  return (snr * sigma * sigma + 1) / ((snr * sigma * sigma) / k + 1);
+  if (t >= 1) return sigma === 0 ? 1 : k;
+  const denom = (1 - t) * (1 - t);
+  const snr = (t * t) / denom;
+  const s2 = snr * sigma * sigma;
+  if (!Number.isFinite(s2)) return sigma === 0 ? 1 : k;
+  return (s2 + 1) / (s2 / k + 1);
 }
 
 /** `get_gt` (f_pow 1, eps 1e-2), divided by tsr_ratio^2 for `vf_tsr`. */
 export function noiseSchedule(ts, { mode, p, clamp_val }, step) {
   if (p !== 1) throw new Error('gt transform p != 1 not implemented');
-  const g = new Float64Array(ts.length - 1);
+  const g = new Float64Array(Math.max(0, ts.length - 1));
   for (let i = 0; i < g.length; i += 1) {
     const t = Math.min(Math.max(ts[i], 0), 1 - 1e-5);
     let v;
@@ -123,7 +128,7 @@ export function noiseSchedule(ts, { mode, p, clamp_val }, step) {
     else if (mode === 'ode') v = 0;
     else throw new Error(`gt mode ${mode} not implemented`);
     if (clamp_val != null) v = Math.min(v, clamp_val);
-    if (step.sampling_mode === 'vf_tsr') v /= tsrRatio(ts[i], step.tsr_k ?? 1, step.tsr_sigma ?? 1) ** 2;
+    if (step.sampling_mode === 'vf_tsr') v /= tsrRatio(t, step.tsr_k ?? 1, step.tsr_sigma ?? 1) ** 2;
     g[i] = v;
   }
   return g;

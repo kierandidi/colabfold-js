@@ -17,6 +17,7 @@
  * scratch is bounded.
  */
 
+import { resolveTrunkSpec, toGpuNormType } from '../../shared/rfd4p/model-spec.js';
 import { Rfd4pEngine } from './engine.js';
 import { LAYER_COND_FLOATS, TokenBlocks, tokenBuffers, uploadTokenLayer } from './blocks.js';
 
@@ -27,7 +28,6 @@ const H = 12;
 const T = 256; // tri_mult_c
 /** Trunk layers per command buffer (see `Rfd4pEngine.encodePrograms`). */
 const LAYERS_PER_SUBMIT = 2;
-const OUT = 3 + 32 + 147;
 
 /** The default bound on the R-indexed pair scratch; see `chunkPlan`. */
 export const DEFAULT_CHUNK_BYTES = 896 * 1024 * 1024;
@@ -119,12 +119,14 @@ export function chunkPlan(nn, opts = {}) {
  * @param {object} weights name -> {data: Float32Array, shape}
  * @param {object} cfg bundle `config.nn`
  */
-function checkConfig(cfg) {
-  const want = { token_dim: D, pair_repr_dim: P, dim_cond: C, nheads: H, tri_mult_c: T, update_pair_repr_every_n: 2 };
+function checkSpec(spec) {
+  const want = { D, pairDim: P, C, H, triMultC: T };
   for (const [k, v] of Object.entries(want)) {
-    if (cfg[k] !== v) throw new Error(`rfd4p trunk: config ${k}=${cfg[k]}, kernels are built for ${v}`);
+    if (spec[k] !== v) throw new Error(`rfd4p trunk: config ${k}=${spec[k]}, kernels are built for ${v}`);
   }
-  if (cfg.pair_write !== 'hadamard' || !cfg.use_tri_mult || !cfg.use_qkln) throw new Error('rfd4p trunk: unsupported trunk variant');
+  if (spec.pairWrite !== 'hadamard' || spec.triMultGate !== 'sigmoid' || !spec.useTriMult || !spec.useQkNorm) {
+    throw new Error('rfd4p trunk: unsupported trunk variant for WebGPU kernels; use CPU or WebGL');
+  }
 }
 
 export class Rfd4pTrunkGpu {
@@ -136,14 +138,19 @@ export class Rfd4pTrunkGpu {
    *   `chunkBytes` bounds the R-indexed pair scratch; see `record` for why it is bytes.
    */
   constructor(device, weights, cfg, opts = {}) {
-    checkConfig(cfg);
+    this.spec = resolveTrunkSpec(cfg, weights);
+    checkSpec(this.spec);
     this.engine = new Rfd4pEngine(device);
     this.cfg = cfg;
     this.half = opts.half ?? false;
+    this.normType = toGpuNormType(this.spec.normType);
     // 896 MB, which is what the old `64 * 1024 * 1024` float bound came to in f32 once the
     // buffers it did not count are counted: one chunk to n = 362 in f32, n = 512 in f16.
     this.chunkBytes = opts.chunkBytes ?? DEFAULT_CHUNK_BYTES;
-    this.nlayers = cfg.nlayers;
+    this.nlayers = this.spec.nLayers;
+    this.nTypes = this.spec.nResidueTypes;
+    this.latentDim = this.spec.latentDim;
+    this.outDim = 3 + this.latentDim + (this.spec.heads.sequenceReadout ? this.nTypes : 0);
     this.n = 0;
     // `deferUpload`: the caller uploads the weights itself, a piece at a time (`uploadSteps`).
     if (!opts.deferUpload) this.uploadWeights(weights);
@@ -221,7 +228,13 @@ export class Rfd4pTrunkGpu {
         false,
       ),
       zCycProj: mat('nn.z_cycle_proj.weight'),
-      heads: ['ca_linear', 'local_latents_linear', 'sequence_readout'].map((h) => ({ norm: vec(`nn.${h}.0.weight`), lin: mat(`nn.${h}.1.weight`) })),
+      heads: [
+        { norm: vec('nn.ca_linear.0.weight'), lin: mat('nn.ca_linear.1.weight') },
+        { norm: vec('nn.local_latents_linear.0.weight'), lin: mat('nn.local_latents_linear.1.weight') },
+        this.spec.heads.sequenceReadout
+          ? { norm: vec('nn.sequence_readout.0.weight'), lin: mat('nn.sequence_readout.1.weight') }
+          : null,
+      ],
       headsFastLin: e.weight(
         'nn.heads_fast.lin',
         (() => {
@@ -238,16 +251,16 @@ export class Rfd4pTrunkGpu {
         })(),
         this.half,
       ),
-      insQ: mat('nn.insertion_q_proj.weight'),
-      insK: mat('nn.insertion_k_proj.weight'),
+      insQ: this.spec.heads.insertion ? mat('nn.insertion_q_proj.weight') : null,
+      insK: this.spec.heads.insertion ? mat('nn.insertion_k_proj.weight') : null,
       layers: [],
       pairs: [],
     };
     const opt = (k) => (src[k] ? src[k].data ?? src[k] : null);
     for (let i = 0; i < this.nlayers; i += 1) {
       yield;
-      w.layers.push(uploadTokenLayer(e, get, opt, `nn.transformer_layers.${i}`, this.half, C));
-      if (i < this.nlayers - 1 && i % 2 === 0) {
+      w.layers.push(uploadTokenLayer(e, get, opt, `nn.transformer_layers.${i}`, this.half, C, { tokenDim: D, pairDim: P }));
+      if (this.spec.hasPairUpdate[i]) {
         const q = `nn.pair_update_layers.${i}`;
         const tri = (d) => ({
           lnIn: vec(`${q}.tri_mult_${d}.layer_norm_in.weight`),
@@ -318,7 +331,9 @@ export class Rfd4pTrunkGpu {
         };
       }
     }
-    for (let i = 1; i + 1 < this.nlayers; i += 2) {
+    for (let i = 1; i + 1 < this.nlayers; i += 1) {
+      if (w.layers[i].usesBias2 || this.spec.hasPairUpdate[i]) continue;
+      if (!w.layers[i].toBias || !w.layers[i + 1].toBias) continue;
       const m0 = `nn.transformer_layers.${i}.mhba.mha`;
       const m1 = `nn.transformer_layers.${i + 1}.mhba.mha`;
       const scaleBias = (wn, wb) => {
@@ -335,6 +350,7 @@ export class Rfd4pTrunkGpu {
         ),
         this.half,
       );
+      w.layers[i + 1].usesBias2 = true;
     }
     this.w = w;
   }
@@ -408,10 +424,11 @@ export class Rfd4pTrunkGpu {
       // by its second, so the output gate is never recomputed. See `triangle`.
       gz: b('gz', triF16 ? Math.ceil((nn * P) / 2) : nn * P),
       phid: b('phid', triF16 ? R * P : R * 2 * P),
-      zcond: b('zcond', C), zcondN: b('zcondN', C), zgb: b('zgb', 2 * P), out: b('out', n * (OUT + 35)),
-      simBuf: b('simBuf', 16 + n * 35), emitBuf: b('emitBuf', 2 * n),
+      zcond: b('zcond', C), zcondN: b('zcondN', C), zgb: b('zgb', 2 * P), out: b('out', n * (this.outDim + 3 + this.latentDim)),
+      simBuf: b('simBuf', 16 + n * (3 + this.latentDim)), emitBuf: b('emitBuf', 2 * n),
     });
-    this.blocks = new TokenBlocks(e, n, 'rms', B, batchCondRows);
+    const normType = this.normType;
+    this.blocks = new TokenBlocks(e, n, normType, B, batchCondRows);
     const chunks = [];
     for (let r0 = 0; r0 < nn; r0 += R) chunks.push([r0, Math.min(R, nn - r0)]);
     this.chunks = chunks;
@@ -434,10 +451,10 @@ export class Rfd4pTrunkGpu {
       await e.linear({ x: B.seqF, w: w.seqLin, y: B.sInit, rows: n, inC: seqStride, outC: D }),
       // compact pair conditioning -> AdaLN gamma/beta, one row
       await e.linear({ x: B.pairCondF, w: w.pairCondLin, y: B.zcond, rows: 1, inC: dims.pairCond, outC: C }),
-      ...(this.half && e.hasF16
+      ...(this.half && e.hasF16 && normType === 'rms'
         ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
         : [
-            await e.norm({ type: 'rms', x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, preNorm: true }),
+            await e.norm({ type: normType, x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, preNorm: true }),
             await e.linear({ x: B.zcondN, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias }),
           ]),
     ];
@@ -468,7 +485,7 @@ export class Rfd4pTrunkGpu {
     ]) {
       const condOff = firstCycle ? 0 : condRows * 2 * D;
       const layer0Norm = {
-        type: 'rms', x: B.s, y: B.xn, rows: n, width: D, w: w.layers[0].nodeNorm, b: w.layers[0].nodeNormB,
+        type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.layers[0].nodeNorm, b: w.layers[0].nodeNormB,
         adaln: { gb: B.condBuf, off: condOff, stride: condRowStride, postNorm: true },
       };
       const steps = [...(await this.recycleIn(firstCycle, layer0Norm))];
@@ -476,13 +493,13 @@ export class Rfd4pTrunkGpu {
       for (let i = 0; i < this.nlayers; i += 1) {
         const nextL = i + 1 < this.nlayers ? w.layers[i + 1] : null;
         const nextNorm = nextL
-          ? { type: 'rms', x: B.s, y: B.xn, rows: n, width: D, w: nextL.nodeNorm, b: nextL.nodeNormB,
+          ? { type: normType, x: B.s, y: B.xn, rows: n, width: D, w: nextL.nodeNorm, b: nextL.nodeNormB,
               adaln: { gb: B.condBuf, off: (i + 1) * batchCondRows * LAYER_COND_FLOATS + condOff, stride: condRowStride, postNorm: true } }
-          : { type: 'rms', x: B.s, y: B.xn, rows: n, width: D, w: w.heads[2].norm };
+          : (w.heads[2] ? { type: normType, x: B.s, y: B.xn, rows: n, width: D, w: w.heads[2].norm } : null);
         const Q = w.pairs[i];
         const nextNorm2 = Q
           ? { type: 'ln', x: B.s, y: B.sT, rows: n, width: D, w: Q.lnW, b: Q.lnB, wb: Q.lnWB }
-          : (!nextL && hasNextCycle ? { type: 'rms', x: B.s, y: B.sT, rows: n, width: D, w: w.sCycNorm, wb: w.sCycNorm } : null);
+          : (!nextL && hasNextCycle ? { type: normType, x: B.s, y: B.sT, rows: n, width: D, w: w.sCycNorm, wb: w.sCycNorm } : null);
         steps.push(...(await this.attentionLayer(i, B.condBuf, firstCycle && i === 0, {
           skipFirstNorm: i > 0 || !firstCycle,
           xIn: firstCycle && i === 0 ? B.sInit : null,
@@ -505,20 +522,22 @@ export class Rfd4pTrunkGpu {
 
     // --- heads -------------------------------------------------------------------------------------------
     const headFastStep = await e.headFast({ s: B.s, wLin: w.headsFastLin, out: B.out, n });
-    const heads = [
-      headFastStep,
-      await e.linear({ x: B.xn, w: w.heads[2].lin, y: B.out, rows: n, inC: D, outC: 147, yOff: 35 * n }),
-    ];
+    const heads = [headFastStep];
+    if (w.heads[2]) {
+      heads.push(await e.linear({ x: B.xn, w: w.heads[2].lin, y: B.out, rows: n, inC: D, outC: this.nTypes, yOff: 35 * n }));
+    }
     this.headProgram = e.program(heads);
     this.headFastProgram = e.program([headFastStep]);
-    this.insertionProgram = e.program([
-      await e.linear({ x: B.s, w: w.insQ, y: B.sT, rows: n, inC: D, outC: D, label: 'ins_q' }),
-      await e.linear({ x: B.s, w: w.insK, y: B.xn, rows: n, inC: D, outC: D, label: 'ins_k' }),
-      await e.gemm({
-        m: n, n, k: D, a: B.sT, b: B.xn, c: B.logits, alpha: 1 / Math.sqrt(D),
-        A: { m: D, k: 1 }, B: { n: D, k: 1 }, C: { m: n, n: 1 }, label: 'ins_logits',
-      }),
-    ]);
+    this.insertionProgram = w.insQ && w.insK
+      ? e.program([
+          await e.linear({ x: B.s, w: w.insQ, y: B.sT, rows: n, inC: D, outC: D, label: 'ins_q' }),
+          await e.linear({ x: B.s, w: w.insK, y: B.xn, rows: n, inC: D, outC: D, label: 'ins_k' }),
+          await e.gemm({
+            m: n, n, k: D, a: B.sT, b: B.xn, c: B.logits, alpha: 1 / Math.sqrt(D),
+            A: { m: D, k: 1 }, B: { n: D, k: 1 }, C: { m: n, n: 1 }, label: 'ins_logits',
+          }),
+        ])
+      : null;
     this.simStepProgram = e.program([
       await e.map(
         'sim-step',
@@ -550,16 +569,20 @@ export class Rfd4pTrunkGpu {
     let x_i = b0[seqIdx];
     let v_i = b1[i];
     x1 = x_i + (1.0 - t) * v_i;
-    let eps_i = b2[16u + i];
-    let score = (t * v_i - x_i) / (1.0 - t);
-    let ss = score * r;
-    let vs = (x_i + (1.0 - t) * ss) / t;
-    let delta = select(vs * dt, (vs + gt * ss) * dt + sd * eps_i, stoch != 0.0);
-    x_next = select(x_i + delta, x_i, t == 0.0);
+    if (t > 0.0) {
+      let eps_i = b2[16u + i];
+      let score = (t * v_i - x_i) / max(1.0 - t, 1e-7);
+      let ss = score * r;
+      let vs = (x_i + (1.0 - t) * ss) / max(t, 1e-7);
+      let delta = select(vs * dt, (vs + gt * ss) * dt + sd * eps_i, stoch != 0.0);
+      x_next = x_i + delta;
+    } else {
+      x_next = x_i;
+    }
   }
   b0[seqIdx] = x_next;
   b1[i] = x_next;
-  b1[n * 182u + i] = x1;`,
+  b1[n * ${this.outDim}u + i] = x1;`,
         [n, seqStride],
       ),
     ]);
@@ -572,10 +595,13 @@ export class Rfd4pTrunkGpu {
     const B = this.buf;
     const L = this.w.layers[i];
     const zBuf = useZInit ? B.zInit : B.z;
+    if (!L.toBias) {
+      return this.blocks.layer(L, B.s, condBuf, i, null, [], opts);
+    }
     if (useZInit) {
       return this.blocks.layer(L, B.s, condBuf, i, B.bias, [], opts);
     }
-    if (i > 0 && i % 2 === 0) {
+    if (L.usesBias2) {
       return this.blocks.layer(L, B.s, condBuf, i, B.bias2, [], opts);
     }
     const dual = Boolean(L.toBiasDual);
@@ -809,7 +835,7 @@ export class Rfd4pTrunkGpu {
           // carbons came back at relRMS 0.19 and the latents at 0.69, IDENTICALLY for two
           // equal chunks and for four ragged ones, which is the signature of a code path
           // rather than an accumulation and is what located it.
-          await e.norm({ type: 'rms', x: B.z, y: B.zc, rows, width: P, w: w.zCycNorm, inF16: triF16, outF16: triF16, xOff: r0 * P }),
+          await e.norm({ type: this.normType, x: B.z, y: B.zc, rows, width: P, w: w.zCycNorm, inF16: triF16, outF16: triF16, xOff: r0 * P }),
         );
       }
       steps.push(
@@ -906,7 +932,7 @@ export class Rfd4pTrunkGpu {
       }
     }
     e.write(B.pairCondF, f.pairCond);
-    const wantLogits = opts.logits !== false;
+    const wantLogits = opts.logits !== false && Boolean(this.w.heads[2]);
     const passes = needPairStatic ? [this.pairStaticProgram, this.initProgram] : [this.initProgram];
     const totalCycles = Math.max(1, nRecycle);
     for (let cycle = 0; cycle < totalCycles; cycle += 1) {
@@ -914,7 +940,7 @@ export class Rfd4pTrunkGpu {
       passes.push(this.passPrograms[cycle === 0 ? (hasNext ? 3 : 0) : (hasNext ? 2 : 1)]);
     }
     passes.push(wantLogits ? this.headProgram : this.headFastProgram);
-    if (opts.insertion) passes.push(this.insertionProgram);
+    if (opts.insertion && this.insertionProgram) passes.push(this.insertionProgram);
     if (opts.simBuf) {
       passes.push(this.simStepProgram);
       if (opts.readback === false) {
@@ -922,14 +948,16 @@ export class Rfd4pTrunkGpu {
         return null;
       }
     }
-    const readFloats = opts.simBuf ? n * (OUT + 35) : n * (wantLogits ? OUT : 35);
+    const fastDim = 3 + this.latentDim;
+    const outDim = this.outDim;
+    const readFloats = opts.simBuf ? n * (outDim + fastDim) : n * (wantLogits ? outDim : fastDim);
     const out = await e.runAndRead(passes, B.out, readFloats);
-    const insertion = opts.insertion ? await e.read(B.logits, n * n) : undefined;
+    const insertion = opts.insertion && this.insertionProgram ? await e.read(B.logits, n * n) : undefined;
     const bb = out.subarray(0, n * 3);
-    const ll = out.subarray(n * 3, n * 35);
-    const logits = wantLogits ? out.subarray(n * 35, n * OUT) : undefined;
+    const ll = out.subarray(n * 3, n * fastDim);
+    const logits = wantLogits ? out.subarray(n * fastDim, n * outDim) : undefined;
     const x1 = opts.simBuf
-      ? { bb_ca: out.subarray(n * OUT, n * (OUT + 3)), local_latents: out.subarray(n * (OUT + 3), n * (OUT + 35)) }
+      ? { bb_ca: out.subarray(n * outDim, n * (outDim + 3)), local_latents: out.subarray(n * (outDim + 3), n * (outDim + fastDim)) }
       : undefined;
     return { bb_ca: bb, local_latents: ll, logits, insertion, x1 };
   }

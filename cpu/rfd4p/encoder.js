@@ -4,7 +4,15 @@
  */
 
 import { aeMasks } from './decoder.js';
-import { layerNorm, linearLayer, multiheadAttnAndTransition, swiGluTransition } from './reference.js';
+import {
+  applyNorm,
+  applyPairToSingle,
+  linearLayer,
+  multiheadAttnAndTransition,
+  pairReprUpdate,
+  swiGluTransition,
+} from './reference.js';
+import { resolveAutoencoderSpec, toCpuNormType } from '../../shared/rfd4p/model-spec.js';
 
 const PREFIX = 'autoencoder.encoder';
 
@@ -14,90 +22,119 @@ function data(batch, key) {
   return v.data ?? v;
 }
 
+function optionalData(batch, key) {
+  const v = batch[key];
+  return v ? (v.data ?? v) : null;
+}
+
+function getWeight(weights, key) {
+  const map = weights?.tensors ?? weights ?? {};
+  const w = map[`${PREFIX}.${key}`];
+  if (!w) throw new Error(`missing weight ${PREFIX}.${key}`);
+  return w.data ?? w;
+}
+
+function getOptionalWeight(weights, key) {
+  const map = weights?.tensors ?? weights ?? {};
+  const w = map[`${PREFIX}.${key}`];
+  return w ? (w.data ?? w) : null;
+}
+
 /**
  * Encoder input features (`init_repr_factory`, `feats_seq` order: `token_type`, `x1_a37coors_nm`,
  * `x1_a37coors_nm_rel`, `chain_idx_seq`, `incident_bond_type_counts`,
  * `atom37_element_charge_embedding`), `[n, 1587]`, before `linear_out`.
  */
-export function encoderSeqFeatures(batch, { n, weights, cfg }) {
-  const W = (k) => {
-    const w = weights[`${PREFIX}.${k}`];
-    if (!w) throw new Error(`missing weight ${PREFIX}.${k}`);
-    return w.data ?? w;
-  };
+export function encoderSeqFeatures(batch, { n, weights, cfg = {}, feats: featsOpt = null }) {
+  const c = cfg ?? {};
+  const featsList = c.feats_seq ?? featsOpt ?? [];
   const pad = data(batch, 'padding_mask');
-  const tokenType = data(batch, 'token_type');
-  const atomMask = batch.atom37_mask ? data(batch, 'atom37_mask') : data(batch, 'coord_mask');
-  const coorsNm = batch.coords_nm
-    ? data(batch, 'coords_nm')
-    : Float32Array.from(data(batch, 'coords'), (v) => Math.fround(v / 10));
-  const chainIid = data(batch, 'chain_iid');
-  const bondCounts = data(batch, 'incident_bond_type_counts');
-  const gtElement = data(batch, 'ground_truth_element');
-  const charge = data(batch, 'charge');
+  const tokenType = optionalData(batch, 'token_type');
+  const atomMask =
+    optionalData(batch, 'atom37_mask') ??
+    optionalData(batch, 'coord_mask') ??
+    optionalData(batch, 'atom_mask');
+  const coorsNm = optionalData(batch, 'coords_nm')
+    ?? optionalData(batch, 'atom_coors_nm')
+    ?? (batch.coords ? Float32Array.from(data(batch, 'coords'), (v) => Math.fround(v / 10)) : null);
+  const chainIid = optionalData(batch, 'chain_iid');
+  const bondCounts = optionalData(batch, 'incident_bond_type_counts');
+  const gtElement = optionalData(batch, 'ground_truth_element');
+  const charge = optionalData(batch, 'charge');
 
-  const ttDim = cfg.token_type_emb_dim ?? 32;
-  const chargeDim = cfg.charge_emb_dim ?? 16;
+  const ttDim = c.token_type_emb_dim ?? 32;
+  const chargeDim = c.charge_emb_dim ?? 16;
   const elChargeSlotDim = 8 + chargeDim;
   const dims = {
     token_type: ttDim,
     x1_a37coors_nm: 37 * 4,
     x1_a37coors_nm_rel: 37 * 4,
+    atom_coors: 37 * 4,
     chain_idx_seq: 1,
     incident_bond_type_counts: 37 * 10,
     atom37_element_charge_embedding: 37 * elChargeSlotDim,
   };
-  const fdim = cfg.feats_seq.reduce((s, f) => s + dims[f], 0);
+  const fdim = featsList.reduce((s, f) => {
+    if (!(f in dims)) throw new Error(`encoder feature ${f} not implemented`);
+    return s + dims[f];
+  }, 0);
   const feats = new Float32Array(n * fdim);
 
   for (let i = 0; i < n; i += 1) {
     if (!pad[i]) continue;
     let o = i * fdim;
-    cfg.feats_seq.forEach((f, idx) => {
+    featsList.forEach((f, idx) => {
       if (f === 'token_type') {
-        const tab = W(`init_repr_factory.feat_creators.${idx}.embedding.weight`);
-        const tt = tokenType[i];
+        const tab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
+        const tt = tokenType ? tokenType[i] : 0;
         for (let k = 0; k < ttDim; k += 1) feats[o + k] = tab[tt * ttDim + k];
-      } else if (f === 'x1_a37coors_nm' || f === 'x1_a37coors_nm_rel') {
-        const rel = f === 'x1_a37coors_nm_rel';
-        // An atom the structure leaves unmodelled (a side chain an entry did not resolve) has no coordinates: it counts
-        // as absent here, or its NaN spreads through the encoder to every latent, and partial diffusion of such an
-        // entry gave a design with no atoms.
-        const placed = (s) => atomMask[s] && Number.isFinite(coorsNm[s * 3]) && Number.isFinite(coorsNm[s * 3 + 1]) && Number.isFinite(coorsNm[s * 3 + 2]);
-        const caMask = placed(i * 37 + 1) ? 1 : 0;
-        const caBase = (i * 37 + 1) * 3;
-        const ca0 = rel && caMask ? coorsNm[caBase] : 0;
-        const ca1 = rel && caMask ? coorsNm[caBase + 1] : 0;
-        const ca2 = rel && caMask ? coorsNm[caBase + 2] : 0;
-        for (let a = 0; a < 37; a += 1) {
-          const m = placed(i * 37 + a) ? 1 : 0;
-          if (m) {
-            const b = (i * 37 + a) * 3;
-            feats[o + a * 3] = Math.fround(coorsNm[b] - ca0);
-            feats[o + a * 3 + 1] = Math.fround(coorsNm[b + 1] - ca1);
-            feats[o + a * 3 + 2] = Math.fround(coorsNm[b + 2] - ca2);
+      } else if (f === 'x1_a37coors_nm' || f === 'x1_a37coors_nm_rel' || f === 'atom_coors') {
+        if (coorsNm && atomMask) {
+          const rel = f === 'x1_a37coors_nm_rel';
+          // Unmodelled atoms have no finite coordinates and count as absent so NaN never spreads through the encoder.
+          const placed = (s) => atomMask[s] && Number.isFinite(coorsNm[s * 3]) && Number.isFinite(coorsNm[s * 3 + 1]) && Number.isFinite(coorsNm[s * 3 + 2]);
+          const caMask = placed(i * 37 + 1) ? 1 : 0;
+          const caBase = (i * 37 + 1) * 3;
+          const ca0 = rel && caMask ? coorsNm[caBase] : 0;
+          const ca1 = rel && caMask ? coorsNm[caBase + 1] : 0;
+          const ca2 = rel && caMask ? coorsNm[caBase + 2] : 0;
+          for (let a = 0; a < 37; a += 1) {
+            const m = placed(i * 37 + a) ? 1 : 0;
+            if (m) {
+              const b = (i * 37 + a) * 3;
+              feats[o + a * 3] = Math.fround(coorsNm[b] - ca0);
+              feats[o + a * 3 + 1] = Math.fround(coorsNm[b + 1] - ca1);
+              feats[o + a * 3 + 2] = Math.fround(coorsNm[b + 2] - ca2);
+            }
+            feats[o + 111 + a] = m;
           }
-          feats[o + 111 + a] = m;
         }
       } else if (f === 'chain_idx_seq') {
-        feats[o] = chainIid[i];
+        feats[o] = chainIid ? chainIid[i] : 0;
       } else if (f === 'incident_bond_type_counts') {
-        for (let a = 0; a < 37; a += 1) {
-          if (!atomMask[i * 37 + a]) continue;
-          const b = (i * 37 + a) * 10;
-          for (let k = 0; k < 10; k += 1) feats[o + a * 10 + k] = bondCounts[b + k];
+        if (bondCounts && atomMask) {
+          for (let a = 0; a < 37; a += 1) {
+            if (!atomMask[i * 37 + a]) continue;
+            const b = (i * 37 + a) * 10;
+            for (let k = 0; k < 10; k += 1) feats[o + a * 10 + k] = bondCounts[b + k];
+          }
         }
       } else if (f === 'atom37_element_charge_embedding') {
-        const elTab = W(`init_repr_factory.feat_creators.${idx}.element_embedding.weight`);
-        const chTab = W(`init_repr_factory.feat_creators.${idx}.charge_embedding.weight`);
-        for (let a = 0; a < 37; a += 1) {
-          if (!atomMask[i * 37 + a]) continue;
-          const slot = i * 37 + a;
-          const el = gtElement[slot];
-          const ch = Math.min(10, Math.max(0, charge[slot] + 4));
-          const dst = o + a * elChargeSlotDim;
-          for (let k = 0; k < 8; k += 1) feats[dst + k] = elTab[el * 8 + k];
-          for (let k = 0; k < chargeDim; k += 1) feats[dst + 8 + k] = chTab[ch * chargeDim + k];
+        const elTab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.element_embedding.weight`);
+        const chTab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.charge_embedding.weight`);
+        const maxEl = Math.max(0, Math.floor(elTab.length / 8) - 1);
+        if (atomMask && gtElement && charge) {
+          for (let a = 0; a < 37; a += 1) {
+            if (!atomMask[i * 37 + a]) continue;
+            const slot = i * 37 + a;
+            const rawEl = gtElement[slot];
+            const el = Number.isFinite(rawEl) ? Math.min(maxEl, Math.max(0, Math.trunc(rawEl))) : 0;
+            const rawCh = charge[slot];
+            const ch = Number.isFinite(rawCh) ? Math.min(10, Math.max(0, Math.trunc(rawCh) + 4)) : 4;
+            const dst = o + a * elChargeSlotDim;
+            for (let k = 0; k < 8; k += 1) feats[dst + k] = elTab[el * 8 + k];
+            for (let k = 0; k < chargeDim; k += 1) feats[dst + 8 + k] = chTab[ch * chargeDim + k];
+          }
         }
       } else {
         throw new Error(`encoder feature ${f} not implemented`);
@@ -147,39 +184,68 @@ export function encoderPostprocess(batch, { n, flatOut, rng, latentDim = 32, det
  * @param {boolean} [o.deterministic]
  * @returns {{mean: Float32Array, logScale: Float32Array, zLatent: Float32Array, emitMask: Uint8Array}}
  */
-export function encodeLatentsCpu(batch, { n, weights, cfg, rng, deterministic = false }) {
-  const W = (k) => {
-    const w = weights[`${PREFIX}.${k}`];
-    if (!w) throw new Error(`missing weight ${PREFIX}.${k}`);
-    return w.data ?? w;
-  };
-  const D = cfg.token_dim;
-  const C = cfg.dim_cond;
-  const latentDim = cfg.latent_z_dim ?? 32;
+export function encodeLatentsCpu(batch, { n, weights, cfg, rng, deterministic = false, pairFeats = null }) {
+  const spec = resolveAutoencoderSpec('encoder', cfg, weights);
+  const D = spec.D;
+  const C = spec.C;
+  const latentDim = spec.latentDim;
+  const norm = toCpuNormType(spec.normType);
   const { attn } = aeMasks(batch, n);
 
-  // c: empty cond factory -> ZeroFeat(128) -> two bias-free SwiGLU transitions (stays zero).
+  // c: empty cond factory -> ZeroFeat(C) -> two bias-free SwiGLU transitions (stays zero).
   let c = new Float32Array(n * C);
   c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_1`);
   c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_2`);
 
   const { data: feats, dim: fdim } = encoderSeqFeatures(batch, { n, weights, cfg });
-  let s = linearLayer(feats, n, fdim, W('init_repr_factory.linear_out.weight'), D);
+  let s = linearLayer(feats, n, fdim, getWeight(weights, 'init_repr_factory.linear_out.weight'), D);
   for (let i = 0; i < n; i += 1) if (!attn[i]) s.fill(0, i * D, (i + 1) * D);
 
-  for (let l = 0; l < cfg.nlayers; l += 1) {
-    s = multiheadAttnAndTransition(
-      s, null, c, attn, n, D, cfg.pair_repr_dim, cfg.nheads, C, false, cfg.use_qkln ?? true,
-      'layer_norm', weights, `${PREFIX}.transformer_layers.${l}`,
-    );
+  let z = null;
+  if (spec.hasPairTrack) {
+    const P = spec.aePairDim;
+    const initPairW =
+      getOptionalWeight(weights, 'pair_repr_builder.init_repr_factory.linear_out.weight') ??
+      getOptionalWeight(weights, 'init_pair_repr_factory.linear_out.weight');
+    if (pairFeats && initPairW) {
+      z = linearLayer(pairFeats, n * n, pairFeats.length / (n * n), initPairW, P);
+    } else if (pairFeats && pairFeats.length === n * n * P) {
+      z = Float32Array.from(pairFeats);
+    } else {
+      z = new Float32Array(n * n * P);
+    }
   }
 
-  const h = layerNorm(
-    s, n, D,
-    W('latent_decoder_mean_n_log_scale.0.weight'),
-    W('latent_decoder_mean_n_log_scale.0.bias'),
+  for (let l = 0; l < spec.nLayers; l += 1) {
+    const hasBiasW = Boolean(
+      spec.hasPairTrack && spec.hasPairToSingle[l] && getOptionalWeight(weights, `transformer_layers.${l}.mhba.mha.to_bias.weight`),
+    );
+    s = multiheadAttnAndTransition(
+      s, hasBiasW ? z : null, c, attn, n, D, spec.aePairDim, spec.H, C, hasBiasW, spec.useQkNorm,
+      norm, weights, `${PREFIX}.transformer_layers.${l}`,
+    );
+    if (spec.hasPairTrack && spec.hasPairToSingle[l]) {
+      s = applyPairToSingle(s, z, attn, n, D, spec.aePairDim, weights, `${PREFIX}.pair_to_single.${l}`, norm);
+    }
+    if (spec.hasPairTrack && spec.hasPairUpdate[l]) {
+      z = pairReprUpdate(
+        s, z, attn, n, D, spec.aePairDim, spec.triMultC, spec.useTriMult, spec.pairWrite,
+        weights, `${PREFIX}.pair_update_layers.${l}`, 1e-5, spec.triMultGate,
+      );
+    }
+  }
+
+  const h = applyNorm(
+    s, n, D, norm,
+    getWeight(weights, 'latent_decoder_mean_n_log_scale.0.weight'),
+    getOptionalWeight(weights, 'latent_decoder_mean_n_log_scale.0.bias'),
   );
-  const flatOut = linearLayer(h, n, D, W('latent_decoder_mean_n_log_scale.1.weight'), 2 * latentDim);
+  const flatOut = linearLayer(
+    h, n, D,
+    getWeight(weights, 'latent_decoder_mean_n_log_scale.1.weight'),
+    2 * latentDim,
+    getOptionalWeight(weights, 'latent_decoder_mean_n_log_scale.1.bias'),
+  );
 
   return encoderPostprocess(batch, { n, flatOut, rng, latentDim, deterministic });
 }

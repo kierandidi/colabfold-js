@@ -2912,7 +2912,7 @@ export class Rfd4pEngine {
       throw new Error(`gemm ${m}x${n}x${k}: f16 operands asked of a device without shader-f16`);
     }
     const wordB = half || (aF16 && B.k === 1 && B.n % 2 === 0 && B.off % 2 === 0 && B.s0 % 2 === 0 && B.s1 % 2 === 0);
-    const vecBStock = wordB &&
+    const vecBStock = !this.noSubgroups && wordB &&
       B.k === 1 && B.n % 8 === 0 && B.off % 8 === 0 && B.s0 % 8 === 0 && B.s1 % 8 === 0 &&
       k % 16 === 0;
     const vecB = submat && half &&
@@ -2936,7 +2936,7 @@ export class Rfd4pEngine {
       (!hasGate || ((spec.gate.off ?? 0) % 4 === 0 && (spec.gate.stride ?? n) % 4 === 0));
     const vecEpilogue = vecC;
     const fullK = k % 16 === 0 && A.k === 1;
-    const vecAStock = fullK && A.m % 4 === 0 && A.off % 4 === 0 && A.s0 % 4 === 0 && A.s1 % 4 === 0;
+    const vecAStock = !this.noSubgroups && fullK && A.m % 4 === 0 && A.off % 4 === 0 && A.s0 % 4 === 0 && A.s1 % 4 === 0;
     const useGemv = this.hasF16 && half && !aF16 && !cF16 && !gF16 && !spec.pair && vecC &&
       (m === 1 || m === 2) && k % 128 === 0 && k <= 1024 &&
       A.k === 1 && A.off % 4 === 0 && A.s0 % 4 === 0 && A.s1 % 4 === 0 && A.m % 4 === 0 &&

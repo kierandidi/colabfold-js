@@ -1297,6 +1297,7 @@ function formatCifAtomName(atomName) {
  * 3-decimal round-half-to-even formatting.
  */
 function formatCifCoord(val) {
+  if (!Number.isFinite(val)) return '0.000';
   const f = Math.fround(val);
   const scaled = f * 1000.0;
   const fl = Math.floor(scaled);
@@ -1482,12 +1483,15 @@ export function toPdbString(atomsOrResult, options = {}) {
     const resName = String(a.resName || 'UNK').slice(0, 3).padStart(3, ' ');
     const resSeq = String(a.resId ?? 1).slice(-4).padStart(4, ' ');
     const insCode = String(a.insCode || ' ').slice(0, 1);
-    const xStr = Number(a.x).toFixed(3).padStart(8, ' ');
-    const yStr = Number(a.y).toFixed(3).padStart(8, ' ');
-    const zStr = Number(a.z).toFixed(3).padStart(8, ' ');
-    const occStr = (Number.isFinite(a.occupancy) ? a.occupancy : 1.0).toFixed(2).padStart(6, ' ');
-    const bVal = Number.isFinite(a.bFactor) ? a.bFactor : 0.0;
-    const bStr = bVal.toFixed(2).padStart(6, ' ');
+    const formatPdbNum = (val, width, decimals, minVal, maxVal, fallback = 0) => {
+      const v = Number.isFinite(val) ? Math.min(maxVal, Math.max(minVal, val)) : fallback;
+      return v.toFixed(decimals).padStart(width, ' ');
+    };
+    const xStr = formatPdbNum(Number(a.x), 8, 3, -999.999, 9999.999);
+    const yStr = formatPdbNum(Number(a.y), 8, 3, -999.999, 9999.999);
+    const zStr = formatPdbNum(Number(a.z), 8, 3, -999.999, 9999.999);
+    const occStr = formatPdbNum(a.occupancy, 6, 2, -99.99, 999.99, 1.0);
+    const bStr = formatPdbNum(a.bFactor, 6, 2, -99.99, 999.99, 0.0);
     const elemField = elem.slice(0, 2).padStart(2, ' ');
 
     lines.push(

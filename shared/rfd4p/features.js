@@ -164,12 +164,17 @@ function jacobiEigen4(A0) {
  * @returns {Float32Array} `[n, 18]`
  */
 export function alignChirality(batch, n, xtBbCa, cache = null) {
-  const chir = need(batch, 'chirality');
+  const chir = optional(batch, 'chirality');
+  if (!chir) return new Float32Array(n * 18);
   const mask = need(batch, 'padding_mask');
-  const frames = need(batch, 'chiral_frame_atoms'); // [n, S, 2+K]
-  const owners = need(batch, 'chiral_slot_owner'); // [n, S]
+  const frames = optional(batch, 'chiral_frame_atoms'); // [n, S, 2+K]
+  const owners = optional(batch, 'chiral_slot_owner'); // [n, S]
+  if (!frames || !owners) return Float32Array.from(chir);
   const S = MAX_CHIRAL_SLOTS;
-  const F = batch.chiral_frame_atoms.shape.at(-1);
+  const F = Array.isArray(batch.chiral_frame_atoms?.shape)
+    ? batch.chiral_frame_atoms.shape.at(-1)
+    : (n > 0 && frames.length % (n * S) === 0 ? frames.length / (n * S) : 0);
+  if (F < 2) return Float32Array.from(chir);
   const K = F - 2;
   if (cache && !cache.chiralInit) {
     const activeFrames = [];
@@ -426,9 +431,9 @@ export function trunkSeqFeatures(batch, opts) {
             if (!crd) return;
             for (let a = 0; a < 37; a += 1) {
               const b = (i * 37 + a) * 3;
-              const known = Number.isFinite(crd[b]) || Number.isFinite(crd[b + 1]) || Number.isFinite(crd[b + 2]);
+              const known = Number.isFinite(crd[b]) && Number.isFinite(crd[b + 1]) && Number.isFinite(crd[b + 2]);
               if (!known) continue;
-              for (let k = 0; k < 3; k += 1) d[o + a * 3 + k] = Number.isNaN(crd[b + k]) ? 0 : crd[b + k] / 10;
+              for (let k = 0; k < 3; k += 1) d[o + a * 3 + k] = crd[b + k] / 10;
               d[o + 111 + a] = 1;
             }
           },
@@ -445,7 +450,8 @@ export function trunkSeqFeatures(batch, opts) {
               const g = grp[i * 37 + a];
               if (g === CRDGRP_UNKNOWN || g === CRDGRP_ABSOLUTE) continue;
               const b = (i * 37 + a) * 3;
-              for (let k = 0; k < 3; k += 1) d[o + a * 3 + k] = Number.isNaN(ic[b + k]) ? 0 : ic[b + k] / 10;
+              if (!Number.isFinite(ic[b]) || !Number.isFinite(ic[b + 1]) || !Number.isFinite(ic[b + 2])) continue;
+              for (let k = 0; k < 3; k += 1) d[o + a * 3 + k] = ic[b + k] / 10;
               d[o + 111 + a] = 1;
             }
           },
@@ -501,7 +507,8 @@ export function trunkSeqFeatures(batch, opts) {
           dim: 16,
           fill: (i, d, o) => {
             if (tokenType[i] !== TOKEN_TYPE_ATOMIZED) return;
-            const cls = Math.min(10, Math.max(0, charge[i * 37 + 1] + 4));
+            const raw = charge[i * 37 + 1];
+            const cls = Number.isFinite(raw) ? Math.min(10, Math.max(0, Math.trunc(raw) + 4)) : 4;
             embedRow(table, 16, cls, d, o);
           },
         };
@@ -513,7 +520,9 @@ export function trunkSeqFeatures(batch, opts) {
           dim: 16,
           fill: (i, d, o) => {
             if (tokenType[i] !== TOKEN_TYPE_ATOMIZED) return;
-            embedRow(table, 16, Math.min(127, Math.max(0, element[i * 37 + 1])), d, o);
+            const raw = element[i * 37 + 1];
+            const cls = Number.isFinite(raw) ? Math.min(127, Math.max(0, Math.trunc(raw))) : 0;
+            embedRow(table, 16, cls, d, o);
           },
         };
       }

@@ -13,7 +13,15 @@ import {
   UNIFIED_RESTYPE_ATOM37_MASK,
 } from '../../shared/rfd4p/encoding.js';
 import { COND } from '../../shared/rfd4p/features.js';
-import { layerNorm, linearLayer, multiheadAttnAndTransition, swiGluTransition } from './reference.js';
+import { resolveAutoencoderSpec, toCpuNormType } from '../../shared/rfd4p/model-spec.js';
+import {
+  applyNorm,
+  applyPairToSingle,
+  linearLayer,
+  multiheadAttnAndTransition,
+  pairReprUpdate,
+  swiGluTransition,
+} from './reference.js';
 
 const MASK_TOKEN = 0; // `<M>`
 const PREFIX = 'autoencoder.decoder';
@@ -22,6 +30,19 @@ function data(batch, key) {
   const v = batch[key];
   if (!v) throw new Error(`batch is missing '${key}'`);
   return v.data ?? v;
+}
+
+function getWeight(weights, key) {
+  const map = weights?.tensors ?? weights ?? {};
+  const w = map[`${PREFIX}.${key}`];
+  if (!w) throw new Error(`missing weight ${PREFIX}.${key}`);
+  return w.data ?? w;
+}
+
+function getOptionalWeight(weights, key) {
+  const map = weights?.tensors ?? weights ?? {};
+  const w = map[`${PREFIX}.${key}`];
+  return w ? (w.data ?? w) : null;
 }
 
 /** `compute_ae_masks`: attention over non-context tokens; emit tokens that carry latents. */
@@ -78,34 +99,60 @@ export function sequenceForDecoder(batch, n, seqLogits, nTypes = 147) {
  * @param {object} o.cfg bundle `config.autoencoder_config.nn_ae.decoder`
  * @returns {{coorsNm: Float32Array, residueType: Int32Array, emitMask: Uint8Array, atomMask: Uint8Array}}
  */
-export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg }) {
-  const W = (k) => {
-    const w = weights[`${PREFIX}.${k}`];
-    if (!w) throw new Error(`missing weight ${PREFIX}.${k}`);
-    return w.data ?? w;
-  };
-  const D = cfg.token_dim;
-  const C = cfg.dim_cond;
-  const nTypes = cfg.n_residue_types ?? 147;
+export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg, pairFeats = null }) {
+  const spec = resolveAutoencoderSpec('decoder', cfg, weights);
+  const D = spec.D;
+  const C = spec.C;
+  const nTypes = spec.nResidueTypes;
+  const norm = toCpuNormType(spec.normType);
   const { attn } = aeMasks(batch, n);
 
-  // c: empty cond factory -> ZeroFeat(128) -> two bias-free SwiGLU transitions (stays zero).
+  // c: empty cond factory -> ZeroFeat(C) -> two bias-free SwiGLU transitions (stays zero).
   let c = new Float32Array(n * C);
   c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_1`);
   c = swiGluTransition(c, attn, n, C, 2, weights, `${PREFIX}.transition_c_2`);
 
   const { data: feats, dim: fdim } = decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg });
-  let s = linearLayer(feats, n, fdim, W('init_repr_factory.linear_out.weight'), D);
+  let s = linearLayer(feats, n, fdim, getWeight(weights, 'init_repr_factory.linear_out.weight'), D);
   for (let i = 0; i < n; i += 1) if (!attn[i]) s.fill(0, i * D, (i + 1) * D);
 
-  for (let l = 0; l < cfg.nlayers; l += 1) {
-    s = multiheadAttnAndTransition(s, null, c, attn, n, D, cfg.pair_repr_dim, cfg.nheads, C, false, cfg.use_qkln ?? true,
-      'layer_norm', weights, `${PREFIX}.transformer_layers.${l}`);
+  let zPair = null;
+  if (spec.hasPairTrack) {
+    const P = spec.aePairDim;
+    const initPairW =
+      getOptionalWeight(weights, 'pair_repr_builder.init_repr_factory.linear_out.weight') ??
+      getOptionalWeight(weights, 'init_pair_repr_factory.linear_out.weight');
+    if (pairFeats && initPairW) {
+      zPair = linearLayer(pairFeats, n * n, pairFeats.length / (n * n), initPairW, P);
+    } else if (pairFeats && pairFeats.length === n * n * P) {
+      zPair = Float32Array.from(pairFeats);
+    } else {
+      zPair = new Float32Array(n * n * P);
+    }
+  }
+
+  for (let l = 0; l < spec.nLayers; l += 1) {
+    const hasBiasW = Boolean(
+      spec.hasPairTrack && spec.hasPairToSingle[l] && getOptionalWeight(weights, `transformer_layers.${l}.mhba.mha.to_bias.weight`),
+    );
+    s = multiheadAttnAndTransition(
+      s, hasBiasW ? zPair : null, c, attn, n, D, spec.aePairDim, spec.H, C, hasBiasW, spec.useQkNorm,
+      norm, weights, `${PREFIX}.transformer_layers.${l}`,
+    );
+    if (spec.hasPairTrack && spec.hasPairToSingle[l]) {
+      s = applyPairToSingle(s, zPair, attn, n, D, spec.aePairDim, weights, `${PREFIX}.pair_to_single.${l}`, norm);
+    }
+    if (spec.hasPairTrack && spec.hasPairUpdate[l]) {
+      zPair = pairReprUpdate(
+        s, zPair, attn, n, D, spec.aePairDim, spec.triMultC, spec.useTriMult, spec.pairWrite,
+        weights, `${PREFIX}.pair_update_layers.${l}`, 1e-5, spec.triMultGate,
+      );
+    }
   }
 
   const head = (name, out) => {
-    const h = layerNorm(s, n, D, W(`${name}.0.weight`), W(`${name}.0.bias`));
-    return linearLayer(h, n, D, W(`${name}.1.weight`), out);
+    const h = applyNorm(s, n, D, norm, getWeight(weights, `${name}.0.weight`), getOptionalWeight(weights, `${name}.0.bias`));
+    return linearLayer(h, n, D, getWeight(weights, `${name}.1.weight`), out, getOptionalWeight(weights, `${name}.1.bias`));
   };
   const logits = head('logit_linear', nTypes);
   const coorsFlat = head('struct_linear', 111);
@@ -120,15 +167,11 @@ export function decodeLatentsCpu(batch, { n, caNm, z, seq, weights, cfg }) {
  * cond_residue_type), `[n, 214]`, before `linear_out`.
  */
 export function decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg }) {
-  const W = (k) => {
-    const w = weights[`${PREFIX}.${k}`];
-    if (!w) throw new Error(`missing weight ${PREFIX}.${k}`);
-    return w.data ?? w;
-  };
   const nTypes = cfg.n_residue_types ?? 147;
   const latentDim = cfg.latent_z_dim ?? 32;
+  const ttDim = cfg.token_type_emb_dim ?? 32;
   const tokenType = data(batch, 'token_type');
-  const dims = { ca_coors_nm: 3, z_latent_seq: latentDim, token_type: 32, cond_residue_type: nTypes };
+  const dims = { ca_coors_nm: 3, z_latent_seq: latentDim, token_type: ttDim, cond_residue_type: nTypes };
   const fdim = cfg.feats_seq.reduce((s, f) => s + dims[f], 0);
   const feats = new Float32Array(n * fdim);
   for (let i = 0; i < n; i += 1) {
@@ -138,11 +181,11 @@ export function decoderSeqFeatures(batch, { n, caNm, z, seq, weights, cfg }) {
       if (f === 'ca_coors_nm') for (let k = 0; k < 3; k += 1) feats[o + k] = caNm[i * 3 + k];
       else if (f === 'z_latent_seq') for (let k = 0; k < latentDim; k += 1) feats[o + k] = z[i * latentDim + k];
       else if (f === 'token_type') {
-        const tab = W(`init_repr_factory.feat_creators.${idx}.embedding.weight`);
-        for (let k = 0; k < 32; k += 1) feats[o + k] = tab[tokenType[i] * 32 + k];
+        const tab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
+        for (let k = 0; k < ttDim; k += 1) feats[o + k] = tab[tokenType[i] * ttDim + k];
       } else if (f === 'cond_residue_type') {
         if (seq[i] !== MASK_TOKEN) {
-          const tab = W(`init_repr_factory.feat_creators.${idx}.embedding.weight`);
+          const tab = getWeight(weights, `init_repr_factory.feat_creators.${idx}.embedding.weight`);
           for (let k = 0; k < nTypes; k += 1) feats[o + k] = tab[seq[i] * nTypes + k];
         }
       } else throw new Error(`decoder feature ${f} not implemented`);

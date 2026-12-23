@@ -38,10 +38,12 @@ import numpy as np
 BLOCK = 64
 
 QUANTIZE_LAYER_RE = re.compile(
-    r"^(nn\.transformer_layers\.|nn\.pair_update_layers\.|"
-    r"autoencoder\.decoder\.transformer_layers\.|"
-    r"autoencoder\.encoder\.transformer_layers\.)"
+    r"^(nn\.transformer_layers\.|nn\.pair_update_layers\.|nn\.pair_to_single\.|"
+    r"autoencoder\.decoder\.transformer_layers\.|autoencoder\.decoder\.pair_update_layers\.|autoencoder\.decoder\.pair_to_single\.|"
+    r"autoencoder\.encoder\.transformer_layers\.|autoencoder\.encoder\.pair_update_layers\.|autoencoder\.encoder\.pair_to_single\.)"
 )
+
+MIN_F16_SCALE = np.float32(np.nextafter(np.float16(0), np.float16(1)))
 
 
 def parse_safetensors_header(f) -> tuple[int, dict, dict]:
@@ -91,7 +93,8 @@ def quantise_int8(values: np.ndarray, block: int = BLOCK) -> tuple[np.ndarray, n
     padded = -flat.size % block
     grid = np.concatenate([flat, np.zeros(padded, np.float32)]).reshape(-1, block) if padded else flat.reshape(-1, block)
     amax = np.abs(grid).max(axis=1, keepdims=True)
-    scale = (amax / 127.0).astype("<f2").astype(np.float32)
+    raw_scale = (amax / 127.0).astype("<f2").astype(np.float32)
+    scale = np.where((amax > 0) & (raw_scale == 0), MIN_F16_SCALE, raw_scale)
     safe = np.where(scale == 0, 1.0, scale)
     codes = np.clip(np.rint(grid / safe), -127, 127).astype(np.int8)
     return codes.reshape(-1)[: flat.size], scale.reshape(-1).astype("<f2")

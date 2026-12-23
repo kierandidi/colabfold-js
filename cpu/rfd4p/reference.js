@@ -13,6 +13,7 @@
 import { decodeLatentsCpu, formatSampleLocalLatents, sequenceForDecoder } from './decoder.js';
 import { encodeLatentsCpu } from './encoder.js';
 import { pairCondFeatures, pairFeatures, trunkCondFeatures, trunkSeqFeatures } from '../../shared/rfd4p/features.js';
+import { resolveTrunkSpec, toCpuNormType } from '../../shared/rfd4p/model-spec.js';
 import {
   DEFAULT_SAMPLING,
   flowEmitMasks,
@@ -148,11 +149,12 @@ export function adaptiveLayerNorm(x, cond, mask, rows, dim, condRows, dimCond, n
   const normedCond = applyNorm(cond, condRows, dimCond, normType, normCondW, normCondB, eps);
 
   const gammaW = getTensorData(weights, `${prefix}.to_gamma.0.weight`);
-  const gammaB = getTensorData(weights, `${prefix}.to_gamma.0.bias`);
+  const gammaB = getOptionalTensorData(weights, `${prefix}.to_gamma.0.bias`);
   const betaW = getTensorData(weights, `${prefix}.to_beta.weight`);
+  const betaB = getOptionalTensorData(weights, `${prefix}.to_beta.bias`);
 
   const gammaLinear = linearLayer(normedCond, condRows, dimCond, gammaW, dim, gammaB);
-  const beta = linearLayer(normedCond, condRows, dimCond, betaW, dim, null);
+  const beta = linearLayer(normedCond, condRows, dimCond, betaW, dim, betaB);
 
   const out = new Float32Array(rows * dim);
   for (let r = 0; r < rows; r += 1) {
@@ -174,7 +176,7 @@ export function adaptiveLayerNorm(x, cond, mask, rows, dim, condRows, dimCond, n
  */
 export function adaptiveOutputScale(x, cond, mask, rows, dim, dimCond, weights, prefix) {
   const w = getTensorData(weights, `${prefix}.to_adaln_zero_gamma.0.weight`);
-  const b = getTensorData(weights, `${prefix}.to_adaln_zero_gamma.0.bias`);
+  const b = getOptionalTensorData(weights, `${prefix}.to_adaln_zero_gamma.0.bias`);
   const gammaLinear = linearLayer(cond, rows, dimCond, w, dim, b);
   const out = new Float32Array(rows * dim);
   for (let r = 0; r < rows; r += 1) {
@@ -475,9 +477,22 @@ export function multiheadAttnAndTransition(
 
 /**
  * TriangleMultiplicativeUpdate (`Outgoing` or `Incoming`, `triangular_multiplicative_update.py`).
+ * Supports `triMultGate` (config `tri_mult_gate`) of `'sigmoid'` (default) or `'silu'`.
  */
-export function triangleMultiplicativeUpdate(z, pairMask, n, cZ, cHidden, direction, weights, prefix, eps = 1e-5) {
+export function triangleMultiplicativeUpdate(
+  z,
+  pairMask,
+  n,
+  cZ,
+  cHidden,
+  direction,
+  weights,
+  prefix,
+  eps = 1e-5,
+  triMultGate = 'sigmoid'
+) {
   const rows = n * n;
+  const gateFn = triMultGate === 'silu' ? silu : sigmoid;
   const lnInW = getTensorData(weights, `${prefix}.layer_norm_in.weight`);
   const lnInB = getOptionalTensorData(weights, `${prefix}.layer_norm_in.bias`);
   const zNorm = layerNorm(z, rows, cZ, lnInW, lnInB, eps);
@@ -502,8 +517,8 @@ export function triangleMultiplicativeUpdate(z, pairMask, n, cZ, cHidden, direct
     if (pairMask && pairMask[r] === 0) continue;
     const base = r * cHidden;
     for (let c = 0; c < cHidden; c += 1) {
-      a[base + c] = aP[base + c] * sigmoid(aG[base + c]);
-      b[base + c] = bP[base + c] * sigmoid(bG[base + c]);
+      a[base + c] = aP[base + c] * gateFn(aG[base + c]);
+      b[base + c] = bP[base + c] * gateFn(bG[base + c]);
     }
   }
 
@@ -553,7 +568,49 @@ export function triangleMultiplicativeUpdate(z, pairMask, n, cZ, cHidden, direct
 
   const out = new Float32Array(rows * cZ);
   for (let i = 0; i < rows * cZ; i += 1) {
-    out[i] = xProj[i] * sigmoid(gProj[i]);
+    out[i] = xProj[i] * gateFn(gProj[i]);
+  }
+  return out;
+}
+
+/**
+ * Optional standalone `pair_to_single` projection: pool masked pair rows `z[i, :, :]` and project into `s[i, :]`.
+ */
+export function applyPairToSingle(s, z, mask, n, tokenDim, pairDim, weights, prefix, normType = 'layer_norm', eps = 1e-5) {
+  const linW =
+    getOptionalTensorData(weights, `${prefix}.linear.weight`) ??
+    getOptionalTensorData(weights, `${prefix}.weight`);
+  if (!linW || !z) return s;
+  const linB =
+    getOptionalTensorData(weights, `${prefix}.linear.bias`) ??
+    getOptionalTensorData(weights, `${prefix}.bias`);
+  const normW =
+    getOptionalTensorData(weights, `${prefix}.norm.weight`) ??
+    getOptionalTensorData(weights, `${prefix}.layer_norm.weight`);
+  const normB =
+    getOptionalTensorData(weights, `${prefix}.norm.bias`) ??
+    getOptionalTensorData(weights, `${prefix}.layer_norm.bias`);
+
+  const pooled = new Float32Array(n * pairDim);
+  let validCount = 0;
+  for (let j = 0; j < n; j += 1) if (!mask || mask[j]) validCount += 1;
+  const invN = validCount > 0 ? 1 / validCount : 0;
+  for (let i = 0; i < n; i += 1) {
+    if (mask && !mask[i]) continue;
+    const dst = i * pairDim;
+    for (let j = 0; j < n; j += 1) {
+      if (mask && !mask[j]) continue;
+      const src = (i * n + j) * pairDim;
+      for (let d = 0; d < pairDim; d += 1) pooled[dst + d] += z[src + d] * invN;
+    }
+  }
+  const normed = normW ? applyNorm(pooled, n, pairDim, normType, normW, normB, eps) : pooled;
+  const delta = linearLayer(normed, n, pairDim, linW, tokenDim, linB);
+  const out = Float32Array.from(s);
+  for (let i = 0; i < n; i += 1) {
+    if (mask && !mask[i]) continue;
+    const base = i * tokenDim;
+    for (let d = 0; d < tokenDim; d += 1) out[base + d] += delta[base + d];
   }
   return out;
 }
@@ -573,7 +630,8 @@ export function pairReprUpdate(
   pairWrite,
   weights,
   prefix,
-  eps = 1e-5
+  eps = 1e-5,
+  triMultGate = 'sigmoid'
 ) {
   const rows = n * n;
   const pairMask = new Uint8Array(rows);
@@ -592,10 +650,11 @@ export function pairReprUpdate(
   }
 
   const lnInW = getTensorData(weights, `${prefix}.layer_norm_in.weight`);
-  const lnInB = getTensorData(weights, `${prefix}.layer_norm_in.bias`);
+  const lnInB = getOptionalTensorData(weights, `${prefix}.layer_norm_in.bias`);
   const xNorm = layerNorm(xMasked, n, tokenDim, lnInW, lnInB, eps);
   const linXW = getTensorData(weights, `${prefix}.linear_x.weight`);
-  const pij = linearLayer(xNorm, n, tokenDim, linXW, pairDim * 2, null);
+  const linXB = getOptionalTensorData(weights, `${prefix}.linear_x.bias`);
+  const pij = linearLayer(xNorm, n, tokenDim, linXW, pairDim * 2, linXB);
 
   let z = new Float32Array(rows * pairDim);
   for (let i = 0; i < n; i += 1) {
@@ -620,6 +679,12 @@ export function pairReprUpdate(
   }
 
   if (useTriMult) {
+    const outSub = getOptionalTensorData(weights, `${prefix}.tri_mult_out.linear_a_p.weight`)
+      ? `${prefix}.tri_mult_out`
+      : `${prefix}.tri_mult_outgoing`;
+    const inSub = getOptionalTensorData(weights, `${prefix}.tri_mult_in.linear_a_p.weight`)
+      ? `${prefix}.tri_mult_in`
+      : `${prefix}.tri_mult_incoming`;
     const triOut = triangleMultiplicativeUpdate(
       z,
       pairMask,
@@ -628,8 +693,9 @@ export function pairReprUpdate(
       triMultC,
       'outgoing',
       weights,
-      `${prefix}.tri_mult_out`,
-      eps
+      outSub,
+      eps,
+      triMultGate
     );
     for (let r = 0; r < rows; r += 1) {
       if (!pairMask[r]) continue;
@@ -645,8 +711,9 @@ export function pairReprUpdate(
       triMultC,
       'incoming',
       weights,
-      `${prefix}.tri_mult_in`,
-      eps
+      inSub,
+      eps,
+      triMultGate
     );
     for (let r = 0; r < rows; r += 1) {
       if (!pairMask[r]) continue;
@@ -657,25 +724,27 @@ export function pairReprUpdate(
 
   // PairTransition (`transition_out`)
   const trPrefix = `${prefix}.transition_out`;
-  const trLnW = getTensorData(weights, `${trPrefix}.layer_norm.weight`);
-  const trLnB = getTensorData(weights, `${trPrefix}.layer_norm.bias`);
-  const zTrNorm = layerNorm(z, rows, pairDim, trLnW, trLnB, eps);
-  const l1W = getTensorData(weights, `${trPrefix}.linear_1.weight`);
-  const l1B = getTensorData(weights, `${trPrefix}.linear_1.bias`);
-  const l2W = getTensorData(weights, `${trPrefix}.linear_2.weight`);
-  const l2B = getTensorData(weights, `${trPrefix}.linear_2.bias`);
+  const trLnW = getOptionalTensorData(weights, `${trPrefix}.layer_norm.weight`);
+  if (trLnW) {
+    const trLnB = getOptionalTensorData(weights, `${trPrefix}.layer_norm.bias`);
+    const zTrNorm = layerNorm(z, rows, pairDim, trLnW, trLnB, eps);
+    const l1W = getTensorData(weights, `${trPrefix}.linear_1.weight`);
+    const l1B = getOptionalTensorData(weights, `${trPrefix}.linear_1.bias`);
+    const l2W = getTensorData(weights, `${trPrefix}.linear_2.weight`);
+    const l2B = getOptionalTensorData(weights, `${trPrefix}.linear_2.bias`);
 
-  const hiddenDim = l1B.length;
-  const h = linearLayer(zTrNorm, rows, pairDim, l1W, hiddenDim, l1B);
-  for (let i = 0; i < h.length; i += 1) {
-    if (h[i] < 0) h[i] = 0;
-  }
-  const trOut = linearLayer(h, rows, hiddenDim, l2W, pairDim, l2B);
-  for (let r = 0; r < rows; r += 1) {
-    if (!pairMask[r]) continue;
-    const base = r * pairDim;
-    for (let d = 0; d < pairDim; d += 1) {
-      z[base + d] += trOut[base + d];
+    const hiddenDim = l1B ? l1B.length : l1W.length / pairDim;
+    const h = linearLayer(zTrNorm, rows, pairDim, l1W, hiddenDim, l1B);
+    for (let i = 0; i < h.length; i += 1) {
+      if (h[i] < 0) h[i] = 0;
+    }
+    const trOut = linearLayer(h, rows, hiddenDim, l2W, pairDim, l2B);
+    for (let r = 0; r < rows; r += 1) {
+      if (!pairMask[r]) continue;
+      const base = r * pairDim;
+      for (let d = 0; d < pairDim; d += 1) {
+        z[base + d] += trOut[base + d];
+      }
     }
   }
 
@@ -701,14 +770,16 @@ function tensorData(batch, key) {
  * @param {{insertion?: boolean}} [opts]
  */
 export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {}) {
-  const D = cfg.token_dim ?? 768;
-  const P = cfg.pair_repr_dim ?? 384;
-  const C = cfg.dim_cond ?? 256;
-  const PC = cfg.pair_cond_factory_dim ?? 256;
-  const TRI = cfg.tri_mult_c ?? 256;
-  const H = cfg.nheads ?? 12;
-  const norm = 'rmsnorm_torch';
+  const spec = resolveTrunkSpec(cfg, weights);
+  const D = spec.D;
+  const P = spec.pairDim;
+  const C = spec.C;
+  const PC = spec.pairCondDim;
+  const TRI = spec.triMultC;
+  const H = spec.H;
+  const norm = toCpuNormType(spec.normType);
   const W = (k) => getTensorData(weights, k);
+  const Wopt = (k) => getOptionalTensorData(weights, k);
 
   const pairMask = new Uint8Array(n * n);
   for (let i = 0; i < n; i += 1) {
@@ -734,51 +805,78 @@ export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {
     if (!mask[i]) sInit.fill(0, i * D, (i + 1) * D);
   }
 
-  let zInit = linearLayer(
-    f.pair,
-    n * n,
-    f.pair.length / (n * n),
-    W('nn.pair_repr_builder.init_repr_factory.linear_out.weight'),
-    P,
-  );
-  zInit = applyNorm(zInit, n * n, P, norm, W('nn.pair_repr_builder.init_repr_factory.ln_out.weight'));
-  for (let r = 0; r < n * n; r += 1) {
-    if (!pairMask[r]) zInit.fill(0, r * P, (r + 1) * P);
+  let zInit = null;
+  if (P > 0) {
+    zInit = linearLayer(
+      f.pair,
+      n * n,
+      f.pair.length / (n * n),
+      W('nn.pair_repr_builder.init_repr_factory.linear_out.weight'),
+      P,
+    );
+    zInit = applyNorm(
+      zInit,
+      n * n,
+      P,
+      norm,
+      W('nn.pair_repr_builder.init_repr_factory.ln_out.weight'),
+      Wopt('nn.pair_repr_builder.init_repr_factory.ln_out.bias'),
+    );
+    for (let r = 0; r < n * n; r += 1) {
+      if (!pairMask[r]) zInit.fill(0, r * P, (r + 1) * P);
+    }
+
+    let zCond = linearLayer(
+      f.pairCond,
+      1,
+      f.pairCond.length,
+      W('nn.pair_repr_builder.cond_factory.linear_out.weight'),
+      PC,
+    );
+    zCond = applyNorm(
+      zCond,
+      1,
+      PC,
+      norm,
+      W('nn.pair_repr_builder.cond_factory.ln_out.weight'),
+      Wopt('nn.pair_repr_builder.cond_factory.ln_out.bias'),
+    );
+    zInit = adaptiveLayerNorm(zInit, zCond, pairMask, n * n, P, 1, PC, norm, weights, 'nn.pair_repr_builder.adaln');
   }
 
-  let zCond = linearLayer(
-    f.pairCond,
-    1,
-    f.pairCond.length,
-    W('nn.pair_repr_builder.cond_factory.linear_out.weight'),
-    PC,
-  );
-  zCond = applyNorm(zCond, 1, PC, norm, W('nn.pair_repr_builder.cond_factory.ln_out.weight'));
-  zInit = adaptiveLayerNorm(zInit, zCond, pairMask, n * n, P, 1, PC, norm, weights, 'nn.pair_repr_builder.adaln');
-
   let s = new Float32Array(n * D);
-  let z = new Float32Array(n * n * P);
-  const cycles = Math.max(1, nRecycle);
+  let z = P > 0 ? new Float32Array(n * n * P) : null;
+  const cycles = spec.heads.recycling ? Math.max(1, nRecycle) : 1;
 
   for (let cycle = 0; cycle < cycles; cycle += 1) {
-    const sNormed = applyNorm(s, n, D, norm, W('nn.s_cycle_norm.weight'));
-    const sDelta = linearLayer(sNormed, n, D, W('nn.s_cycle_proj.weight'), D);
-    const sIn = new Float32Array(n * D);
-    for (let k = 0; k < sIn.length; k += 1) sIn[k] = sInit[k] + sDelta[k];
+    let sIn;
+    let zIn = null;
+    if (spec.heads.recycling) {
+      const sNormed = applyNorm(s, n, D, norm, W('nn.s_cycle_norm.weight'), Wopt('nn.s_cycle_norm.bias'));
+      const sDelta = linearLayer(sNormed, n, D, W('nn.s_cycle_proj.weight'), D);
+      sIn = new Float32Array(n * D);
+      for (let k = 0; k < sIn.length; k += 1) sIn[k] = sInit[k] + sDelta[k];
 
-    const zNormed = applyNorm(z, n * n, P, norm, W('nn.z_cycle_norm.weight'));
-    const zDelta = linearLayer(zNormed, n * n, P, W('nn.z_cycle_proj.weight'), P);
-    const zIn = new Float32Array(n * n * P);
-    for (let k = 0; k < zIn.length; k += 1) zIn[k] = zInit[k] + zDelta[k];
+      if (P > 0) {
+        const zNormed = applyNorm(z, n * n, P, norm, W('nn.z_cycle_norm.weight'), Wopt('nn.z_cycle_norm.bias'));
+        const zDelta = linearLayer(zNormed, n * n, P, W('nn.z_cycle_proj.weight'), P);
+        zIn = new Float32Array(n * n * P);
+        for (let k = 0; k < zIn.length; k += 1) zIn[k] = zInit[k] + zDelta[k];
+      }
+    } else {
+      sIn = Float32Array.from(sInit);
+      zIn = zInit ? Float32Array.from(zInit) : null;
+    }
 
     const c = cycle === 0 ? c0 : c1;
     s = sIn;
     z = zIn;
 
-    for (let i = 0; i < cfg.nlayers; i += 1) {
+    for (let i = 0; i < spec.nLayers; i += 1) {
+      const hasBiasW = Boolean(P > 0 && spec.hasPairToSingle[i] && Wopt(`nn.transformer_layers.${i}.mhba.mha.to_bias.weight`));
       s = multiheadAttnAndTransition(
         s,
-        z,
+        hasBiasW ? z : null,
         c,
         mask,
         n,
@@ -786,32 +884,63 @@ export function forwardTrunkCpu(n, f, mask, weights, cfg, nRecycle = 1, opts = {
         P,
         H,
         C,
-        true,
-        true,
+        hasBiasW,
+        spec.useQkNorm,
         norm,
         weights,
         `nn.transformer_layers.${i}`,
       );
-      if (cfg.update_pair_repr && i < cfg.nlayers - 1 && i % (cfg.update_pair_repr_every_n ?? 2) === 0) {
-        z = pairReprUpdate(s, z, mask, n, D, P, TRI, true, 'hadamard', weights, `nn.pair_update_layers.${i}`);
+      if (P > 0 && spec.hasPairToSingle[i]) {
+        s = applyPairToSingle(s, z, mask, n, D, P, weights, `nn.pair_to_single.${i}`, norm);
+      }
+      if (P > 0 && spec.hasPairUpdate[i]) {
+        z = pairReprUpdate(
+          s,
+          z,
+          mask,
+          n,
+          D,
+          P,
+          TRI,
+          spec.useTriMult,
+          spec.pairWrite,
+          weights,
+          `nn.pair_update_layers.${i}`,
+          1e-5,
+          spec.triMultGate,
+        );
       }
     }
   }
 
-  const sCaNorm = applyNorm(s, n, D, norm, W('nn.ca_linear.0.weight'));
-  const bbCa = linearLayer(sCaNorm, n, D, W('nn.ca_linear.1.weight'), 3);
+  const sCaNorm = applyNorm(s, n, D, norm, W('nn.ca_linear.0.weight'), Wopt('nn.ca_linear.0.bias'));
+  const bbCa = linearLayer(sCaNorm, n, D, W('nn.ca_linear.1.weight'), 3, Wopt('nn.ca_linear.1.bias'));
 
-  const sLlNorm = applyNorm(s, n, D, norm, W('nn.local_latents_linear.0.weight'));
-  const localLatents = linearLayer(sLlNorm, n, D, W('nn.local_latents_linear.1.weight'), 32);
+  const sLlNorm = applyNorm(s, n, D, norm, W('nn.local_latents_linear.0.weight'), Wopt('nn.local_latents_linear.0.bias'));
+  const localLatents = linearLayer(
+    sLlNorm,
+    n,
+    D,
+    W('nn.local_latents_linear.1.weight'),
+    spec.latentDim,
+    Wopt('nn.local_latents_linear.1.bias'),
+  );
 
-  const sSeqNorm = applyNorm(s, n, D, norm, W('nn.sequence_readout.0.weight'));
-  const logits = linearLayer(sSeqNorm, n, D, W('nn.sequence_readout.1.weight'), 147);
+  let logits = null;
+  if (spec.heads.sequenceReadout) {
+    const sSeqNorm = applyNorm(s, n, D, norm, W('nn.sequence_readout.0.weight'), Wopt('nn.sequence_readout.0.bias'));
+    logits = linearLayer(
+      sSeqNorm,
+      n,
+      D,
+      W('nn.sequence_readout.1.weight'),
+      spec.nResidueTypes,
+      Wopt('nn.sequence_readout.1.bias'),
+    );
+  }
 
   let insertion = null;
-  // Plain projections of s, matching webgpu/rfd4p/trunk.js (insQ/insK, no norm). This looked for
-  // `nn.insertion_q_proj.0.weight` — a norm/linear pair that the exported checkpoint does not contain — so the
-  // guard never passed and the reference silently skipped the insertion head, leaving the GPU path unchecked.
-  if (opts.insertion && getOptionalTensorData(weights, 'nn.insertion_q_proj.weight')) {
+  if (opts.insertion && spec.heads.insertion) {
     const q = linearLayer(s, n, D, W('nn.insertion_q_proj.weight'), D);
     const k = linearLayer(s, n, D, W('nn.insertion_k_proj.weight'), D);
     const scale = 1 / Math.sqrt(D);
