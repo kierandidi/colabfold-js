@@ -6,18 +6,18 @@
  * (tools/gpu/fold-bioemu2.js), so the two cannot hand the featuriser different
  * inputs for the same job.
  */
-import { ccdUrl } from "../af3/featurise/ccd-component.js";
+import { ccdUrl, userCcdMap } from "../af3/featurise/ccd-component.js";
 import { STANDARD_COMPONENTS } from "../af3/featurise/standard-components.js";
 import { smilesComponent } from "../chem/component.js";
 import { inchiRoundTrip } from "../chem/inchi-roundtrip.js";
 import { CROSSLINKER_COMPONENTS } from "../chem/crosslinkers.js";
 
 /**
- * Every component a job names, fetched once: `local(code)` first (a URL or null -
- * the tools read tools/fixtures/ccd), then the PDB's own server.
+ * Every component a job names, fetched once: the job's inline `userCcd` first,
+ * then `local(code)` (a URL or null - the tools read tools/fixtures/ccd), then the PDB's own server.
  * @returns {Promise<(code: string) => string>} the featuriser's `ccd`
  */
-export async function fetchComponents(job, { local = () => null, signal } = {}) {
+export async function fetchComponents(job, { local = () => null, signal, userCcd = job.userCcd } = {}) {
   const codes = new Set();
   for (const chain of job.chains) {
     for (const m of chain.modifications ?? []) codes.add(m.code);
@@ -26,9 +26,15 @@ export async function fetchComponents(job, { local = () => null, signal } = {}) 
     if (chain.kind === "rna" && /N/.test(chain.sequence)) codes.add("N");
     if (chain.kind === "dna" && /N/.test(chain.sequence)) codes.add("DN");
   }
+  const user = userCcdMap(userCcd);
   const texts = new Map();
+  for (const code of codes) {
+    const inline = user.get(code.toUpperCase());
+    if (inline !== undefined) texts.set(code, inline);
+  }
   // (a crosslinker's bridge, XL-<name>, is built in and is no PDB entry: the featuriser reads it itself)
-  await Promise.all([...codes].filter((code) => STANDARD_COMPONENTS[code] === undefined
+  await Promise.all([...codes].filter((code) => !texts.has(code)
+                                         && STANDARD_COMPONENTS[code] === undefined
                                          && CROSSLINKER_COMPONENTS[code] === undefined).map(async (code) => {
     const nearby = local(code);
     let response = nearby ? await fetch(nearby, { signal }) : null;
@@ -36,7 +42,7 @@ export async function fetchComponents(job, { local = () => null, signal } = {}) 
     if (!response.ok) throw new Error(`No chemical component ${code} at the PDB (${response.status})`);
     texts.set(code, await response.text());
   }));
-  return (code) => texts.get(code);
+  return (code) => texts.get(code) ?? user.get(code.toUpperCase());
 }
 
 const SYMBOLS = ["H", "HE", "LI", "BE", "B", "C", "N", "O", "F", "NE", "NA", "MG", "AL", "SI", "P", "S", "CL", "AR",
