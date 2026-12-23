@@ -15,6 +15,9 @@ import { af3HasClashFromBatch, mol1RebuildCterminalOxygens, protenixHasClashFrom
 import { af3ContactBins, af3ContactClasses } from "../shared/af3/featurise/contact-classes.js";
 import { buildTargetFeat } from "../webgpu/af3/fold.js";
 import { attentionSource } from "../webgl/esmc/tower.js";
+import { ATOM_FEATURES } from "../webgl/esmfold2/atom-transformer.js";
+import { foldEsmfold2 } from "../webgl/esmfold2/model/fold.js";
+import { tokenBondSource } from "../webgl/esmfold2/pair-features.js";
 import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask } from "../shared/heads/tm-score.js";
 import { boltzTemplateMap, buildTemplate, gemmiMatchString, pdbSeqres, residuesFromCif } from "../fold/input/template-source.js";
 import { parseCIFAtoms, parseCIFPolySeq } from "../shared/input/mmcif-atoms.js";
@@ -459,6 +462,28 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
       mapping: [[0, 0], [1, 1], [2, 2], [3, 3]],
     });
     assert.deepEqual(Array.from(reorderedBuilt.slot.aatype), [0, 15, 7, 19]);
+    // O(N + M) uniqueSubseq: ambiguous ALA×28 MET×2 vs observed ALA×14 MSE (all label_seq_id='.') resolves in < 50 ms
+    const ambPoly = [...Array.from({ length: 28 }, (_, k) => [1, k + 1, "ALA"]), [1, 29, "MET"], [1, 30, "MET"]];
+    const mkUnlabelled = (id0, grp, comp, authSeq, x0) => [
+      `${grp} ${id0} N . ${comp} A 1 . ? ${x0} 0 0 1 ${authSeq} ${comp} A N`,
+      `${grp} ${id0 + 1} CA . ${comp} A 1 . ? ${x0 + 1.4} 0 0 1 ${authSeq} ${comp} A CA`,
+      `${grp} ${id0 + 2} C . ${comp} A 1 . ? ${x0 + 2.5} 1 0 1 ${authSeq} ${comp} A C`,
+    ];
+    const ambRows = [
+      ...Array.from({ length: 14 }, (_, k) => mkUnlabelled(k * 3 + 1, "ATOM", "ALA", k + 1, k * 4)).flat(),
+      ...mkUnlabelled(43, "HETATM", "MSE", 15, 56),
+    ];
+    const ambT0 = performance.now();
+    const ambRes = residuesFromCif(mkCif(ambPoly, ambRows), "A", af3Policy);
+    const ambElapsed = performance.now() - ambT0;
+    assert.ok(ambElapsed < 50, `ambiguous subsequence took ${ambElapsed.toFixed(1)} ms`);
+    assert.equal(ambRes.sequence, `${"A".repeat(14)}M`);
+    assert.ok(ambRes.residues.every((r) => !Number.isInteger(r.labelSeq)));
+    // Pass 2 unique subsequence when Pass 1 cannot disambiguate (repeated ALA across unresolved GLY gap)
+    const uniqGapRes = residuesFromCif(mkCif([[1, 1, "ALA"], [1, 2, "GLY"], [1, 3, "ALA"]], [
+      ...mkUnlabelled(1, "ATOM", "ALA", 1, 0), ...mkUnlabelled(4, "ATOM", "ALA", 3, 8),
+    ]), "A", af3Policy);
+    assert.deepEqual(uniqGapRes.residues.map((r) => r.labelSeq), [1, 2, 3]);
     // Unlabelled MET template (no label_seq_id column) + free SEP excludes free SEP and preserves Chai-1 coverage
     const unlabelledMetFreeSep = [
       "data_unlabelled_met_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",
@@ -786,17 +811,138 @@ describe("Round-7 stock-parity contracts (AF3, Protenix v1/v2, Mol-1, ESMFold2)"
     }
   });
 
-  it("enforces ESMFold2 WebGL2 multi-chain sequenceId masking and confidence token-bond bias contracts", () => {
+  it("enforces ESMFold2 WebGL2 multi-chain sequenceId masking (both passes) and confidence token-bond bias bindings", () => {
+    // 1. Both attention shader variants (wide & lanewise) emit sequenceId guards in BOTH max and value-accumulation loops
+    const guardRe = /if \(int\(round\(fetch1\(seqIdTex, j\)\)\) != rowSeq\) continue;/;
+    const evalEmittedAttention = (src, q, k, v, seqId) => {
+      const loops = src.split("for (int j = 0; j < ROWS; ++j) {").slice(1);
+      assert.equal(loops.length, 2, "attention shader must have both max and value-accumulation j-loops");
+      const guardMax = guardRe.test(loops[0]);
+      const guardAcc = guardRe.test(loops[1]);
+      const rows = q.length, scale = 1 / Math.sqrt(q[0].length);
+      return q.map((qi, row) => {
+        const dot = (j) => qi.reduce((s, x, d) => s + x * k[j][d], 0) * scale;
+        let largest = -1e30;
+        for (let j = 0; j < rows; j += 1) {
+          if (guardMax && seqId[j] !== seqId[row]) continue;
+          largest = Math.max(largest, dot(j));
+        }
+        let total = 0, gathered = 0;
+        for (let j = 0; j < rows; j += 1) {
+          if (guardAcc && seqId[j] !== seqId[row]) continue;
+          const w = Math.exp(dot(j) - largest);
+          total += w;
+          gathered += w * v[j];
+        }
+        return gathered / total;
+      });
+    };
     for (const lanewise of [false, true]) {
-      const masked = attentionSource(6, 1, 64, lanewise, true);
-      const unmasked = attentionSource(6, 1, 64, lanewise, false);
+      const masked = attentionSource(2, 1, 4, lanewise, true);
+      const unmasked = attentionSource(2, 1, 4, lanewise, false);
       assert.match(masked, /uniform sampler2D seqIdTex;/);
-      assert.match(masked, /if \(int\(round\(fetch1\(seqIdTex, j\)\)\) != rowSeq\) continue;/);
       assert.doesNotMatch(unmasked, /seqIdTex/);
+      // Equal logits + values [0, 2] catches dropping the 2nd (value-accumulation) guard (would give [1, 1])
+      assert.deepEqual(evalEmittedAttention(masked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1, 0, 0, 0]], [0, 2], [0, 1]), [0, 2]);
+      // Huge foreign logit catches dropping the 1st (max) guard (would underflow exp and give NaN)
+      assert.deepEqual(evalEmittedAttention(masked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1000, 0, 0, 0]], [0, 2], [0, 1]), [0, 2]);
+      // Unmasked variant attends across sequences
+      assert.deepEqual(evalEmittedAttention(unmasked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1, 0, 0, 0]], [0, 2], [0, 1]), [1, 1]);
     }
-    const ef2Fold = readFileSync(new URL("../webgl/esmfold2/model/fold.js", import.meta.url), "utf8");
-    assert.match(ef2Fold, /sequenceId:\s*lm\.sequenceId/);
-    assert.match(ef2Fold, /tokenBondSource\(tokens,\s*channels\)/);
-    assert.match(ef2Fold, /pairBias:\s*confidencePairBias/);
+    // 2. Drive real foldEsmfold2 with a lightweight spy execution verifying seqIdTex + confidencePairBias bondTex wiring
+    const features = featuriseForEsmfold2("A:A");
+    const runSpy = (withTokenBonds) => {
+      const dispatches = [], uploads = [];
+      let nextId = 1;
+      const mkTensor = (elements, label, data = new Float32Array(elements)) => ({ id: nextId++, elements, label, data });
+      const exec = {
+        noAttendDot4: false, noLinearBlock: true,
+        upload: (values, label) => { const t = mkTensor(values.length, label, Float32Array.from(values)); uploads.push(t); return t; },
+        allocate: (elements, label) => mkTensor(elements, label),
+        zeros: (elements, label) => mkTensor(elements, label),
+        dispatch: (op) => { dispatches.push(op); return op.output; },
+        read: (t) => t.data,
+        release: () => {},
+      };
+      const sz = {
+        "final_norm/scale": 8, "lm/norm/scale": 8, "lm/norm/offset": 8,
+        "blocks/0/attn_norm/scale": 8, "blocks/0/attn_norm/offset": 8, "blocks/0/q_norm/scale": 8,
+        "blocks/0/k_norm/scale": 8, "blocks/0/ffn_norm/scale": 8, "blocks/0/ffn_norm/offset": 8,
+        "lm/projection/weights": 32, "lm/downproject/weights": 16, "lm/pair_mlp_1/weights": 32, "lm/pair_mlp_2/weights": 16,
+        "blocks/0/qkv/weights": 192, "blocks/0/attn_out/weights": 64, "blocks/0/fc1/weights": 64, "blocks/0/fc2/weights": 32,
+        atomLinear: ATOM_FEATURES * 4, coordsLinear: 24, atomToToken: 16, tokenToAtom: 16, outputLinear: 12,
+        projection: 16, weights: 16, sProjection: 69 * 4, zProjection: 32, zInputNormScale: 8, zInputNormOffset: 8,
+        sInputNormScale: 69, sInputNormOffset: 69, noiseProjection: 16, singleToToken: 16,
+        sInputsNormScale: 69, sInputsNormOffset: 69, zNormScale: 4, zNormOffset: 4,
+        sToZ: 69 * 4, sToZTranspose: 69 * 4, sToZProdIn1: 69 * 4, sToZProdIn2: 69 * 4, sToZProdOut: 16,
+        poolingAttention: 4, poolingOutput: 16, pae: 16,
+      };
+      const emptyArrays = new Set(["blocks", "sTransitions", "zTransitions", "tokenBlocks"]);
+      const deepWeights = (prefix) => new Proxy({}, {
+        get: (_, key) => {
+          const k = String(key);
+          if (emptyArrays.has(k)) return [];
+          if (k === "conditioning") return deepWeights(`${prefix}.conditioning`);
+          return mkTensor(sz[k] ?? 4, `${prefix}.${k}`);
+        },
+      });
+      const tokenBondsWeight = mkTensor(4, "w.featuriser.tokenBonds", Float32Array.from([3, 5, 7, 11]));
+      const weights = {
+        atomEncoder: deepWeights("atomEncoder"),
+        featuriser: { relativePosition: mkTensor(4, "w.featuriser.relPos"), tokenBonds: withTokenBonds ? tokenBondsWeight : undefined },
+        recycle: deepWeights("recycle"),
+        distogram: deepWeights("distogram"),
+        diffusionEncoder: deepWeights("diffEnc"),
+        diffusionDecoder: deepWeights("diffDec"),
+        denoiser: deepWeights("denoiser"),
+        hostFourier: { weights: new Float32Array(4), offsets: new Float32Array(4) },
+        confidence: new Proxy({
+          pairChannels: 4, singleChannels: 4, singleInputs: 69, paeBins: 4, plddtBins: 4, maxAtomsPerToken: 23,
+          boundaries: mkTensor(4, "w.conf.edges"),
+        }, { get: (t, k) => (k in t ? t[k] : mkTensor(sz[String(k)] ?? 4, `w.conf.${String(k)}`)) }),
+        confidenceBlocks: [], trunkBlocks: [],
+      };
+      foldEsmfold2(exec, {
+        features,
+        shape: { pairChannels: 4, atomChannels: 4, atomHeads: 1, atomBlocks: 0, tokenChannels: 4, tokenChannels2: 4,
+          singleInputs: 69, distogramBins: 4, atomWindow: 4, transitionMultiplier: 2, tokenHeads: 1, sigmaData: 16 },
+        tower: deepWeights("tower"),
+        towerDims: { model: 8, heads: 1, ffn: 4, layers: 1, pair: 4 },
+        towerCombine: new Float32Array([0, 0]),
+        weights, loops: 0, steps: 1, towerBlocks: 1, trunkBlocks: [],
+      });
+      return { dispatches, uploads, tokenBondsWeight };
+    };
+    const withBonds = runSpy(true);
+    const attendOp = withBonds.dispatches.find((d) => d.label.startsWith("esmc.attend:"));
+    assert.ok(attendOp?.inputs.seqIdTex, "foldEsmfold2 must bind seqIdTex on multi-chain ESMC attention");
+    assert.deepEqual(Array.from(attendOp.inputs.seqIdTex.data), [0, 0, 0, 1, 1, 1]);
+    const relOp = withBonds.dispatches.findLast((d) => d.label.startsWith("ef2.relative:"));
+    const bondsTensor = withBonds.uploads.find((u) => u.label === "ef2.bonds");
+    const biasOp = withBonds.dispatches.find((d) => d.label.startsWith("ef2.confidence-pair-bias:"));
+    const confAssembleOp = withBonds.dispatches.find((d) => d.label.startsWith("ef2.conf.assemble:"));
+    const diffConcatOp = withBonds.dispatches.find((d) => d.label.startsWith("ef2.diffusion.concat:"));
+    assert.ok(biasOp && relOp && bondsTensor && confAssembleOp && diffConcatOp);
+    assert.equal(diffConcatOp.inputs.rightTex, relOp.output);
+    assert.equal(biasOp.source, tokenBondSource(features.tokens, 4));
+    assert.equal(biasOp.inputs.baseTex, relOp.output);
+    assert.equal(biasOp.inputs.bondTex, bondsTensor);
+    assert.notEqual(biasOp.inputs.bondTex, biasOp.inputs.baseTex);
+    assert.equal(biasOp.inputs.weightTex, withBonds.tokenBondsWeight);
+    assert.equal(confAssembleOp.inputs.biasTex, biasOp.output);
+    assert.notEqual(confAssembleOp.inputs.biasTex, relOp.output);
+    // Evaluate tokenBondSource binding semantics directly on distinct base/bond values (swapping bondTex->baseTex fails)
+    relOp.output.data.fill(10);
+    bondsTensor.data.set([0, 1, 1, 0]);
+    const evalTokenBond = (op, pair, c) =>
+      op.inputs.baseTex.data[pair * 4 + c] + op.inputs.bondTex.data[pair] * op.inputs.weightTex.data[c];
+    assert.deepEqual([0, 1, 2, 3].map((c) => evalTokenBond(biasOp, 0, c)), [10, 10, 10, 10]);
+    assert.deepEqual([0, 1, 2, 3].map((c) => evalTokenBond(biasOp, 1, c)), [13, 15, 17, 21]);
+    // Without tokenBonds weight, confidence reuses relative directly with no extra bias dispatch
+    const withoutBonds = runSpy(false);
+    assert.equal(withoutBonds.dispatches.find((d) => d.label.startsWith("ef2.confidence-pair-bias:")), undefined);
+    const relNoBonds = withoutBonds.dispatches.findLast((d) => d.label.startsWith("ef2.relative:"));
+    const confNoBonds = withoutBonds.dispatches.find((d) => d.label.startsWith("ef2.conf.assemble:"));
+    assert.equal(confNoBonds.inputs.biasTex, relNoBonds.output);
   });
 });

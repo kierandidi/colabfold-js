@@ -613,23 +613,24 @@ export function residuesFromCif(text, chain, policy = {}) {
         if (progress) break;
       }
     }
-    // Pass 2 (ordered subsequence across unresolved gaps): resolve contiguous unlabelled runs with a unique monotone match.
+    // Pass 2 (ordered subsequence across unresolved gaps): O(N + M) earliest/latest unique monotone match.
     const uniqueSubseq = (gap, span, exactOnly) => {
-      let found = null;
-      let count = 0;
-      const cur = new Array(gap.length);
-      const dfs = (gi, si) => {
-        if (count > 1) return;
-        if (gi === gap.length) { count++; if (count === 1) found = cur.slice(); return; }
-        for (let k = si; k <= span.length - (gap.length - gi); k++) {
-          if (!matchesMon(span[k][1], gap[gi], exactOnly)) continue;
-          cur[gi] = span[k][0];
-          dfs(gi + 1, k + 1);
-          if (count > 1) return;
-        }
-      };
-      dfs(0, 0);
-      return count === 1 ? found : null;
+      const m = gap.length, n = span.length;
+      if (m > n) return null;
+      const earliest = new Int32Array(m);
+      let k = 0;
+      for (let gi = 0; gi < m; gi++) {
+        while (k < n && !matchesMon(span[k][1], gap[gi], exactOnly)) k++;
+        if (k === n) return null;
+        earliest[gi] = k++;
+      }
+      let r = n - 1;
+      for (let gi = m - 1; gi >= 0; gi--) {
+        while (r >= 0 && !matchesMon(span[r][1], gap[gi], exactOnly)) r--;
+        if (r !== earliest[gi]) return null;
+        r--;
+      }
+      return Array.from(earliest, (idx) => span[idx][0]);
     };
     for (let i = 0; i < order.length; ) {
       if (Number.isInteger(order[i].labelSeq)) { i++; continue; }
