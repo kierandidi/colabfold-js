@@ -3,7 +3,7 @@ import test from "node:test";
 import { bioemu2Features, x0FromPdb } from "../fold/bioemu2/model.js";
 import { parseSimpleYaml } from "../shared/bioemu2/potentials-yaml.js";
 import { potentialSpecs } from "../shared/bioemu2/potentials.js";
-import { groupedSoftmax, systematicResample } from "../shared/bioemu2/sampler.js";
+import { fkcSample, groupedSoftmax, steeredSample, systematicResample } from "../shared/bioemu2/sampler.js";
 
 for (const group of [2, 3, 5, 8]) test(`resampling five equal particles in groups of ${group}`, () => {
   const w = groupedSoftmax(new Float64Array(5), group);
@@ -33,4 +33,24 @@ for (const row of ["ACDF----", "----ACDF"]) test(`homomer retains populated slic
 for (const field of ["unpairedMsa", "pairedMsa"]) test(`${field} rejects swapped heteromer queries`, async () => {
   const sequences = ["ACDE", "GGGG"].map((sequence, i) => ({ protein: { id: ["A", "B"][i], sequence, [field]: ">q\nGGGG\n" } }));
   await assert.rejects(bioemu2Features({ sequences }), /MSA query of chain A/);
+});
+
+for (const groupSize of [2, 3, 8]) test(`samplers request one uniform per actual group of ${groupSize}`, async () => {
+  const particles = 5, numSteps = 3;
+  const rows = (v) => Array.from({ length: particles }, () => Float64Array.from(v));
+  const calls = [];
+  const draws = {
+    x0: () => rows([0, 0, 0]),
+    step: () => ({ rot: rows([1,0,0,0,1,0,0,0,1]), trans: rows([0,0,0]), eps: rows([0,0,0]) }),
+    uniform: (step, n) => { calls.push([step, n]); return new Float64Array(n).fill(0.75); },
+  };
+  const opts = { particles, groupSize, draws, numSteps, mask: [1], specs: [] };
+  const n = Math.ceil(particles / groupSize);
+  const fk = await steeredSample({ ...opts, denoise: (x) => x, align: (x) => x, numGdSteps: 0, resamplingInterval: 1 });
+  assert.deepEqual(calls, [[0,n], [1,n], [2,n]]);
+  calls.length = 0;
+  const fkc = await fkcSample({ ...opts, denoiseWithGrad: (x) => ({ den: x, gx: x, gs: new Float64Array(particles), u: 0 }) });
+  assert.deepEqual(calls, [[2,n]], "equal weights have relative ESS one even in the partial group");
+  assert.equal(fkc.nonFiniteStep, -1);
+  assert.deepEqual(fkc.x, fk);
 });
