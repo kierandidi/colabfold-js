@@ -1292,6 +1292,13 @@ function formatCifAtomName(atomName) {
   return atomName;
 }
 
+const CIF_COORD_FMT = new Intl.NumberFormat('en-US', {
+  useGrouping: false,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
+  roundingMode: 'halfEven',
+});
+
 /**
  * Format a coordinate float for mmCIF `_atom_site.Cartn_{x,y,z}` matching NumPy/Biotite's
  * 3-decimal round-half-to-even formatting.
@@ -1301,19 +1308,8 @@ function formatCifCoord(val) {
   if (!Number.isFinite(n)) {
     throw new Error(`Invalid mmCIF coordinate: expected finite number, got ${val}`);
   }
-  const scaled = n * 1000.0;
-  if (!Number.isFinite(scaled) || Math.abs(scaled) >= 9007199254740992) {
-    return n.toFixed(3);
-  }
-  const fl = Math.floor(scaled);
-  const diff = scaled - fl;
-  let roundedInt;
-  if (Math.abs(diff - 0.5) < 1e-6) {
-    roundedInt = fl % 2 === 0 ? fl : fl + 1;
-  } else {
-    roundedInt = Math.round(scaled);
-  }
-  return (roundedInt / 1000.0).toFixed(3);
+  const s = CIF_COORD_FMT.format(n);
+  return s === '-0.000' ? '0.000' : s;
 }
 
 /**

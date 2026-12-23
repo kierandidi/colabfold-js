@@ -160,7 +160,27 @@ export class Rfd4pGeneratorGpu {
     const baseNsteps = opts.nsteps ?? sampling.nsteps;
     const rng = opts.rng ?? seededRng(opts.seed ?? 0);
     const decodeEvery = opts.decodeEvery ?? 0;
-    const centeringScale = sampling.centering?.scale ?? 0.2;
+    const bbFmCfg = this.cfg?.product_flowmatcher?.bb_ca ?? {};
+    const centeringScale =
+      opts.centeringScale ??
+      opts.sampling?.centering?.scale ??
+      bbFmCfg.stochastic_centering_scale ??
+      sampling.centering?.scale ??
+      0.2;
+    const zeroCom =
+      opts.zeroCom ??
+      opts.sampling?.centering?.zeroCom ??
+      opts.sampling?.centering?.zero_com ??
+      bbFmCfg.zero_com_noise ??
+      sampling.centering?.zeroCom ??
+      sampling.centering?.zero_com ??
+      true;
+    const centeringScope =
+      opts.centeringScope ??
+      opts.sampling?.centering?.scope ??
+      (bbFmCfg.stochastic_centering_mode === 'none' ? 'none' : bbFmCfg.stochastic_centering_scope) ??
+      sampling.centering?.scope ??
+      'per_group';
     const coordCondMask = tensorData(batch, 'coord_cond_mask');
     const moleculeIid = tensorData(batch, 'molecule_iid');
 
@@ -202,6 +222,8 @@ export class Rfd4pGeneratorGpu {
         moleculeIid,
         rng,
         centeringScale,
+        zeroCom,
+        centeringScope,
         latentDim,
       });
       x = corrupted.xt;
@@ -219,6 +241,8 @@ export class Rfd4pGeneratorGpu {
           moleculeIid,
           rng,
           centeringScale,
+          zeroCom,
+          centeringScope,
         });
       }
     } else {
@@ -230,6 +254,8 @@ export class Rfd4pGeneratorGpu {
         moleculeIid,
         rng,
         centeringScale,
+        zeroCom,
+        centeringScope,
         latentDim,
       });
     }
@@ -239,10 +265,18 @@ export class Rfd4pGeneratorGpu {
     const canFusePairDists = this.trunk.canFusePairDists;
     const pairNeedsXtDists =
       hasPair &&
-      (nnCfg.feats_pair_repr ?? []).some((name) => name === 'xt_bb_ca_pair_dists' || name === 'ca_coors_nm_pair_dists');
+      (nnCfg.feats_pair_repr ?? []).some(
+        (name) =>
+          name === 'xt_bb_ca_pair_dists' || name === 'ca_coors_nm_pair_dists' || name === 'x1_bb_pair_dists_nm',
+      );
     const distCfg = hasPair
-      ? { dim: nnCfg.xt_pair_dist_dim, min: nnCfg.xt_pair_dist_min, max: nnCfg.xt_pair_dist_max }
+      ? {
+          dim: nnCfg.xt_pair_dist_dim ?? this.trunk.distCfg.dim,
+          min: nnCfg.xt_pair_dist_min ?? this.trunk.distCfg.min,
+          max: nnCfg.xt_pair_dist_max ?? this.trunk.distCfg.max,
+        }
       : null;
+    const maxCondSlots = Math.max(2, ...depths);
     const recycleDim = this.trunk.spec.recycleConditioningDim;
     const tEmbDim = nnCfg.t_emb_dim ?? 256;
     const gpuStepSupported =
@@ -336,23 +370,25 @@ export class Rfd4pGeneratorGpu {
       );
       const cond1 = depth > 1 ? condCycles[1] : null;
       const needPair = hasPair && (s === 0 || (pairNeedsXtDists && !canFusePairDists));
+      const pairRes = needPair
+        ? pairFeatures(batch, {
+            n,
+            caNm: x.bb_ca,
+            feats: nnCfg.feats_pair_repr,
+            dist: distCfg,
+            seqSepDim: nnCfg.seq_sep_dim,
+            cache: featCache,
+            rowStride: this.trunk.w.pairLin.stride || 0,
+            skipPairDists: canFusePairDists,
+          })
+        : null;
       const f = {
         seq: seqData,
         cond0,
         cond1,
         condCycles,
-        pair: needPair
-          ? pairFeatures(batch, {
-              n,
-              caNm: x.bb_ca,
-              feats: nnCfg.feats_pair_repr,
-              dist: distCfg,
-              seqSepDim: nnCfg.seq_sep_dim,
-              cache: featCache,
-              rowStride: this.trunk.w.pairLin.stride || 0,
-              skipPairDists: canFusePairDists,
-            }).data
-          : null,
+        pair: pairRes?.data ?? null,
+        pairVersion: pairRes?.version ?? null,
         pairCond: hasPair && hasPairCond ? pairCondFeatures(tt, nnCfg.feats_pair_cond, tEmbDim) : new Float32Array(0),
       };
 
@@ -389,6 +425,7 @@ export class Rfd4pGeneratorGpu {
           emit: s === 0 ? emit : null,
           simBuf,
           readback: needReadback,
+          minCondSlots: maxCondSlots,
         });
         if (needReadback) {
           x.bb_ca.set(out.bb_ca);
@@ -421,7 +458,11 @@ export class Rfd4pGeneratorGpu {
         continue;
       }
 
-      const out = await this.trunk.forward(n, f, depths[s], { insertion: wantInsertion, logits: wantLogits });
+      const out = await this.trunk.forward(n, f, depths[s], {
+        insertion: wantInsertion,
+        logits: wantLogits,
+        minCondSlots: maxCondSlots,
+      });
       for (let i = 0; i < n; i += 1) {
         if (!emit.bb_ca[i]) out.bb_ca.fill(0, i * 3, i * 3 + 3);
         if (!emit.local_latents[i]) out.local_latents.fill(0, i * latentDim, (i + 1) * latentDim);
@@ -459,6 +500,8 @@ export class Rfd4pGeneratorGpu {
             moleculeIid,
             rng,
             centeringScale,
+            zeroCom,
+            centeringScope,
           });
         }
         x1.bb_ca = Float32Array.from(targetBackbone);

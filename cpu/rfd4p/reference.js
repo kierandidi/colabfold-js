@@ -996,7 +996,27 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
   const baseNsteps = opts.nsteps ?? sampling.nsteps;
   const rng = opts.rng ?? seededRng(opts.seed ?? 0);
   const decodeEvery = opts.decodeEvery ?? 0;
-  const centeringScale = sampling.centering?.scale ?? 0.2;
+  const bbFmCfg = cfg?.product_flowmatcher?.bb_ca ?? {};
+  const centeringScale =
+    opts.centeringScale ??
+    opts.sampling?.centering?.scale ??
+    bbFmCfg.stochastic_centering_scale ??
+    sampling.centering?.scale ??
+    0.2;
+  const zeroCom =
+    opts.zeroCom ??
+    opts.sampling?.centering?.zeroCom ??
+    opts.sampling?.centering?.zero_com ??
+    bbFmCfg.zero_com_noise ??
+    sampling.centering?.zeroCom ??
+    sampling.centering?.zero_com ??
+    true;
+  const centeringScope =
+    opts.centeringScope ??
+    opts.sampling?.centering?.scope ??
+    (bbFmCfg.stochastic_centering_mode === 'none' ? 'none' : bbFmCfg.stochastic_centering_scope) ??
+    sampling.centering?.scope ??
+    'per_group';
   const coordCondMask = tensorData(batch, 'coord_cond_mask');
   const moleculeIid = tensorData(batch, 'molecule_iid');
   // The networks: the float32 references here, or another implementation of the same functions (`webgl/rfd4p`).
@@ -1063,6 +1083,8 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       rng,
       centeringScale,
       latentDim,
+      zeroCom,
+      centeringScope,
     });
     x = corrupted.xt;
     sched = buildPartialSchedule(partialTDict, nsteps, sampling, {
@@ -1079,6 +1101,8 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         moleculeIid,
         rng,
         centeringScale,
+        zeroCom,
+        centeringScope,
       });
     }
   } else {
@@ -1091,6 +1115,8 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       rng,
       centeringScale,
       latentDim,
+      zeroCom,
+      centeringScope,
     });
   }
 
@@ -1114,7 +1140,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
 
   const pairStatic = () => {
     const r = pairFeatures(batch, {
-      n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, skipPairDists: true,
+      n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, skipPairDists: true, cache: featCache,
     });
     pairDistOffset = r.distOffset;
     return r.data;
@@ -1164,13 +1190,19 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
       pair: !hasPair
         ? null
         : (pairOnGpu
-          ? (s === 0 ? pairStatic() : null)
+          ? (s === 0
+            ? pairStatic()
+            : (pairDistOffset >= 0
+              ? null
+              : pairFeatures(batch, {
+                n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, cache: featCache,
+              }).data))
           : pairFeatures(batch, {
             n, caNm: x.bb_ca, feats: nnCfg.feats_pair_repr, dist: distCfg, seqSepDim: nnCfg.seq_sep_dim, cache: featCache,
           }).data),
       pairCond: hasPair && trunkSpec.hasPairCond ? pairCondFeatures(tt, nnCfg.feats_pair_cond, tEmbDim) : null,
     };
-    if (hasPair && pairOnGpu) f.pairDists = { caNm: x.bb_ca, offset: pairDistOffset, ...distCfg };
+    if (hasPair && pairOnGpu && pairDistOffset >= 0) f.pairDists = { caNm: x.bb_ca, offset: pairDistOffset, ...distCfg };
 
     // Decoded (all-atom) live frames when asked, as Rfd4pGeneratorGpu does (`decodeStep`, `decodeEvery`); a frame
     // without them is a Cα trace, whose strands have no plane to face.
@@ -1218,6 +1250,8 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
           moleculeIid,
           rng,
           centeringScale,
+          zeroCom,
+          centeringScope,
         });
       }
       x1.bb_ca = Float32Array.from(targetBackbone);

@@ -58,14 +58,20 @@ function optional(batch, key) {
   return v ? v.data ?? v : null;
 }
 
+function weightMap(weights) {
+  return weights?.tensors ?? weights;
+}
+
 function weight(weights, name) {
-  const w = weights[name];
+  const map = weightMap(weights);
+  const w = map?.[name];
   if (!w) throw new Error(`missing weight ${name}`);
   return w.data ?? w;
 }
 
 function weightWithDim(weights, name, fallbackDim) {
-  const w = weights[name];
+  const map = weightMap(weights);
+  const w = map?.[name];
   if (!w) throw new Error(`missing weight ${name}`);
   const data = w.data ?? w;
   const dim = Array.isArray(w.shape) && w.shape.length >= 2 && Number.isInteger(w.shape[1]) && w.shape[1] > 0
@@ -439,7 +445,8 @@ export function trunkSeqFeatures(batch, opts) {
       case 'cond_residue_type': {
         const seq = optional(batch, COND.SEQ);
         const wKey = `${prefix}.feat_creators.${idx}.embedding.weight`;
-        if (weights && weights[wKey]) {
+        const wMap = weightMap(weights);
+        if (wMap && wMap[wKey]) {
           const { data: table, dim } = weightWithDim(weights, wKey, opts.nResidueTypes ?? 147);
           return {
             dim,
@@ -789,11 +796,22 @@ export function pairFeatures(batch, opts) {
   const mask = need(batch, 'padding_mask');
   const limits = new Float32Array(dist.dim - 1);
   for (let k = 0; k < dist.dim - 1; k += 1) {
-    limits[k] = dist.min + ((dist.max - dist.min) * k) / (dist.dim - 2);
+    limits[k] = dist.dim > 2 ? dist.min + ((dist.max - dist.min) * k) / (dist.dim - 2) : dist.min;
   }
-  if (cache && cache.pairData && cache.pairN === n && cache.distOffset !== undefined && cache.pairStride === (rowStride || cache.pairDim)) {
-    const { pairData: data, pairDim: dim, pairStride: stride, distOffset, prevBins } = cache;
-    if (!skipPairDists) {
+  const distKey = `${dist.dim}:${dist.min}:${dist.max}:${seqSepDim}`;
+  const featsKey = feats.join(',');
+  if (
+    cache &&
+    cache.pairData &&
+    cache.pairN === n &&
+    cache.pairStride === (rowStride || cache.pairDim) &&
+    cache.pairFeatsKey === featsKey &&
+    cache.pairDistKey === distKey &&
+    cache.pairSkipDists === skipPairDists &&
+    Array.isArray(cache.distOffsets)
+  ) {
+    const { pairData: data, pairDim: dim, pairStride: stride, distOffsets, distOffset, prevBins } = cache;
+    if (distOffsets.length > 0) {
       for (let i = 0; i < n; i += 1) {
         if (!mask[i]) continue;
         const ix = caNm[i * 3];
@@ -802,46 +820,59 @@ export function pairFeatures(batch, opts) {
         for (let j = 0; j < n; j += 1) {
           if (!mask[j]) continue;
           const ij = i * n + j;
-          const o = ij * stride + distOffset;
           const prev = prevBins[ij];
-          if (prev >= 0) data[o + prev] = 0;
           const dx = ix - caNm[j * 3];
           const dy = iy - caNm[j * 3 + 1];
           const dz = iz - caNm[j * 3 + 2];
           const r = Math.fround(Math.sqrt(Math.fround(dx * dx + dy * dy + dz * dz)));
           let bin = 0;
           while (bin < limits.length && limits[bin] < r) bin += 1;
-          data[o + bin] = 1;
+          const rowBase = ij * stride;
+          for (let dIdx = 0; dIdx < distOffsets.length; dIdx += 1) {
+            const o = rowBase + distOffsets[dIdx];
+            if (prev >= 0) data[o + prev] = 0;
+            data[o + bin] = 1;
+          }
           prevBins[ij] = bin;
         }
       }
+      cache.pairVersion = (cache.pairVersion ?? 0) + 1;
+      data._pairVersion = cache.pairVersion;
     }
-    return { data, dim };
+    return { data, dim, distOffset, version: cache.pairVersion };
   }
   let distOffset = -1;
+  const distOffsets = [];
   let curOffset = 0;
-  const prevBins = cache && !skipPairDists ? new Int32Array(n * n).fill(-1) : null;
+  const prevBins = cache ? new Int32Array(n * n).fill(-1) : null;
+  const fillDist = (i, j, d, o) => {
+    const dx = caNm[i * 3] - caNm[j * 3];
+    const dy = caNm[i * 3 + 1] - caNm[j * 3 + 1];
+    const dz = caNm[i * 3 + 2] - caNm[j * 3 + 2];
+    const r = Math.fround(Math.sqrt(Math.fround(dx * dx + dy * dy + dz * dz)));
+    let bin = 0;
+    while (bin < limits.length && limits[bin] < r) bin += 1; // torch.bucketize(right=False)
+    d[o + bin] = 1;
+    if (prevBins) prevBins[i * n + j] = bin;
+  };
   const blocks = feats.map((f) => {
     const startOff = curOffset;
     let blk;
     switch (f) {
       case 'xt_bb_ca_pair_dists':
-      case 'ca_coors_nm_pair_dists':
         distOffset = startOff;
+        if (!skipPairDists) distOffsets.push(startOff);
         blk = {
           dim: dist.dim,
-          fill: skipPairDists
-            ? () => {}
-            : (i, j, d, o) => {
-                const dx = caNm[i * 3] - caNm[j * 3];
-                const dy = caNm[i * 3 + 1] - caNm[j * 3 + 1];
-                const dz = caNm[i * 3 + 2] - caNm[j * 3 + 2];
-                const r = Math.fround(Math.sqrt(Math.fround(dx * dx + dy * dy + dz * dz)));
-                let bin = 0;
-                while (bin < limits.length && limits[bin] < r) bin += 1; // torch.bucketize(right=False)
-                d[o + bin] = 1;
-                if (prevBins) prevBins[i * n + j] = bin;
-              },
+          fill: skipPairDists ? () => {} : fillDist,
+        };
+        break;
+      case 'ca_coors_nm_pair_dists':
+      case 'x1_bb_pair_dists_nm':
+        distOffsets.push(startOff);
+        blk = {
+          dim: dist.dim,
+          fill: fillDist,
         };
         break;
       case 'bond_mask':
@@ -916,15 +947,23 @@ export function pairFeatures(batch, opts) {
       }
     }
   }
-  if (cache && distOffset >= 0 && !skipPairDists) {
+  let version = 1;
+  if (cache && (!skipPairDists || distOffset < 0)) {
+    version = (cache.pairVersion ?? 0) + 1;
     cache.pairData = data;
     cache.pairDim = dim;
     cache.pairStride = stride;
     cache.pairN = n;
+    cache.pairFeatsKey = featsKey;
+    cache.pairDistKey = distKey;
+    cache.pairSkipDists = skipPairDists;
     cache.distOffset = distOffset;
-    cache.prevBins = prevBins;
+    cache.distOffsets = distOffsets;
+    cache.prevBins = distOffsets.length > 0 ? prevBins : null;
+    cache.pairVersion = version;
+    data._pairVersion = version;
   }
-  return { data, dim, distOffset };
+  return { data, dim, distOffset, version };
 }
 
 /**

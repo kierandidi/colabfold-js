@@ -36,13 +36,16 @@ export function toGpuNormType(normType) {
 }
 
 /**
- * Build a lightweight `name -> shape` index from weights and/or manifest without invoking lazy `.data` getters.
+ * Build a lightweight tensor metadata index from weights and/or manifest without invoking lazy `.data` getters.
+ * `shapes` stores only explicit multi-dim or 1D `entry.shape` arrays (`null` when only a flat typed array is given
+ * without a matching manifest shape); `lengths` records flat typed-array lengths for genuine 1D vector lookups only.
  * @param {object|null|undefined} weights
  * @param {object|null|undefined} manifest
- * @returns {Map<string, number[]|null>}
+ * @returns {{ shapes: Map<string, number[]|null>, lengths: Map<string, number> }}
  */
 function buildTensorIndex(weights, manifest) {
-  const index = new Map();
+  const shapes = new Map();
+  const lengths = new Map();
   const addSource = (src) => {
     if (!src || typeof src !== 'object') return;
     const map = src.tensors && typeof src.tensors === 'object' ? src.tensors : src;
@@ -50,44 +53,58 @@ function buildTensorIndex(weights, manifest) {
       const entry = map[key];
       if (!entry) continue;
       if (Array.isArray(entry.shape)) {
-        index.set(key, entry.shape);
+        shapes.set(key, entry.shape);
+        if (entry.shape.length === 1 && Number.isInteger(entry.shape[0]) && entry.shape[0] > 0) {
+          lengths.set(key, entry.shape[0]);
+        }
       } else if (ArrayBuffer.isView(entry)) {
-        const existing = index.get(key);
+        lengths.set(key, entry.length);
+        const existing = shapes.get(key);
         const existingCount =
           Array.isArray(existing) && existing.every((d) => Number.isInteger(d) && d >= 0)
             ? existing.reduce((acc, d) => acc * d, 1)
             : -1;
         if (existingCount !== entry.length) {
-          index.set(key, [entry.length]);
+          shapes.set(key, null);
         }
-      } else if (!index.has(key)) {
-        index.set(key, null);
+      } else if (!shapes.has(key)) {
+        shapes.set(key, null);
       }
     }
   };
   addSource(manifest);
   addSource(weights);
-  return index;
+  return { shapes, lengths };
 }
 
-function shapeDim(index, name, axis) {
-  const sh = index.get(name);
+function shapeDim(idx, name, axis) {
+  const sh = idx.shapes.get(name);
   if (!Array.isArray(sh) || sh.length <= axis) return null;
   const v = sh[axis];
   return Number.isInteger(v) && v > 0 ? v : null;
 }
 
-function hasPrefix(index, prefix) {
-  for (const key of index.keys()) {
+function vecDim(idx, name) {
+  const sh = idx.shapes.get(name);
+  if (Array.isArray(sh)) {
+    if (sh.length !== 1) return null;
+    return Number.isInteger(sh[0]) && sh[0] > 0 ? sh[0] : null;
+  }
+  const len = idx.lengths.get(name);
+  return Number.isInteger(len) && len > 0 ? len : null;
+}
+
+function hasPrefix(shapes, prefix) {
+  for (const key of shapes.keys()) {
     if (key.startsWith(prefix)) return true;
   }
   return false;
 }
 
-function detectLayerCount(index, prefix) {
+function detectLayerCount(shapes, prefix) {
   const re = new RegExp(`^${prefix.replace(/\./g, '\\.')}\\.transformer_layers\\.(\\d+)\\.`);
   let maxIdx = -1;
-  for (const key of index.keys()) {
+  for (const key of shapes.keys()) {
     const m = re.exec(key);
     if (m) {
       const idx = Number(m[1]);
@@ -97,45 +114,69 @@ function detectLayerCount(index, prefix) {
   return maxIdx >= 0 ? maxIdx + 1 : 0;
 }
 
-function firstTriMultC(index, prefix, nLayers) {
+function hasTriMultWeight(shapes, prefix, nLayers) {
   for (let l = 0; l < nLayers; l += 1) {
     for (const dir of ['tri_mult_out', 'tri_mult_outgoing', 'tri_mult_in', 'tri_mult_incoming']) {
-      const d = shapeDim(index, `${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.weight`, 0);
+      if (shapes.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.weight`)) return true;
+    }
+  }
+  return false;
+}
+
+function firstTriMultC(idx, prefix, nLayers) {
+  for (let l = 0; l < nLayers; l += 1) {
+    for (const dir of ['tri_mult_out', 'tri_mult_outgoing', 'tri_mult_in', 'tri_mult_incoming']) {
+      const d =
+        shapeDim(idx, `${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.weight`, 0) ??
+        vecDim(idx, `${prefix}.pair_update_layers.${l}.${dir}.layer_norm_out.weight`) ??
+        vecDim(idx, `${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.bias`);
       if (d) return d;
     }
   }
   return null;
 }
 
-function detectPairDimFromWeights(index, prefix, nLayers) {
+function detectPairDimFromWeights(idx, prefix, nLayers) {
   const direct =
-    shapeDim(index, `${prefix}.pair_rep_factory.linear_out.weight`, 0) ??
-    shapeDim(index, `${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`, 0) ??
-    shapeDim(index, `${prefix}.init_pair_repr_factory.linear_out.weight`, 0);
+    shapeDim(idx, `${prefix}.pair_rep_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.pair_repr_builder.init_repr_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.init_pair_repr_factory.linear_out.weight`, 0) ??
+    vecDim(idx, `${prefix}.pair_repr_builder.init_repr_factory.ln_out.weight`) ??
+    vecDim(idx, `${prefix}.pair_rep_factory.ln_out.weight`) ??
+    vecDim(idx, `${prefix}.init_pair_repr_factory.ln_out.weight`);
   if (direct) return direct;
   for (let l = 0; l < nLayers; l += 1) {
-    const linX0 = shapeDim(index, `${prefix}.pair_update_layers.${l}.linear_x.weight`, 0);
+    const linX0 = shapeDim(idx, `${prefix}.pair_update_layers.${l}.linear_x.weight`, 0);
     if (linX0 && linX0 % 2 === 0) return linX0 / 2;
-    const biasIn = shapeDim(index, `${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`, 1);
+    const biasIn =
+      shapeDim(idx, `${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`, 1) ??
+      vecDim(idx, `${prefix}.transformer_layers.${l}.mhba.mha.pair_norm.weight`);
     if (biasIn) return biasIn;
     const p2sIn =
-      shapeDim(index, `${prefix}.pair_to_single.${l}.linear.weight`, 1) ??
-      shapeDim(index, `${prefix}.pair_to_single.${l}.weight`, 1);
+      shapeDim(idx, `${prefix}.pair_to_single.${l}.linear.weight`, 1) ??
+      shapeDim(idx, `${prefix}.pair_to_single.${l}.weight`, 1) ??
+      vecDim(idx, `${prefix}.pair_to_single.${l}.norm.weight`) ??
+      vecDim(idx, `${prefix}.pair_to_single.${l}.layer_norm.weight`);
     if (p2sIn) return p2sIn;
+    const puLn =
+      vecDim(idx, `${prefix}.pair_update_layers.${l}.transition_out.layer_norm.weight`) ??
+      vecDim(idx, `${prefix}.pair_update_layers.${l}.tri_mult_out.layer_norm_in.weight`) ??
+      vecDim(idx, `${prefix}.pair_update_layers.${l}.tri_mult_outgoing.layer_norm_in.weight`);
+    if (puLn) return puLn;
   }
   return null;
 }
 
-function detectBiasFlags(index, cfg, prefix, nLayers) {
+function detectBiasFlags(shapes, cfg, prefix, nLayers) {
   const l0 = `${prefix}.transformer_layers.0`;
-  const hasWeights = hasPrefix(index, `${prefix}.`);
+  const hasWeights = hasPrefix(shapes, `${prefix}.`);
   const triBiasFromWeights = (() => {
     for (let l = 0; l < nLayers; l += 1) {
       for (const dir of ['tri_mult_out', 'tri_mult_outgoing', 'tri_mult_in', 'tri_mult_incoming']) {
         if (
-          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.bias`) ||
-          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_z.bias`) ||
-          index.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_g.bias`)
+          shapes.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_a_p.bias`) ||
+          shapes.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_z.bias`) ||
+          shapes.has(`${prefix}.pair_update_layers.${l}.${dir}.linear_g.bias`)
         ) {
           return true;
         }
@@ -144,17 +185,17 @@ function detectBiasFlags(index, cfg, prefix, nLayers) {
     return false;
   })();
   return {
-    qkv: hasWeights ? index.has(`${l0}.mhba.mha.to_qkv.bias`) : Boolean(cfg.qkv_bias ?? true),
-    g: hasWeights ? index.has(`${l0}.mhba.mha.to_g.bias`) : Boolean(cfg.g_bias ?? true),
-    out: hasWeights ? index.has(`${l0}.mhba.mha.to_out_node.bias`) : Boolean(cfg.out_bias ?? true),
-    adalnBeta: hasWeights ? index.has(`${l0}.mhba.adaln.to_beta.bias`) : Boolean(cfg.adaln_beta_bias ?? false),
+    qkv: hasWeights ? shapes.has(`${l0}.mhba.mha.to_qkv.bias`) : Boolean(cfg.qkv_bias ?? true),
+    g: hasWeights ? shapes.has(`${l0}.mhba.mha.to_g.bias`) : Boolean(cfg.g_bias ?? true),
+    out: hasWeights ? shapes.has(`${l0}.mhba.mha.to_out_node.bias`) : Boolean(cfg.out_bias ?? true),
+    adalnBeta: hasWeights ? shapes.has(`${l0}.mhba.adaln.to_beta.bias`) : Boolean(cfg.adaln_beta_bias ?? false),
     triMult: hasWeights ? triBiasFromWeights : Boolean(cfg.tri_mult_bias ?? true),
   };
 }
 
-function inferNormFromWeights(index, prefix, hasWeights) {
-  if (hasWeights && index.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.weight`)) {
-    return index.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.bias`) ? 'layernorm' : 'rmsnorm';
+function inferNormFromWeights(shapes, prefix, hasWeights) {
+  if (hasWeights && shapes.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.weight`)) {
+    return shapes.has(`${prefix}.transformer_layers.0.mhba.mha.node_norm.bias`) ? 'layernorm' : 'rmsnorm';
   }
   return 'layernorm';
 }
@@ -176,44 +217,58 @@ function validateCommon({ D, H, nLayers, pairWrite, triMultGate }) {
  */
 export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
   const c = cfg ?? {};
-  const index = buildTensorIndex(weights, manifest);
+  const idx = buildTensorIndex(weights, manifest);
+  const shapes = idx.shapes;
   const prefix = 'nn';
-  const hasWeights = hasPrefix(index, `${prefix}.`);
+  const hasWeights = hasPrefix(shapes, `${prefix}.`);
 
-  const detectedLayers = detectLayerCount(index, prefix);
+  const detectedLayers = detectLayerCount(shapes, prefix);
   const nLayers = c.nlayers ?? (detectedLayers || 14);
+  const hasLinearD =
+    shapes.has(`${prefix}.init_repr_factory.linear_out.weight`) ||
+    shapes.has(`${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`);
   const D =
     c.token_dim ??
-    shapeDim(index, `${prefix}.init_repr_factory.linear_out.weight`, 0) ??
-    shapeDim(index, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`, 0) ??
+    shapeDim(idx, `${prefix}.init_repr_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`, 0) ??
+    (hasLinearD
+      ? (vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.node_norm.weight`) ??
+        vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.bias`))
+      : null) ??
     768;
   const H =
     c.nheads ??
-    shapeDim(index, `${prefix}.transformer_layers.0.mhba.mha.to_bias.weight`, 0) ??
+    shapeDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_bias.weight`, 0) ??
+    vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_bias.bias`) ??
     12;
   const C =
     c.dim_cond ??
-    shapeDim(index, `${prefix}.cond_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.cond_factory.linear_out.weight`, 0) ??
+    vecDim(idx, `${prefix}.transformer_layers.0.mhba.adaln.norm_cond.weight`) ??
+    vecDim(idx, `${prefix}.cond_factory.ln_out.weight`) ??
     256;
-  const detectedPairDim = detectPairDimFromWeights(index, prefix, nLayers);
+  const detectedPairDim = detectPairDimFromWeights(idx, prefix, nLayers);
   const pairDim = c.pair_repr_dim ?? detectedPairDim ?? (hasWeights ? 0 : 384);
   const pairCondDim =
     c.pair_cond_factory_dim ??
-    shapeDim(index, `${prefix}.pair_repr_builder.cond_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.pair_repr_builder.cond_factory.linear_out.weight`, 0) ??
+    vecDim(idx, `${prefix}.pair_repr_builder.cond_factory.ln_out.weight`) ??
     C;
   const triMultC =
     c.tri_mult_c ??
-    firstTriMultC(index, prefix, nLayers) ??
+    firstTriMultC(idx, prefix, nLayers) ??
     (pairDim > 0 ? 256 : 0);
   const latentDim =
     c.latent_z_dim ??
     c.latent_dim ??
-    shapeDim(index, `${prefix}.local_latents_linear.1.weight`, 0) ??
+    shapeDim(idx, `${prefix}.local_latents_linear.1.weight`, 0) ??
+    vecDim(idx, `${prefix}.local_latents_linear.1.bias`) ??
     32;
   const nResidueTypes =
     c.sequence_readout?.num_classes ??
     c.n_residue_types ??
-    shapeDim(index, `${prefix}.sequence_readout.1.weight`, 0) ??
+    shapeDim(idx, `${prefix}.sequence_readout.1.weight`, 0) ??
+    vecDim(idx, `${prefix}.sequence_readout.1.bias`) ??
     147;
   const nTokenTypes = c.n_token_types ?? 7;
 
@@ -223,12 +278,13 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
   for (let l = 0; l < nLayers; l += 1) {
     if (hasWeights) {
       hasPairUpdate[l] =
-        index.has(`${prefix}.pair_update_layers.${l}.linear_x.weight`) ||
-        index.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_a_p.weight`);
+        shapes.has(`${prefix}.pair_update_layers.${l}.linear_x.weight`) ||
+        shapes.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_a_p.weight`) ||
+        shapes.has(`${prefix}.pair_update_layers.${l}.tri_mult_outgoing.linear_a_p.weight`);
       hasPairToSingle[l] =
-        index.has(`${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`) ||
-        index.has(`${prefix}.pair_to_single.${l}.linear.weight`) ||
-        index.has(`${prefix}.pair_to_single.${l}.weight`);
+        shapes.has(`${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`) ||
+        shapes.has(`${prefix}.pair_to_single.${l}.linear.weight`) ||
+        shapes.has(`${prefix}.pair_to_single.${l}.weight`);
     } else {
       hasPairUpdate[l] = Array.isArray(c.pair_update_layers)
         ? c.pair_update_layers.includes(l)
@@ -241,18 +297,18 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
 
   const useTriMult =
     c.use_tri_mult ??
-    (hasWeights ? firstTriMultC(index, prefix, nLayers) != null : hasPairUpdate.some(Boolean));
+    (hasWeights ? hasTriMultWeight(shapes, prefix, nLayers) : hasPairUpdate.some(Boolean));
   const useQkNorm =
     c.use_qkln ??
-    (hasWeights ? index.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
+    (hasWeights ? shapes.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
   const pairWrite = c.pair_write ?? 'sum';
   const triMultGate = c.tri_mult_gate ?? 'sigmoid';
-  const inferredNorm = inferNormFromWeights(index, prefix, hasWeights);
+  const inferredNorm = inferNormFromWeights(shapes, prefix, hasWeights);
   const normType = normalizeNormType(c.norm_type, inferredNorm);
   const hasPairCond =
     pairDim > 0 &&
     (hasWeights
-      ? index.has(`${prefix}.pair_repr_builder.cond_factory.linear_out.weight`)
+      ? shapes.has(`${prefix}.pair_repr_builder.cond_factory.linear_out.weight`)
       : Array.isArray(c.feats_pair_cond)
         ? c.feats_pair_cond.length > 0
         : true);
@@ -281,13 +337,13 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
       : (c.recycle?.enabled ?? true);
   const heads = {
     sequenceReadout: hasWeights
-      ? index.has(`${prefix}.sequence_readout.1.weight`)
+      ? shapes.has(`${prefix}.sequence_readout.1.weight`)
       : Boolean(seqReadoutCfg),
     insertion: hasWeights
-      ? index.has(`${prefix}.insertion_q_proj.weight`) && index.has(`${prefix}.insertion_k_proj.weight`)
+      ? shapes.has(`${prefix}.insertion_q_proj.weight`) && shapes.has(`${prefix}.insertion_k_proj.weight`)
       : Boolean(c.insertion_head ?? c.use_insertion_head ?? false),
     recycling: hasWeights
-      ? index.has(`${prefix}.s_cycle_proj.weight`) && (pairDim === 0 || index.has(`${prefix}.z_cycle_proj.weight`))
+      ? shapes.has(`${prefix}.s_cycle_proj.weight`) && (pairDim === 0 || shapes.has(`${prefix}.z_cycle_proj.weight`))
       : Boolean(recycleCfg),
   };
 
@@ -314,7 +370,7 @@ export function resolveTrunkSpec(cfg = {}, weights = null, manifest = null) {
     normType,
     recycleConditioningDim,
     outputParameterization,
-    hasBias: detectBiasFlags(index, c, prefix, nLayers),
+    hasBias: detectBiasFlags(shapes, c, prefix, nLayers),
     heads,
   };
 }
@@ -334,52 +390,65 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
     throw new RangeError(`Invalid autoencoder component kind: ${kind}`);
   }
   const c = cfg ?? {};
-  const index = buildTensorIndex(weights, manifest);
+  const idx = buildTensorIndex(weights, manifest);
+  const shapes = idx.shapes;
   const prefix = `autoencoder.${kind}`;
-  const hasWeights = hasPrefix(index, `${prefix}.`);
+  const hasWeights = hasPrefix(shapes, `${prefix}.`);
 
-  const detectedLayers = detectLayerCount(index, prefix);
+  const detectedLayers = detectLayerCount(shapes, prefix);
   const nLayers = c.nlayers ?? (detectedLayers || 12);
+  const hasLinearD =
+    shapes.has(`${prefix}.init_repr_factory.linear_out.weight`) ||
+    shapes.has(`${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`);
   const D =
     c.token_dim ??
-    shapeDim(index, `${prefix}.init_repr_factory.linear_out.weight`, 0) ??
-    shapeDim(index, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`, 0) ??
+    shapeDim(idx, `${prefix}.init_repr_factory.linear_out.weight`, 0) ??
+    shapeDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.weight`, 0) ??
+    (hasLinearD
+      ? (vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.node_norm.weight`) ??
+        vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_out_node.bias`))
+      : null) ??
     768;
   const H =
     c.nheads ??
-    shapeDim(index, `${prefix}.transformer_layers.0.mhba.mha.to_bias.weight`, 0) ??
+    shapeDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_bias.weight`, 0) ??
+    vecDim(idx, `${prefix}.transformer_layers.0.mhba.mha.to_bias.bias`) ??
     12;
   const C =
     c.dim_cond ??
-    shapeDim(index, `${prefix}.transition_c_1.linear_out.weight`, 0) ??
-    shapeDim(index, `${prefix}.transformer_layers.0.mhba.adaln.norm_cond.weight`, 0) ??
+    shapeDim(idx, `${prefix}.transition_c_1.linear_out.weight`, 0) ??
+    vecDim(idx, `${prefix}.transformer_layers.0.mhba.adaln.norm_cond.weight`) ??
     128;
   const latentDim =
     c.latent_z_dim ??
     c.latent_dim ??
     (kind === 'encoder'
       ? (() => {
-          const out = shapeDim(index, `${prefix}.latent_decoder_mean_n_log_scale.1.weight`, 0);
+          const out =
+            shapeDim(idx, `${prefix}.latent_decoder_mean_n_log_scale.1.weight`, 0) ??
+            vecDim(idx, `${prefix}.latent_decoder_mean_n_log_scale.1.bias`);
           return out && out % 2 === 0 ? out / 2 : null;
         })()
       : null) ??
     32;
   const nResidueTypes =
     c.n_residue_types ??
-    (kind === 'decoder' ? shapeDim(index, `${prefix}.logit_linear.1.weight`, 0) : null) ??
+    (kind === 'decoder'
+      ? (shapeDim(idx, `${prefix}.logit_linear.1.weight`, 0) ?? vecDim(idx, `${prefix}.logit_linear.1.bias`))
+      : null) ??
     147;
   const nTokenTypes = c.n_token_types ?? 7;
 
   // Determine whether this AE component actually carries a pair track.
-  const detectedPairDim = detectPairDimFromWeights(index, prefix, nLayers);
+  const detectedPairDim = detectPairDimFromWeights(idx, prefix, nLayers);
   const hasAnyPairWeight =
     hasWeights &&
     (detectedPairDim != null ||
-      hasPrefix(index, `${prefix}.pair_rep_factory.`) ||
-      hasPrefix(index, `${prefix}.pair_update_layers.`) ||
-      hasPrefix(index, `${prefix}.pair_to_single.`) ||
-      hasPrefix(index, `${prefix}.init_pair_repr_factory.`) ||
-      hasPrefix(index, `${prefix}.pair_repr_builder.`));
+      hasPrefix(shapes, `${prefix}.pair_rep_factory.`) ||
+      hasPrefix(shapes, `${prefix}.pair_update_layers.`) ||
+      hasPrefix(shapes, `${prefix}.pair_to_single.`) ||
+      hasPrefix(shapes, `${prefix}.init_pair_repr_factory.`) ||
+      hasPrefix(shapes, `${prefix}.pair_repr_builder.`));
 
   const configPairActive = Boolean(
     c.use_attn_pair_bias === true ||
@@ -403,12 +472,13 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
     for (let l = 0; l < nLayers; l += 1) {
       if (hasWeights) {
         hasPairUpdate[l] =
-          index.has(`${prefix}.pair_update_layers.${l}.linear_x.weight`) ||
-          index.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_a_p.weight`);
+          shapes.has(`${prefix}.pair_update_layers.${l}.linear_x.weight`) ||
+          shapes.has(`${prefix}.pair_update_layers.${l}.tri_mult_out.linear_a_p.weight`) ||
+          shapes.has(`${prefix}.pair_update_layers.${l}.tri_mult_outgoing.linear_a_p.weight`);
         hasPairToSingle[l] =
-          index.has(`${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`) ||
-          index.has(`${prefix}.pair_to_single.${l}.linear.weight`) ||
-          index.has(`${prefix}.pair_to_single.${l}.weight`);
+          shapes.has(`${prefix}.transformer_layers.${l}.mhba.mha.to_bias.weight`) ||
+          shapes.has(`${prefix}.pair_to_single.${l}.linear.weight`) ||
+          shapes.has(`${prefix}.pair_to_single.${l}.weight`);
       } else {
         hasPairUpdate[l] = Array.isArray(c.pair_update_layers)
           ? c.pair_update_layers.includes(l)
@@ -421,17 +491,17 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
   }
 
   const triMultC = hasPairTrack
-    ? (c.tri_mult_c ?? firstTriMultC(index, prefix, nLayers) ?? aePairDim)
+    ? (c.tri_mult_c ?? firstTriMultC(idx, prefix, nLayers) ?? aePairDim)
     : 0;
   const useTriMult = hasPairTrack
-    ? Boolean(c.use_tri_mult ?? (hasWeights ? firstTriMultC(index, prefix, nLayers) != null : hasPairUpdate.some(Boolean)))
+    ? Boolean(c.use_tri_mult ?? (hasWeights ? hasTriMultWeight(shapes, prefix, nLayers) : hasPairUpdate.some(Boolean)))
     : false;
   const useQkNorm =
     c.use_qkln ??
-    (hasWeights ? index.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
+    (hasWeights ? shapes.has(`${prefix}.transformer_layers.0.mhba.mha.q_layer_norm.weight`) : true);
   const pairWrite = c.pair_write ?? 'sum';
   const triMultGate = c.tri_mult_gate ?? 'sigmoid';
-  const inferredNorm = inferNormFromWeights(index, prefix, hasWeights);
+  const inferredNorm = inferNormFromWeights(shapes, prefix, hasWeights);
   const normType = normalizeNormType(c.norm_type, inferredNorm);
   const absCoors = Boolean(c.abs_coors ?? true);
 
@@ -459,7 +529,7 @@ export function resolveAutoencoderSpec(kind, cfg = {}, weights = null, manifest 
     triMultGate,
     normType,
     absCoors,
-    hasBias: detectBiasFlags(index, c, prefix, nLayers),
+    hasBias: detectBiasFlags(shapes, c, prefix, nLayers),
   };
 }
 

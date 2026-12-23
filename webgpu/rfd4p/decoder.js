@@ -109,7 +109,7 @@ export class Rfd4pDecoderGpu {
       headsFullLin: e.weight(
         `${PREFIX}.heads_full.lin`,
         cat(hLogit.wScaled, hStruct.wScaled, hPres.wScaled, padRowW),
-        this.half,
+        this.half && D % 2 === 0,
       ),
       headsFullBias: e.weight(
         `${PREFIX}.heads_full.bias`,
@@ -119,7 +119,7 @@ export class Rfd4pDecoderGpu {
       headsFastLin: e.weight(
         `${PREFIX}.heads_fast.lin`,
         cat(hStruct.wScaled, hPres.wScaled),
-        this.half,
+        this.half && D % 2 === 0,
       ),
       headsFastBias: e.weight(
         `${PREFIX}.heads_fast.bias`,

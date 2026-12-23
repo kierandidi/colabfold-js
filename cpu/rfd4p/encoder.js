@@ -239,9 +239,9 @@ export function encodeLatentsCpu(batch, { n, weights, cfg, rng, deterministic = 
           caNm,
           feats: cfg.feats_pair_repr,
           dist: {
-            dim: cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
-            min: cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
-            max: cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
+            dim: cfg.x1_pair_dist_dim ?? cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
+            min: cfg.x1_pair_dist_min ?? cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
+            max: cfg.x1_pair_dist_max ?? cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
           },
           seqSepDim: cfg.seq_sep_dim ?? 64,
         }).data;

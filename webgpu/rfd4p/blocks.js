@@ -39,14 +39,14 @@ function cat(...arrs) {
 export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
   const D = dims.tokenDim ?? DEFAULT_D;
   const pairDim = dims.pairDim ?? DEFAULT_PAIR_DIM;
-  const mat = (k) => e.weight(k, get(k), half);
+  const mat = (k, inC = D) => e.weight(k, get(k), half && inC % 2 === 0);
   const vec = (k) => e.weight(k, get(k), false);
   const ovec = (k) => (opt(k) ? e.weight(k, opt(k), false) : null);
   const zvec = (k, len) => opt(k) ?? new Float32Array(len);
   const adaln = (q) => ({
     normCond: vec(`${q}.norm_cond.weight`),
     normCondB: ovec(`${q}.norm_cond.bias`),
-    gb: e.weight(`${q}.gb`, cat(get(`${q}.to_gamma.0.weight`), get(`${q}.to_beta.weight`)), half),
+    gb: e.weight(`${q}.gb`, cat(get(`${q}.to_gamma.0.weight`), get(`${q}.to_beta.weight`)), half && dimCond % 2 === 0),
     gbBias: e.weight(`${q}.gb.bias`, cat(zvec(`${q}.to_gamma.0.bias`, D), zvec(`${q}.to_beta.bias`, D))),
   });
   const mhaAdalnP = `${p}.mhba.adaln`;
@@ -108,9 +108,11 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
           return out;
         })()
       : swRaw,
-    half,
+    half && D % 2 === 0,
   );
   swBuf.swInterleaved = swInterleaved;
+  const pairNormVal = opt(`${m}.pair_norm.weight`);
+  const pDim = pairNormVal?.length || pairDim;
   return {
     dimCond,
     tokenDim: D,
@@ -120,7 +122,7 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
     mhaAdaln: adaln(mhaAdalnP),
     nodeNorm: vec(`${m}.node_norm.weight`),
     nodeNormB: ovec(`${m}.node_norm.bias`),
-    qkvg: e.weight(`${m}.to_qkvg.weight`, cat(get(`${m}.to_qkv.weight`), get(`${m}.to_g.weight`)), half),
+    qkvg: e.weight(`${m}.to_qkvg.weight`, cat(get(`${m}.to_qkv.weight`), get(`${m}.to_g.weight`)), half && D % 2 === 0),
     qkvgB: e.weight(`${m}.to_qkvg.bias`, cat(zvec(`${m}.to_qkv.bias`, 3 * D), zvec(`${m}.to_g.bias`, D)), false),
     qkNorm: useQkNorm
       ? e.weight(`${m}.qk_norm.weight`, cat(get(`${m}.q_layer_norm.weight`), get(`${m}.k_layer_norm.weight`)), false)
@@ -128,10 +130,10 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
     qkNormB: useQkNorm && opt(`${m}.q_layer_norm.bias`)
       ? e.weight(`${m}.qk_norm.bias`, cat(opt(`${m}.q_layer_norm.bias`), opt(`${m}.k_layer_norm.bias`)), false)
       : null,
-    pairNormVal: opt(`${m}.pair_norm.weight`),
-    pairNormW: opt(`${m}.pair_norm.weight`) ? vec(`${m}.pair_norm.weight`) : null,
+    pairNormVal,
+    pairNormW: pairNormVal ? vec(`${m}.pair_norm.weight`) : null,
     pairNormB: ovec(`${m}.pair_norm.bias`),
-    toBiasRaw: opt(`${m}.to_bias.weight`) ? mat(`${m}.to_bias.weight`) : null,
+    toBiasRaw: opt(`${m}.to_bias.weight`) ? mat(`${m}.to_bias.weight`, pDim) : null,
     toBiasB: ovec(`${m}.to_bias.bias`),
     toBias: opt(`${m}.to_bias.weight`)
       ? e.weight(
@@ -140,22 +142,21 @@ export function uploadTokenLayer(e, get, opt, p, half, dimCond, dims = {}) {
             const wn = get(`${m}.pair_norm.weight`);
             const wb = get(`${m}.to_bias.weight`);
             const out = new Float32Array(wb.length);
-            const pDim = wn.length || pairDim;
             const s = Math.sqrt(pDim);
             for (let i = 0; i < wb.length; i += 1) out[i] = wb[i] * wn[i % pDim] * s;
             return out;
           })(),
-          half,
+          half && pDim % 2 === 0,
         )
       : null,
-    out: mat(`${m}.to_out_node.weight`),
+    out: mat(`${m}.to_out_node.weight`, D),
     outB: ovec(`${m}.to_out_node.bias`),
     trAdaln: adaln(trAdalnP),
     condGbWVal,
     condGbBVal,
     sw: swBuf,
-    swOut: mat(`${p}.transition.transition.linear_out.weight`),
-    scalesW: e.weight(`${p}.scales.w`, cat(get(`${mhaScP}.weight`), get(`${trScP}.weight`)), half),
+    swOut: mat(`${p}.transition.transition.linear_out.weight`, swInner),
+    scalesW: e.weight(`${p}.scales.w`, cat(get(`${mhaScP}.weight`), get(`${trScP}.weight`)), half && dimCond % 2 === 0),
     scalesB: e.weight(`${p}.scales.b`, cat(zvec(`${mhaScP}.bias`, D), zvec(`${trScP}.bias`, D)), false),
   };
 }
@@ -217,10 +218,10 @@ export class TokenBlocks {
     const dc = L0.dimCond;
     const nl = layers.length;
     if (!L0.allCondGbW) {
-      L0.allCondGbW = e.weight('allCondGbW', cat(...layers.map((L) => L.condGbWVal)), L0.half);
+      L0.allCondGbW = e.weight('allCondGbW', cat(...layers.map((L) => L.condGbWVal)), L0.half && dc % 2 === 0);
       L0.allCondGbB = e.weight('allCondGbB', cat(...layers.map((L) => L.condGbBVal)), false);
     }
-    if (L0.half && e.hasF16 && cr <= 2 && dc % 128 === 0) {
+    if (L0.allCondGbW.half && e.hasF16 && cr <= 2 && dc % 128 === 0 && dc <= 1024) {
       return [
         await e.gemm({ m: cr, n: 2 * D, k: dc, a: cBuf, b: L0.allCondGbW, c: condBuf, bias: L0.allCondGbB,
           batches: [3 * nl, 1], inNorm: this.norm === 'rms' ? 'rmsCond' : 'lnCond',

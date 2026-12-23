@@ -60,7 +60,7 @@ export class Rfd4pEncoderGpu {
       return t.data ?? t;
     };
     const opt = (k) => (src[k] ? src[k].data ?? src[k] : null);
-    const mat = (k) => e.weight(k, get(k), this.half);
+    const mat = (k, inC = D) => e.weight(k, get(k), this.half && inC % 2 === 0);
     const vec = (k) => e.weight(k, get(k), false);
     const ovec = (k) => (opt(k) ? e.weight(k, opt(k), false) : null);
     const w = {

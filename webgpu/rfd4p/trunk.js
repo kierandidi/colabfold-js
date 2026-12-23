@@ -187,23 +187,25 @@ export class Rfd4pTrunkGpu {
       return out;
     };
     const opt = (k) => (src[k] ? src[k].data ?? src[k] : null);
-    const mat = (k, label = k) => e.weight(label, get(k), this.half);
+    const mat = (k, inC = 0, label = k) => e.weight(label, get(k), this.half && (inC === 0 || inC % 2 === 0));
     const vec = (k) => e.weight(k, get(k), false);
     const ovec = (k) => (opt(k) ? e.weight(k, opt(k), false) : null);
     const zvec = (k, len) => opt(k) ?? new Float32Array(len);
     const adaln = (p, dim) => {
       const wn = get(`${p}.norm_cond.weight`);
+      const inDim = wn.length;
       const wgRaw = cat(get(`${p}.to_gamma.0.weight`), get(`${p}.to_beta.weight`));
       const wg = new Float32Array(wgRaw);
-      for (let i = 0; i < wg.length; i += 1) wg[i] *= wn[i % C];
+      for (let i = 0; i < wg.length; i += 1) wg[i] *= wn[i % inDim];
       const gammaB = zvec(`${p}.to_gamma.0.bias`, dim);
       const betaB = zvec(`${p}.to_beta.bias`, dim);
+      const useHalf = this.half && inDim % 2 === 0;
       return {
         normCond: vec(`${p}.norm_cond.weight`),
         normCondB: ovec(`${p}.norm_cond.bias`),
-        gb: e.weight(`${p}.gb`, wg, this.half),
+        gb: e.weight(`${p}.gb`, wg, useHalf),
         gbBias: e.weight(`${p}.gb.bias`, cat(gammaB, new Float32Array(dim))),
-        gbRaw: e.weight(`${p}.gb.raw`, wgRaw, this.half),
+        gbRaw: e.weight(`${p}.gb.raw`, wgRaw, useHalf),
         gbBiasRaw: e.weight(`${p}.gb.bias.raw`, cat(gammaB, betaB)),
         hasBetaBias: Boolean(opt(`${p}.to_beta.bias`)),
       };
@@ -214,6 +216,7 @@ export class Rfd4pTrunkGpu {
     this.seqDim = seqW.length / D;
 
     let pairDim = 0;
+    let pairCondDim = 0;
     let pairLin = null;
     let pairLnW = null;
     let pairLnB = null;
@@ -227,8 +230,12 @@ export class Rfd4pTrunkGpu {
       const pairLnWVal = get('nn.pair_repr_builder.init_repr_factory.ln_out.weight');
       pairDim = pairW.length / P;
       const distDim = this.distCfg.dim;
+      const hasExtraPairDist = this.featsPairRepr
+        .slice(1)
+        .some((name) => name === 'xt_bb_ca_pair_dists' || name === 'ca_coors_nm_pair_dists' || name === 'x1_bb_pair_dists_nm');
       const canFuse =
         this.featsPairRepr[0] === 'xt_bb_ca_pair_dists' &&
+        !hasExtraPairDist &&
         this.featsSeq[0] === 'xt_bb_ca' &&
         Number.isInteger(distDim) &&
         distDim >= 2 &&
@@ -255,8 +262,11 @@ export class Rfd4pTrunkGpu {
       pairLnW = vec('nn.pair_repr_builder.init_repr_factory.ln_out.weight');
       pairLnB = ovec('nn.pair_repr_builder.init_repr_factory.ln_out.bias');
       if (hasPairCond) {
+        const pairCondLnVal = get('nn.pair_repr_builder.cond_factory.ln_out.weight');
+        pairCondDim = pairCondLnVal.length;
         const pairCondKey = 'nn.pair_repr_builder.cond_factory.linear_out.weight';
-        pairCondLin = mat(pairCondKey);
+        const pairCondInDim = get(pairCondKey).length / pairCondDim;
+        pairCondLin = mat(pairCondKey, pairCondInDim);
         pairCondLn = vec('nn.pair_repr_builder.cond_factory.ln_out.weight');
         pairCondLnB = ovec('nn.pair_repr_builder.cond_factory.ln_out.bias');
         pairAdaln = adaln('nn.pair_repr_builder.adaln', P);
@@ -265,6 +275,7 @@ export class Rfd4pTrunkGpu {
       this.canFusePairDists = false;
     }
     this.pairDim = pairDim;
+    this.pairCondDim = pairCondDim;
 
     const hasRecycle = this.spec.heads.recycling;
     const hasZRecycle = hasRecycle && hasPairTrack && Boolean(opt('nn.z_cycle_norm.weight'));
@@ -275,7 +286,11 @@ export class Rfd4pTrunkGpu {
       if (!Number.isInteger(inner) || inner < 1) {
         throw new Error(`rfd4p trunk: invalid ${swKey} length ${swRaw.length} for dim_cond=${C}`);
       }
-      return { sw: e.weight(swKey, swRaw, this.half), out: mat(`nn.transition_c_${k}.linear_out.weight`), inner };
+      return {
+        sw: e.weight(swKey, swRaw, this.half && C % 2 === 0),
+        out: mat(`nn.transition_c_${k}.linear_out.weight`, inner),
+        inner,
+      };
     });
     const w = {
       condLin: e.weight('nn.cond_factory.linear_out.weight', condW, this.half, C, 128),
@@ -294,7 +309,7 @@ export class Rfd4pTrunkGpu {
       sCycNormWB: hasRecycle
         ? e.weight('nn.s_cycle_norm.wb', cat(get('nn.s_cycle_norm.weight'), zvec('nn.s_cycle_norm.bias', D)), false)
         : null,
-      sCycProj: hasRecycle ? mat('nn.s_cycle_proj.weight') : null,
+      sCycProj: hasRecycle ? mat('nn.s_cycle_proj.weight', D) : null,
       zCycNorm: hasZRecycle ? vec('nn.z_cycle_norm.weight') : null,
       zCycNormB: hasZRecycle ? ovec('nn.z_cycle_norm.bias') : null,
       zCycNormScaled: hasZRecycle
@@ -304,25 +319,25 @@ export class Rfd4pTrunkGpu {
             false,
           )
         : null,
-      zCycProj: hasZRecycle ? mat('nn.z_cycle_proj.weight') : null,
+      zCycProj: hasZRecycle ? mat('nn.z_cycle_proj.weight', P) : null,
       heads: [
         {
           norm: vec('nn.ca_linear.0.weight'),
           normB: ovec('nn.ca_linear.0.bias'),
-          lin: mat('nn.ca_linear.1.weight'),
+          lin: mat('nn.ca_linear.1.weight', D),
           linB: ovec('nn.ca_linear.1.bias'),
         },
         {
           norm: vec('nn.local_latents_linear.0.weight'),
           normB: ovec('nn.local_latents_linear.0.bias'),
-          lin: mat('nn.local_latents_linear.1.weight'),
+          lin: mat('nn.local_latents_linear.1.weight', D),
           linB: ovec('nn.local_latents_linear.1.bias'),
         },
         this.spec.heads.sequenceReadout
           ? {
               norm: vec('nn.sequence_readout.0.weight'),
               normB: ovec('nn.sequence_readout.0.bias'),
-              lin: mat('nn.sequence_readout.1.weight'),
+              lin: mat('nn.sequence_readout.1.weight', D),
               linB: ovec('nn.sequence_readout.1.bias'),
             }
           : null,
@@ -341,10 +356,10 @@ export class Rfd4pTrunkGpu {
             scaleHead(get('nn.local_latents_linear.0.weight'), get('nn.local_latents_linear.1.weight')),
           );
         })(),
-        this.half,
+        this.half && D % 2 === 0,
       ),
-      insQ: this.spec.heads.insertion ? mat('nn.insertion_q_proj.weight') : null,
-      insK: this.spec.heads.insertion ? mat('nn.insertion_k_proj.weight') : null,
+      insQ: this.spec.heads.insertion ? mat('nn.insertion_q_proj.weight', D) : null,
+      insK: this.spec.heads.insertion ? mat('nn.insertion_k_proj.weight', D) : null,
       layers: [],
       pairs: [],
     };
@@ -373,19 +388,19 @@ export class Rfd4pTrunkGpu {
               fused: false,
               lnIn: vec(`${q}.tri_mult_${d}.layer_norm_in.weight`),
               lnInB: opt(`${q}.tri_mult_${d}.layer_norm_in.bias`) ? vec(`${q}.tri_mult_${d}.layer_norm_in.bias`) : null,
-              ap: mat(`${q}.tri_mult_${d}.linear_a_p.weight`),
+              ap: mat(`${q}.tri_mult_${d}.linear_a_p.weight`, P),
               apB: apB ? vec(`${q}.tri_mult_${d}.linear_a_p.bias`) : null,
-              ag: mat(`${q}.tri_mult_${d}.linear_a_g.weight`),
+              ag: mat(`${q}.tri_mult_${d}.linear_a_g.weight`, P),
               agB: agB ? vec(`${q}.tri_mult_${d}.linear_a_g.bias`) : null,
-              bp: mat(`${q}.tri_mult_${d}.linear_b_p.weight`),
+              bp: mat(`${q}.tri_mult_${d}.linear_b_p.weight`, P),
               bpB: bpB ? vec(`${q}.tri_mult_${d}.linear_b_p.bias`) : null,
-              bg: mat(`${q}.tri_mult_${d}.linear_b_g.weight`),
+              bg: mat(`${q}.tri_mult_${d}.linear_b_g.weight`, P),
               bgB: bgB ? vec(`${q}.tri_mult_${d}.linear_b_g.bias`) : null,
-              g: mat(`${q}.tri_mult_${d}.linear_g.weight`),
+              g: mat(`${q}.tri_mult_${d}.linear_g.weight`, P),
               gB: gB ? vec(`${q}.tri_mult_${d}.linear_g.bias`) : null,
               lnOut: vec(`${q}.tri_mult_${d}.layer_norm_out.weight`),
               lnOutB: opt(`${q}.tri_mult_${d}.layer_norm_out.bias`) ? vec(`${q}.tri_mult_${d}.layer_norm_out.bias`) : null,
-              z: mat(`${q}.tri_mult_${d}.linear_z.weight`),
+              z: mat(`${q}.tri_mult_${d}.linear_z.weight`, T),
               zB: opt(`${q}.tri_mult_${d}.linear_z.bias`) ? vec(`${q}.tri_mult_${d}.linear_z.bias`) : null,
             };
           }
@@ -457,13 +472,13 @@ export class Rfd4pTrunkGpu {
           lnW: hasPw ? vec(`${q}.layer_norm_in.weight`) : null,
           lnB: hasPw ? e.weight(`${q}.layer_norm_in.bias`, lnBVal, false) : null,
           lnWB: hasPw ? e.weight(`${q}.layer_norm_in.wb`, cat(get(`${q}.layer_norm_in.weight`), lnBVal), false) : null,
-          linX: hasPw ? mat(`${q}.linear_x.weight`) : null,
+          linX: hasPw ? mat(`${q}.linear_x.weight`, D) : null,
           linXB: hasPw && opt(`${q}.linear_x.bias`) ? vec(`${q}.linear_x.bias`) : null,
           out: useTriMult ? tri('out') : null,
           in: useTriMult ? tri('in') : null,
           trLnW: vec(`${q}.transition_out.layer_norm.weight`),
           trLnB: e.weight(`${q}.transition_out.layer_norm.bias`, trLnBVal, false),
-          l1: mat(`${q}.transition_out.linear_1.weight`),
+          l1: mat(`${q}.transition_out.linear_1.weight`, P),
           l1B: e.weight(`${q}.transition_out.linear_1.bias`, l1BVal, false),
           l1Fused: this.half && P % 16 === 0 && trInner % 16 === 0
             ? (() => {
@@ -492,7 +507,7 @@ export class Rfd4pTrunkGpu {
                 };
               })()
             : null,
-          l2: mat(`${q}.transition_out.linear_2.weight`),
+          l2: mat(`${q}.transition_out.linear_2.weight`, trInner),
           l2B: e.weight(`${q}.transition_out.linear_2.bias`, l2BVal, false),
         };
       }
@@ -659,7 +674,7 @@ export class Rfd4pTrunkGpu {
   async _record(n, dims, condUniform, condSlots = 2) {
     const e = this.engine;
     const slots = Math.max(2, condSlots);
-    if (this.n === n && this.condUniform === condUniform && this.condSlots === slots) return;
+    if (this.n === n && this.condUniform === condUniform && this.condSlots >= slots) return;
     e.releaseActivations();
     this.n = n;
     this.condUniform = condUniform;
@@ -732,8 +747,8 @@ export class Rfd4pTrunkGpu {
       phid: hasAnyPairUpdate
         ? b('phid', triF16 ? Math.ceil((R * this.maxPairTransInner) / 2) : R * this.maxPairTransInner)
         : null,
-      zcond: hasPairTrack && hasPairCond ? b('zcond', C) : null,
-      zcondN: hasPairTrack && hasPairCond ? b('zcondN', C) : null,
+      zcond: hasPairTrack && hasPairCond ? b('zcond', this.pairCondDim) : null,
+      zcondN: hasPairTrack && hasPairCond ? b('zcondN', this.pairCondDim) : null,
       zgb: hasPairTrack && hasPairCond ? b('zgb', 2 * P) : null,
       out: b('out', n * (this.outDim + 3 + this.latentDim)),
       simBuf: b('simBuf', 16 + n * (3 + this.latentDim)),
@@ -745,6 +760,7 @@ export class Rfd4pTrunkGpu {
     for (let r0 = 0; r0 < nn; r0 += R) chunks.push([r0, Math.min(R, nn - r0)]);
     this.chunks = chunks;
     this.lastPairSrc = null;
+    this.lastPairVersion = null;
 
     if (hasPairTrack) {
       const pairStatic = [];
@@ -769,20 +785,21 @@ export class Rfd4pTrunkGpu {
     let initComputedLayer0Bias = false;
     if (hasPairTrack) {
       if (hasPairCond) {
+        const PC = this.pairCondDim;
         init.push(
           // compact pair conditioning -> AdaLN gamma/beta, one row
-          await e.linear({ x: B.pairCondF, w: w.pairCondLin, y: B.zcond, rows: 1, inC: dims.pairCond, outC: C }),
+          await e.linear({ x: B.pairCondF, w: w.pairCondLin, y: B.zcond, rows: 1, inC: dims.pairCond, outC: PC }),
           ...(normType === 'rms' && !w.pairCondLnB && !w.pairAdaln.normCondB && !w.pairAdaln.hasBetaBias
-            ? (this.half && e.hasF16 && C % 128 === 0 && C <= 1024
-                ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
+            ? (w.pairAdaln.gb.half && e.hasF16 && PC % 128 === 0 && PC <= 1024
+                ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: PC, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
                 : [
-                    await e.norm({ type: 'rms', x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, preNorm: true }),
-                    await e.linear({ x: B.zcondN, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBias }),
+                    await e.norm({ type: 'rms', x: B.zcond, y: B.zcondN, rows: 1, width: PC, w: w.pairCondLn, preNorm: true }),
+                    await e.linear({ x: B.zcondN, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: PC, outC: 2 * P, bias: w.pairAdaln.gbBias }),
                   ])
             : [
-                await e.norm({ type: normType, x: B.zcond, y: B.zcondN, rows: 1, width: C, w: w.pairCondLn, b: w.pairCondLnB }),
-                await e.norm({ type: normType, x: B.zcondN, y: B.zcond, rows: 1, width: C, w: w.pairAdaln.normCond, b: w.pairAdaln.normCondB }),
-                await e.linear({ x: B.zcond, w: w.pairAdaln.gbRaw, y: B.zgb, rows: 1, inC: C, outC: 2 * P, bias: w.pairAdaln.gbBiasRaw }),
+                await e.norm({ type: normType, x: B.zcond, y: B.zcondN, rows: 1, width: PC, w: w.pairCondLn, b: w.pairCondLnB }),
+                await e.norm({ type: normType, x: B.zcondN, y: B.zcond, rows: 1, width: PC, w: w.pairAdaln.normCond, b: w.pairAdaln.normCondB }),
+                await e.linear({ x: B.zcond, w: w.pairAdaln.gbRaw, y: B.zgb, rows: 1, inC: PC, outC: 2 * P, bias: w.pairAdaln.gbBiasRaw }),
               ]),
         );
       }
@@ -957,7 +974,7 @@ export class Rfd4pTrunkGpu {
     let x_i = b0[seqIdx];
     let raw = b1[i];
     let isX1 = select(U(5u), U(4u), isBb) != 0u;
-    let v_i = select(raw, (raw - x_i) / max(1.0 - t, 1e-5), isX1);
+    let v_i = select(raw, (raw - x_i) / (1.0 - t + 1e-5), isX1);
     x1 = select(x_i + (1.0 - t) * v_i, raw, isX1);
     if (t > 0.0) {
       let eps_i = b2[16u + i];
@@ -1183,14 +1200,16 @@ export class Rfd4pTrunkGpu {
     const Q = this.w.pairs[i];
     const hasPw = pairWrite !== 'none';
     const splitPp =
-      hasPw && n <= 512 && !Q.linXB && D >= 768 && 2 * P >= 256 && 2 * P <= 1024 && D % 64 === 0 && (2 * P) % 64 === 0 && P % 128 === 0;
+      hasPw && n <= 512 && !Q.linXB && D >= 768 && 2 * P >= 256 && 2 * P <= 1024 && D % 64 === 0 && (2 * P) % 64 === 0 && P % 128 === 0
+        ? (D >= 3072 ? 8 : 4)
+        : 0;
     const steps = [];
     if (hasPw) {
       if (!skipLn) {
         steps.push(await e.norm({ type: 'ln', x: B.s, y: B.sT, rows: n, width: D, w: Q.lnW, b: Q.lnB }));
       }
       steps.push(
-        await e.linear({ x: B.sT, w: Q.linX, bias: Q.linXB, y: B.pp, rows: n, inC: D, outC: 2 * P, skipSplitReduce: splitPp }),
+        await e.linear({ x: B.sT, w: Q.linX, bias: Q.linXB, y: B.pp, rows: n, inC: D, outC: 2 * P, skipSplitReduce: Boolean(splitPp) }),
       );
     } else if (useZInit) {
       const copyWords = triF16 ? Math.ceil((nn * P) / 2) : nn * P;
@@ -1312,7 +1331,7 @@ export class Rfd4pTrunkGpu {
         cycleSlots.push(cy === 0 ? 0 : (slotConds.length > 1 ? 1 : 0));
       }
     }
-    const condSlots = Math.max(2, slotConds.length);
+    const condSlots = Math.max(2, slotConds.length, opts.minCondSlots ?? 0);
     const condUniform = slotConds.every(isCondUniform);
     await this.record(n, dims, condUniform, condSlots);
     const e = this.engine;
@@ -1352,8 +1371,14 @@ export class Rfd4pTrunkGpu {
     }
     e.write(B.condF, this.condPad);
     let needPairStatic = false;
-    if (hasPairTrack && f.pair && this.lastPairSrc !== f.pair) {
+    const pairVersion = f.pairVersion ?? f.pair?._pairVersion ?? null;
+    if (
+      hasPairTrack &&
+      f.pair &&
+      (pairVersion === null || this.lastPairSrc !== f.pair || this.lastPairVersion !== pairVersion)
+    ) {
       this.lastPairSrc = f.pair;
+      this.lastPairVersion = pairVersion;
       needPairStatic = true;
       const nn = n * n;
       if (f.pair.length === nn * pairStride) {

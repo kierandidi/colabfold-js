@@ -129,7 +129,7 @@ export function noiseSchedule(ts, { mode, p = 1, clamp_val }, step) {
     else throw new Error(`gt mode ${mode} not implemented`);
     if (power !== 1 && v !== 0) v = v ** power;
     if (clamp_val != null) v = Math.min(v, clamp_val);
-    if (step?.sampling_mode === 'vf_tsr') v /= tsrRatio(t, step.tsr_k ?? 1, step.tsr_sigma ?? 1) ** 2;
+    if ((step?.sampling_mode ?? 'vf_tsr') === 'vf_tsr') v /= tsrRatio(t, step?.tsr_k ?? 1, step?.tsr_sigma ?? 1) ** 2;
     g[i] = v;
   }
   return g;
@@ -242,12 +242,19 @@ export function sampleInitialNoise({
  * Noise is drawn only inside the stochastic window, as upstream does.
  * @returns {Float32Array} the clean-sample estimate x1 (emit-masked)
  */
-export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_parameterization = 'v' }) {
+export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_parameterization }) {
   const mode = step?.sampling_mode ?? 'vf_tsr';
   if (!VALID_SAMPLING_MODES.has(mode)) throw new Error(`unsupported sampling_mode '${mode}'`);
   const param = output_parameterization ?? step?.output_parameterization ?? 'v';
   if (param !== 'v' && param !== 'x_1') throw new Error(`unsupported output_parameterization '${param}'`);
-  const { tsr_k: k = 1, tsr_sigma: sigma = 1, t_lim_ode: hi = 1, t_lim_ode_below: lo = 0, sc_scale_noise: scn = 1 } = step ?? {};
+  const {
+    tsr_k: k = 1,
+    tsr_sigma: sigma = 1,
+    t_lim_ode: hi = 1,
+    t_lim_ode_below: lo = 0,
+    sc_scale_noise: scn = 1,
+    sc_scale_score: scs = 1,
+  } = step ?? {};
   const n = emit.length;
   const x1 = new Float32Array(x.length);
   const invDenom = 1 / (1 - t + 1e-5);
@@ -267,8 +274,22 @@ export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_p
       const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
       x[i] = f32(x[i] + vi * dt);
     }
+  } else if (mode === 'sc') {
+    const stochastic = !(t > hi || t < lo);
+    const eps = stochastic ? rng.randn(x.length) : null;
+    const std = stochastic ? Math.sqrt(2 * gt * scn * dt) : 0;
+    for (let i = 0; i < x.length; i += 1) {
+      if (!emit[(i / dim) | 0]) {
+        x[i] = 0;
+        continue;
+      }
+      const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
+      const score = (t * vi - x[i]) / (1 - t);
+      const delta = stochastic ? (vi + gt * scs * score) * dt + std * eps[i] : vi * dt;
+      x[i] = f32(x[i] + delta);
+    }
   } else if (t !== 0) {
-    const r = mode === 'vf_tsr' ? tsrRatio(t, k, sigma) : 1;
+    const r = tsrRatio(t, k, sigma);
     const stochastic = !(t > hi || t < lo);
     const eps = stochastic ? rng.randn(x.length) : null;
     const std = stochastic ? Math.sqrt(2 * gt * scn * dt) : 0;

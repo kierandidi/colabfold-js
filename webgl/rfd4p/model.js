@@ -1803,8 +1803,9 @@ vec4 compute(int t) {
     let validCount = 0;
     for (let j = 0; j < n; j += 1) if (attn[j]) validCount += 1;
     const invN = validCount > 0 ? 1 / validCount : 0;
+    const zFlat = z.zplanes ? this._repackPacked(z.zplanes, n * n, P, true, true) : z;
     const pooled = this.ctx.elementwise('pair2single-pool', 'pool(e)', n * P, {
-      inputs: { Z: z, M: m },
+      inputs: { Z: zFlat, M: m },
       ints: { uN: n, uP: P },
       floats: { uInvN: invN },
       pre: `float pool(int e) {
@@ -1818,6 +1819,7 @@ vec4 compute(int t) {
   return acc;
 }`,
     });
+    if (zFlat !== z) zFlat.free();
     const normed = normW ? this.norm(pooled, n, P, normType, normW, normB, eps) : pooled;
     if (normed !== pooled) pooled.free();
     const delta = this.linear(normed, n, P, linW, D, linB);
@@ -1941,6 +1943,9 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
    * of the other features plus the bin's weight column.
    */
   _pairDists(zs, n, P, pd, m, name) {
+    if (!Number.isInteger(pd?.offset) || pd.offset < 0) {
+      throw new RangeError(`_pairDists: invalid offset ${pd?.offset}`);
+    }
     const c = this.ctx;
     const key = `${name}#dists:${pd.offset}:${pd.dim}`;
     let wd = this.cache.get(key);
@@ -1948,6 +1953,9 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
       const e = this.weights.tensors ? this.weights.tensors[name] : this.weights[name];
       const w = e.data ?? e;
       const pf = w.length / P;
+      if (pd.offset + pd.dim > pf) {
+        throw new RangeError(`_pairDists: offset ${pd.offset} + dim ${pd.dim} exceeds pair feature width ${pf}`);
+      }
       const data = new Float32Array(pd.dim * P);
       for (let b = 0; b < pd.dim; b += 1) for (let d = 0; d < P; d += 1) data[b * P + d] = w[d * pf + pd.offset + b];
       wd = c.upload(data, { weight: true });
@@ -2142,9 +2150,21 @@ vec4 compute(int t) {
     sLin.free();
 
     let zInit = null;
+    const activePairUpdatesOk = !hasPair || spec.hasPairUpdate.every((active, l) => {
+      if (!active) return true;
+      const tp = `nn.pair_update_layers.${l}.transition_out`;
+      if (!this.W(`${tp}.layer_norm.weight`, true)) return true;
+      const l1W = this.W(`${tp}.linear_1.weight`, true);
+      if (!l1W) return true;
+      const l1B = this.W(`${tp}.linear_1.bias`, true);
+      const hidden = l1B ? l1B.size : l1W.size / P;
+      return hidden % 8 === 0 && TW % (hidden / 8) === 0;
+    });
     const zp =
-      hasPair && this.zh && this.zPlanes && (spec.pairWrite === 'hadamard' || spec.pairWrite === 'sum') && spec.triMultGate === 'sigmoid' &&
-      spec.useTriMult && n * n >= 4096 && P % 8 === 0 && TW % (P / 8) === 0;
+      hasPair && this.zh && this.zPlanes && !this.noPacked && !this.no48 && !this.noKeepPlanes && !this.noPwView && !this.residFp32 &&
+      (spec.pairWrite === 'hadamard' || spec.pairWrite === 'sum') && spec.triMultGate === 'sigmoid' &&
+      spec.useTriMult && n * n >= 4096 && P % 8 === 0 && TW % (P / 8) === 0 &&
+      TRI > 0 && TRI % 8 === 0 && TW % (TRI / 8) === 0 && activePairUpdatesOk;
     if (hasPair) {
       // The pair features (107 wide) padded with zeros to 128, feature and weight alike, take the blocked matmul.
       // With `f.pairDists` (the sampler's, for `pairDistsOnGpu`): `f.pair` is the rest of the features, given on a job's
@@ -2163,8 +2183,11 @@ vec4 compute(int t) {
           this.pairStaticN = n;
         }
         if (this.pairStaticN !== n) throw new Error('pair features: a job\'s first step must carry them');
-        zLin = this._pairDists(this.pairStatic, n, P, f.pairDists, m, pairName);
+        zLin = f.pairDists.offset >= 0
+          ? this._pairDists(this.pairStatic, n, P, f.pairDists, m, pairName)
+          : c.elementwise('copy', 'el(A, e)', n * n * P, { inputs: { A: this.pairStatic } });
       }
+      if (!zLin) throw new Error('pair features: missing f.pair (or f.pairDists)');
       const zN = this.norm(
         zLin, n * n, P, norm,
         this.W('nn.pair_repr_builder.init_repr_factory.ln_out.weight'),
@@ -2427,9 +2450,9 @@ vec4 compute(int t) {
             caNm: ca,
             feats: cfg.feats_pair_repr,
             dist: {
-              dim: cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
-              min: cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
-              max: cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
+              dim: cfg.x1_pair_dist_dim ?? cfg.ca_pair_dist_dim ?? cfg.xt_pair_dist_dim ?? 30,
+              min: cfg.x1_pair_dist_min ?? cfg.ca_pair_dist_min ?? cfg.xt_pair_dist_min ?? 0.1,
+              max: cfg.x1_pair_dist_max ?? cfg.ca_pair_dist_max ?? cfg.xt_pair_dist_max ?? 3,
             },
             seqSepDim: cfg.seq_sep_dim ?? 64,
           }).data;

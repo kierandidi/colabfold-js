@@ -201,7 +201,7 @@ export function buildPartialSchedule(partialTDict, nsteps, sampling = DEFAULT_SA
   return out;
 }
 
-function zeroComBbNoise(n, emitBbCa, rng) {
+function zeroComBbNoise(n, emitBbCa, rng, zeroCom = true) {
   const bb = Float32Array.from(rng.randn(n * 3));
   let cnt = 0;
   const mean = [0, 0, 0];
@@ -213,24 +213,38 @@ function zeroComBbNoise(n, emitBbCa, rng) {
     cnt += 1;
     for (let k = 0; k < 3; k += 1) mean[k] += bb[i * 3 + k];
   }
-  for (let k = 0; k < 3; k += 1) mean[k] = f32(mean[k] / Math.max(cnt, 1));
-  for (let i = 0; i < n; i += 1) {
-    if (!emitBbCa[i]) continue;
-    for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] - mean[k]);
+  if (zeroCom) {
+    for (let k = 0; k < 3; k += 1) mean[k] = f32(mean[k] / Math.max(cnt, 1));
+    for (let i = 0; i < n; i += 1) {
+      if (!emitBbCa[i]) continue;
+      for (let k = 0; k < 3; k += 1) bb[i * 3 + k] = f32(bb[i * 3 + k] - mean[k]);
+    }
   }
   return bb;
 }
 
-function applyPerGroupOffset(x, n, emitBbCa, coordCondMask, moleculeIid, rng, centeringScale) {
+function applyPerGroupOffset(x, n, emitBbCa, coordCondMask, moleculeIid, rng, centeringScale, centeringScope = 'per_group') {
   const out = Float32Array.from(x);
   const offsetMask = (i) => Boolean(emitBbCa[i] && (!coordCondMask || !coordCondMask[i]));
-  const groups = [...new Set(Array.from({ length: n }, (_, i) => i).filter(offsetMask).map((i) => moleculeIid[i]))]
-    .sort((a, b) => a - b);
-  for (const g of groups) {
-    const off = rng.randn(3);
-    for (let i = 0; i < n; i += 1) {
-      if (!offsetMask(i) || moleculeIid[i] !== g) continue;
-      for (let k = 0; k < 3; k += 1) out[i * 3 + k] = f32(out[i * 3 + k] + f32(centeringScale * off[k]));
+  if (centeringScope === 'global' && centeringScale) {
+    let any = false;
+    for (let i = 0; i < n; i += 1) if (offsetMask(i)) { any = true; break; }
+    if (any) {
+      const off = rng.randn(3);
+      for (let i = 0; i < n; i += 1) {
+        if (!offsetMask(i)) continue;
+        for (let k = 0; k < 3; k += 1) out[i * 3 + k] = f32(out[i * 3 + k] + f32(centeringScale * off[k]));
+      }
+    }
+  } else if (centeringScope === 'per_group') {
+    const groups = [...new Set(Array.from({ length: n }, (_, i) => i).filter(offsetMask).map((i) => moleculeIid[i]))]
+      .sort((a, b) => a - b);
+    for (const g of groups) {
+      const off = rng.randn(3);
+      for (let i = 0; i < n; i += 1) {
+        if (!offsetMask(i) || moleculeIid[i] !== g) continue;
+        for (let k = 0; k < 3; k += 1) out[i * 3 + k] = f32(out[i * 3 + k] + f32(centeringScale * off[k]));
+      }
     }
   }
   for (let i = 0; i < n; i += 1) {
@@ -252,6 +266,8 @@ function applyPerGroupOffset(x, n, emitBbCa, coordCondMask, moleculeIid, rng, ce
  * @param {ArrayLike<number>} o.moleculeIid `[n]`
  * @param {{randn: (k: number) => ArrayLike<number>}} o.rng
  * @param {number} [o.centeringScale]
+ * @param {boolean} [o.zeroCom=true]
+ * @param {'per_group'|'global'|'none'} [o.centeringScope='per_group']
  * @returns {Float32Array} `[n, 3]`
  */
 export function sampleNoisedTargetBackbone({
@@ -263,9 +279,11 @@ export function sampleNoisedTargetBackbone({
   moleculeIid,
   rng,
   centeringScale = 0.2,
+  zeroCom = true,
+  centeringScope = 'per_group',
 }) {
-  const x0 = zeroComBbNoise(n, emitBbCa, rng);
-  const x0Off = applyPerGroupOffset(x0, n, emitBbCa, coordCondMask, moleculeIid, rng, centeringScale);
+  const x0 = zeroComBbNoise(n, emitBbCa, rng, zeroCom);
+  const x0Off = applyPerGroupOffset(x0, n, emitBbCa, coordCondMask, moleculeIid, rng, centeringScale, centeringScope);
   const xt = new Float32Array(n * 3);
   const t = f32(tBb);
   const oneMinusT = f32(1 - t);
@@ -312,6 +330,8 @@ export function corruptBatch({
   rng,
   centeringScale = 0.2,
   latentDim = null,
+  zeroCom = true,
+  centeringScope = 'per_group',
 }) {
   const tBb = f32(partialTDict.bb_ca ?? 0.0);
   const tLl = f32(partialTDict.local_latents ?? 0.0);
@@ -328,14 +348,14 @@ export function corruptBatch({
   }
 
   // 1. sample_noise(training=True) for bb_ca and local_latents
-  const x0Bb = zeroComBbNoise(n, emit.bb_ca, rng);
+  const x0Bb = zeroComBbNoise(n, emit.bb_ca, rng, zeroCom);
   const x0Ll = Float32Array.from(rng.randn(n * latDim));
   for (let i = 0; i < n; i += 1) {
     if (!emit.local_latents[i]) x0Ll.fill(0, i * latDim, (i + 1) * latDim);
   }
 
   // 2. interpolate for bb_ca (applies x_0 stochastic offset) and local_latents
-  const x0BbOff = applyPerGroupOffset(x0Bb, n, emit.bb_ca, coordCondMask, moleculeIid, rng, centeringScale);
+  const x0BbOff = applyPerGroupOffset(x0Bb, n, emit.bb_ca, coordCondMask, moleculeIid, rng, centeringScale, centeringScope);
   const xtBb = new Float32Array(n * 3);
   const oneMinusTBb = f32(1 - tBb);
   for (let i = 0; i < n; i += 1) {
