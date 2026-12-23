@@ -403,6 +403,40 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
       mapping: [[0, 0], [1, 1], [2, 2], [3, 3]],
     });
     assert.deepEqual(Array.from(asgvBuilt.slot.aatype), [0, 15, 7, 19]);
+    // Consecutive unlabelled polymer HETATMs across unresolved gap AND out-of-order atom rows both resolve unambiguously
+    const astgvCif = mkCif([[1, 1, "ALA"], [1, 2, "SEP"], [1, 3, "TPO"], [1, 4, "GLY"], [1, 5, "VAL"]], [
+      ...bbRows(1, "ATOM", "ALA", 1, 1, 0),
+      "HETATM 4 N . SEP A 1 . ? 4 0 0 1 2 SEP A N",
+      "HETATM 5 CA . SEP A 1 . ? 5.4 0 0 1 2 SEP A CA",
+      "HETATM 6 C . SEP A 1 . ? 6.5 1 0 1 2 SEP A C",
+      "HETATM 7 N . TPO A 1 . ? 8 0 0 1 3 TPO A N",
+      "HETATM 8 CA . TPO A 1 . ? 9.4 0 0 1 3 TPO A CA",
+      "HETATM 9 C . TPO A 1 . ? 10.5 1 0 1 3 TPO A C",
+      ...bbRows(10, "ATOM", "VAL", 1, 5, 16),
+    ]);
+    const astgvRes = residuesFromCif(astgvCif, "A", af3Policy);
+    assert.equal(astgvRes.sequence, "ASTGV");
+    assert.deepEqual(astgvRes.residues.map((r) => r.labelSeq), [1, 2, 3, 4, 5]);
+    const astgvBuilt = buildTemplate({
+      text: astgvCif, chain: "A", query: "ASTGV", tokens: 5, policy: af3Policy,
+      mapping: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]],
+    });
+    assert.deepEqual(Array.from(astgvBuilt.slot.aatype), [0, 15, 16, 7, 19]);
+    const reorderedSepCif = mkCif([[1, 1, "ALA"], [1, 2, "SEP"], [1, 3, "GLY"], [1, 4, "VAL"]], [
+      ...bbRows(1, "ATOM", "ALA", 1, 1, 0),
+      ...bbRows(7, "ATOM", "VAL", 1, 4, 12),
+      "HETATM 4 N . SEP A 1 . ? 4 0 0 1 2 SEP A N",
+      "HETATM 5 CA . SEP A 1 . ? 5.4 0 0 1 2 SEP A CA",
+      "HETATM 6 C . SEP A 1 . ? 6.5 1 0 1 2 SEP A C",
+    ]);
+    const reorderedRes = residuesFromCif(reorderedSepCif, "A", af3Policy);
+    assert.equal(reorderedRes.sequence, "ASGV");
+    assert.deepEqual(reorderedRes.residues.map((r) => r.labelSeq), [1, 2, 3, 4]);
+    const reorderedBuilt = buildTemplate({
+      text: reorderedSepCif, chain: "A", query: "ASGV", tokens: 4, policy: af3Policy,
+      mapping: [[0, 0], [1, 1], [2, 2], [3, 3]],
+    });
+    assert.deepEqual(Array.from(reorderedBuilt.slot.aatype), [0, 15, 7, 19]);
     // Unlabelled MET template (no label_seq_id column) + free SEP excludes free SEP and preserves Chai-1 coverage
     const unlabelledMetFreeSep = [
       "data_unlabelled_met_sep", "loop_", "_atom_site.group_PDB", "_atom_site.id", "_atom_site.label_atom_id",

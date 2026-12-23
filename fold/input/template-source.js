@@ -519,7 +519,7 @@ export function residuesFromCif(text, chain, policy = {}) {
     chainAtomEntities.get(atom.chain).add(atom.entity);
   }
   const isPolymerHet = (atom) => {
-    if (!(atom.resName === "MSE" || keepsHetero(atom.resName) || policy.modified === "drop_hit")) return false;
+    if (!(keepsHetero(atom.resName) || policy.modified === "drop_hit")) return false;
     if (!hasEntityCol) return labelled(atom);
     if (!validEntity(atom.entity)) return false;
     if (polySeq.size > 0) return polySeq.has(atom.entity);
@@ -577,26 +577,61 @@ export function residuesFromCif(text, chain, policy = {}) {
   // Resolve unambiguous missing label_seq_id on polymer HETATMs against _entity_poly_seq before wholeSequence/explicitMap.
   if (entitySeq !== undefined && order.some((residue) => !Number.isInteger(residue.labelSeq))) {
     const used = new Set(order.filter((residue) => Number.isInteger(residue.labelSeq)).map((residue) => residue.labelSeq));
+    const matchesMon = (monId, residue, exactOnly) => exactOnly ? monId === residue.resName : residueCode(monId) === residue.code;
+    // Pass 1 (order-independent): assign any unlabelled residue whose candidate in unused entitySeq is globally unique.
+    let progress = true;
+    while (progress) {
+      progress = false;
+      const missing = order.filter((residue) => !Number.isInteger(residue.labelSeq));
+      const avail = entitySeq.filter(([num]) => !used.has(num));
+      for (const exactOnly of [true, false]) {
+        for (const res of missing) {
+          if (Number.isInteger(res.labelSeq)) continue;
+          const cands = avail.filter(([, monId]) => matchesMon(monId, res, exactOnly));
+          if (cands.length !== 1) continue;
+          const [num, monId] = cands[0];
+          const competitors = missing.filter((other) => other !== res && !Number.isInteger(other.labelSeq)
+            && matchesMon(monId, other, exactOnly));
+          if (competitors.length === 0) {
+            res.labelSeq = num;
+            used.add(num);
+            progress = true;
+          }
+        }
+        if (progress) break;
+      }
+    }
+    // Pass 2 (ordered subsequence across unresolved gaps): resolve contiguous unlabelled runs with a unique monotone match.
+    const uniqueSubseq = (gap, span, exactOnly) => {
+      let found = null;
+      let count = 0;
+      const cur = new Array(gap.length);
+      const dfs = (gi, si) => {
+        if (count > 1) return;
+        if (gi === gap.length) { count++; if (count === 1) found = cur.slice(); return; }
+        for (let k = si; k <= span.length - (gap.length - gi); k++) {
+          if (!matchesMon(span[k][1], gap[gi], exactOnly)) continue;
+          cur[gi] = span[k][0];
+          dfs(gi + 1, k + 1);
+          if (count > 1) return;
+        }
+      };
+      dfs(0, 0);
+      return count === 1 ? found : null;
+    };
     for (let i = 0; i < order.length; ) {
       if (Number.isInteger(order[i].labelSeq)) { i++; continue; }
       let j = i;
       while (j < order.length && !Number.isInteger(order[j].labelSeq)) j++;
       const prev = i > 0 ? order[i - 1].labelSeq : -Infinity;
       const next = j < order.length ? order[j].labelSeq : Infinity;
+      const gap = order.slice(i, j);
       const span = entitySeq.filter(([num]) => num > prev && num < next && !used.has(num));
-      if (j - i === 1) {
-        const res = order[i];
-        const exact = span.filter(([, monId]) => monId === res.resName);
-        const matches = exact.length > 0 ? exact : span.filter(([, monId]) => residueCode(monId) === res.code);
-        if (matches.length === 1) {
-          res.labelSeq = matches[0][0];
-          used.add(matches[0][0]);
-        }
-      } else if (span.length === j - i
-        && span.every(([, monId], k) => monId === order[i + k].resName || residueCode(monId) === order[i + k].code)) {
-        for (let k = 0; k < j - i; k++) {
-          order[i + k].labelSeq = span[k][0];
-          used.add(span[k][0]);
+      const matched = uniqueSubseq(gap, span, true) ?? uniqueSubseq(gap, span, false);
+      if (matched !== null) {
+        for (let k = 0; k < gap.length; k++) {
+          gap[k].labelSeq = matched[k];
+          used.add(matched[k]);
         }
       }
       i = j;
