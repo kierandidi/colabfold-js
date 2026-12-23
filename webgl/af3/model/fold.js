@@ -53,7 +53,8 @@ import { targetFeatures } from "../../../cpu/af3/diffusion/atom-encoder.js";
 // could not see the chain-pTM fix (reported by Yeqing Lin) even after the page's
 // own WebGL2 fold had it. `af3TmScores` is the definition; the terms either side
 // of it are the ones foldBatchWebGl2 and webgpu/af3/fold.js build.
-import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask }
+import { familyTmScores } from "../../../shared/af3/family-tm.js";
+import { chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask }
   from "../../../shared/heads/tm-score.js";
 // 🔴 THE SAME DRAWS THE WebGPU FOLD USES, so the two backends' coordinates can
 // be compared at all: "a reproducible normal deviate, so a seed names a
@@ -1109,7 +1110,7 @@ export function* foldAf3Steps(execution, call) {
     const frame = tokenFrameMask({ tokens, dense, isLigand: batch.isLigand,
       asymId: batch.asymId, residueIndex: batch.residueIndex,
       refPos: batch.refPos, refMask: batch.refMask });
-    scores = { ...af3TmScores({ tmAdjusted, tmInterface, tokens,
+    scores = { ...familyTmScores(weights.dialect, batch.asymId, { tmAdjusted, tmInterface, tokens,
       asymId: scoreAsym, seqMask, frame }), tmAdjusted, tmInterface, frame };
     call.onStage?.("confidence", {});
   }

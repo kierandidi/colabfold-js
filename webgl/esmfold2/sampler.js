@@ -52,7 +52,7 @@ import { denoiseStep } from "./diffusion.js";
  */
 export const SAMPLER_DEFAULTS = Object.freeze({
   sigmaData: 16, gamma0: 0.605, gammaMin: 1.107, noiseScale: 0.901,
-  stepScale: 1.638, sMax: 160, sMin: 4e-4, p: 8, steps: 15, maxSigma: 256,
+  stepScale: 1.638, sMax: 160, sMin: 4e-4, p: 8, steps: 200, maxSigma: 256,
 });
 
 /**

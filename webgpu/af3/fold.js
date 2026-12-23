@@ -55,7 +55,8 @@ import {
 import { memoryBudgetBytes, noteAllocation, noteDestroy, residencyAllowed }
   from "../runtime/device-memory.js";
 import { deviceTuning, halfPrecisionAvailable } from "../runtime/device-profile.js";
-import { af3TmScores, chainTmInfo, tokenFrameMask }
+import { familyTmScores } from "../../shared/af3/family-tm.js";
+import { chainTmInfo, tokenFrameMask }
   from "../../shared/heads/tm-score.js";
 import { sampleOnGpu } from "./diffusion/diffusion-sampler.js";
 import { Af3DiffusionHeadGpu } from "./diffusion/diffusion-head.js";
@@ -1594,7 +1595,7 @@ async function foldHolding(device, batch, weights, options, held) {
       if (scores.tmInterface === undefined) {
         throw new Error("the confidence head returned no interface TM term");
       }
-      ({ ptm, iptm, chainPairIptm, chainPtm, chainIptm } = af3TmScores({
+      ({ ptm, iptm, chainPairIptm, chainPtm, chainIptm } = familyTmScores(weights.trunk.dialect, batch.asymId, {
         tmAdjusted: scores.tmAdjusted, tmInterface: scores.tmInterface,
         tokens, asymId, seqMask, frame,
       }));

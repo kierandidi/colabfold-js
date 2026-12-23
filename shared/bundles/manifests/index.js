@@ -476,7 +476,7 @@ export const ALL_ATOM_FAMILIES = ["af3", "openbind0", "opendde", "boltz2",
  * needs a TM term, which AlphaFold 3's head emits and OpenDDE's does not, and
  * deriving one from the PAE would be a different quantity wearing pTM's name.
  */
-export const MODELS_WITHOUT_CONFIDENCE = ["ef2-fast-600m", "ef2-fast-300m", "bioemu2"];
+export const MODELS_WITHOUT_CONFIDENCE = ["bioemu2"];
 
 /** The families that run BioEmu2's own graph (webgpu/bioemu2), neither AF2's nor AF3's. */
 export const BIOEMU2_FAMILIES = ["bioemu2"];

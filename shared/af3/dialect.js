@@ -2012,6 +2012,7 @@ export function featuriserDialect(dialect) {
     dropTerminalAtoms: dialect.dropTerminalAtoms,
     dedupeSelfMsa: dialect.dedupeSelfMsa,
     ccdRestype: dialect.ccdRestype,
+    autoAmideCap: dialect === PROTENIX2 || dialect === MOL1,
     // (stock AlphaFold 3's query-only alignment: a heteromer pairs and drops the unpaired copy - batch.js; Protenix and
     // Mol-1 the same, cleanup_unpaired_features - colabfold-cpp #52)
     af3QueryOnlyPairing: dialect === ALPHAFOLD3 || dialect === PROTENIX2 || dialect === MOL1,

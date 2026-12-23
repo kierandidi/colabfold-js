@@ -1334,7 +1334,8 @@ export function featuriseProtein(sequence, options = {}) {
     if (isLigandEnd(end)) return true;
     let global = end.residue - 1;
     for (let before = 0; before < end.asym; before += 1) global += chainLengths[before];
-    const kind = residues[global]?.modification?.type ?? "";
+    const mod = residues[global]?.modification;
+    const kind = mod?.type || (mod?.code === "NH2" ? "NON-POLYMER" : "");
     return kind !== "" && !kind.includes("PEPTIDE") && !kind.includes("DNA") && !kind.includes("RNA");
   };
   const declaredBonds = [];
@@ -1417,7 +1418,7 @@ export function featuriseProtein(sequence, options = {}) {
     for (const span of modifiedSpans) {
       const chain = chainOfResidue[span.residue], at = withinChain[span.residue], last = chains[chain].length - 1;
       const first = span.code === "ACE" && at === 0 ? span.residue
-        : (span.code === "NME" || span.code === "NH2") && at === last ? span.residue - 1 : -1;
+        : (span.code === "NME" || (span.code === "NH2" && options.autoAmideCap)) && at === last ? span.residue - 1 : -1;
       if (first < 0 || last < 1 || chainKinds[chain] !== "protein") continue;
       const tokenOf = (residue, atom) => {
         const token = residueOfToken.indexOf(residue);

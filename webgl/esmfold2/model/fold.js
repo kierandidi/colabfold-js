@@ -323,7 +323,7 @@ export function foldEsmfold2(execution, call) {
     },
     release: releaseEmbedded,
     atomMask: features.mask, atoms,
-    steps: call.steps ?? 15, seed: call.seed ?? 42,
+    steps: call.steps, seed: call.seed ?? 42,
     ...(call.sampler ?? {}),
     onStep: (frame) => {
       releaseEmbedded();

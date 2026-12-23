@@ -23,7 +23,8 @@ import { foldAf3Async, releaseAf3Weights, uploadAf3WeightsSteps } from "./fold.j
 import { drainAsync, laggedPause } from "../../runtime/steps.js";
 import { gatherRows, msaDrawRows, msaNativeRows, nativeMsaCutoff, msaChainIndex, msaChainOccupancy, msaSlotSources, gatherSlotRows, gatherPairedRows }
   from "../../../shared/af3/msa-draw.js";
-import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask }
+import { familyTmScores } from "../../../shared/af3/family-tm.js";
+import { chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask }
   from "../../../shared/heads/tm-score.js";
 import { errorBinCentres, MAX_ERROR_BIN, NUM_BINS } from "../confidence/confidence.js";
 import { backboneGeometry } from "../../../webgpu/af3/fold.js";
@@ -310,7 +311,7 @@ export async function foldBatchWebGl2(batch, weights, options) {
     // ...reduced by the one function webgpu/af3/fold.js reduces through, so the
     // two backends cannot drift apart on what the five numbers MEAN - only on
     // the arithmetic that produced the terms.
-    ({ ptm, iptm, chainPairIptm, chainPtm, chainIptm } = af3TmScores({
+    ({ ptm, iptm, chainPairIptm, chainPtm, chainIptm } = familyTmScores(weights.trunk.dialect, batch.asymId, {
       tmAdjusted, tmInterface, tokens, asymId, seqMask, frame,
     }));
     tokenFrame = frame;

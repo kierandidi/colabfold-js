@@ -296,7 +296,8 @@ export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds
   // null rather than as zero, which would read as an interface the model was
   // sure about and sure was bad.
   const pairs = confidence.chainPairIptm;
-  if (pairs !== undefined && Object.keys(pairs).length > 0) {
+  const af3Monomer = confidence.af3Summary === true && chains.length === 1 && confidence.chainPtm !== undefined;
+  if (af3Monomer || (pairs !== undefined && Object.keys(pairs).length > 0)) {
     summary.chain_pair_iptm = chains.map((_, a) => chains.map((__, b) => {
       // 🔴 THE DIAGONAL IS THE CHAIN AGAINST ITSELF, WHICH IS ITS OWN pTM, AND
       // THE SERVER WRITES IT. tools/fixtures/fold_2026_09_01_10_17.zip carries
@@ -339,7 +340,8 @@ export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds
   const chainPtm = perChain(confidence.chainPtm);
   const chainIptm = perChain(confidence.chainIptm);
   if (chainPtm !== undefined) summary.chain_ptm = chainPtm;
-  if (chainIptm !== undefined && chains.length > 1) summary.chain_iptm = chainIptm;
+  if (af3Monomer) summary.chain_iptm = [null];
+  else if (chainIptm !== undefined && chains.length > 1) summary.chain_iptm = chainIptm;
 
   // 🔴 THE CLOSEST THE TWO CHAINS COME, IN THE MODEL'S OWN UNCERTAINTY. The
   // server writes it and it is a minimum over the PAE, so it needs nothing the
@@ -379,6 +381,7 @@ export function summaryConfidencesJson({ confidence, chainLengths, tokenChainIds
   } else if (summary.ptm !== undefined) {
     summary.ranking_score = summary.ptm;
   }
+  if (af3Monomer) summary.iptm = null;
   // AF3's own definition: the fraction of residues the model is not confident
   // are ordered at all.
   if (confidence.plddt !== undefined && confidence.plddt.length > 0) {

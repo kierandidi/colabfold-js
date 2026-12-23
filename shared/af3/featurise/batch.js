@@ -188,6 +188,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     // reference's 74 - the featuriser had the branch and never saw the flag.
     ...(options.modifiedAsOneToken === undefined
       ? {} : { modifiedAsOneToken: options.modifiedAsOneToken }),
+    autoAmideCap: options.autoAmideCap,
     ...(options.ccdRestype === undefined ? {} : { ccdRestype: options.ccdRestype }),
     // 🔴 DROP_ATOMS: four families carry no terminal OXT and no 5' OP3. The
     // featuriser's switch is `terminalAtoms`, which ESMFold2 already used; this

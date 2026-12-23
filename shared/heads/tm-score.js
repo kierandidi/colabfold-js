@@ -494,14 +494,15 @@ export function chainPairTmScores(term, tokens, asymId, seqMask, frame = undefin
  *   would read as a confident failure; a chain whose score is not finite is
  *   ABSENT from its map rather than null (an ion anchors nothing).
  */
-export function af3TmScores({ tmAdjusted, tmInterface, tokens, asymId, seqMask, frame }) {
+export function af3TmScores({ tmAdjusted, tmInterface, tokens, asymId, seqMask, frame,
+                              globalAsymId = asymId, globalFrame = frame }) {
   const selected = (i, j) => seqMask[i] > 0 && seqMask[j] > 0
-    && (frame === undefined || frame[i] === 1);
+    && (globalFrame === undefined || globalFrame[i] === 1);
   const perChain = perChainTmScores(tmInterface, tokens, asymId, seqMask, frame);
   return {
     ptm: reduceTmScore(tmAdjusted, tokens, selected),
     iptm: reduceTmScore(tmAdjusted, tokens,
-      (i, j) => selected(i, j) && asymId[i] !== asymId[j]),
+      (i, j) => selected(i, j) && globalAsymId[i] !== globalAsymId[j]),
     // ...and one score per INTERFACE, because the pooled ipTM averages them: an
     // assembly holding a native dimer and a designed binder reports the easy
     // interface's confidence for the hard one. See chainPairTmScores.

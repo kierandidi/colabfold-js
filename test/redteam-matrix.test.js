@@ -56,6 +56,20 @@ const bbRows = (id0, grp, comp, ent, seq, x0) => [
   `${grp} ${id0 + 2} C . ${comp} A ${ent} ${seq} ? ${x0 + 2.5} 1 0 1 ${seq} ${comp} A C`,
 ];
 
+for (const [model, autoBond] of [["protenix2", 1], ["mol1", 1], ["opendde", 0]]) {
+  it(`${model} batch preserves automatic and explicit amide-cap policy`, () => {
+    for (const explicit of [false, true]) {
+      const { batch } = af3BatchFromA3m("ACX", null, {
+        ...featuriserDialect(DIALECTS[model]), modifications: [{ ...NH2_CAP, chain: 0, position: 3 }],
+        bonds: explicit ? [{ from: { asym: 0, residue: 2, atom: "C" }, to: { asym: 0, residue: 3, atom: "N" } }] : [],
+      });
+      for (const cell of [batch.tokens + 2, 2 * batch.tokens + 1]) {
+        assert.equal(batch.bondMatrix?.[cell] ?? 0, explicit ? 1 : autoBond);
+      }
+    }
+  });
+}
+
 describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
   it("sweeps all 9 DIALECTS with protein+RNA+SMILES+CCD+bond+modification+MSA+constraints", () => {
     assert.equal(DIALECT_NAMES.length, 9);
@@ -269,13 +283,16 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
     const nTok = ob0Adj.modifiedSpans[1].from + ob0Adj.modifiedSpans[1].atoms.findIndex((x) => x.name === "N");
     assert.equal(ob0Adj.bondMatrix[cTok * ob0Adj.tokens + nTok], 1);
     assert.equal(ob0Adj.bondMatrix[nTok * ob0Adj.tokens + cTok], 1);
-    // Protenix/Mol1/OpenDDE refuse explicit non-backbone adjacent polymer bond AND auto-bond C-terminal NH2 cap
+    // Protenix/Mol1/OpenDDE refuse explicit non-backbone adjacent polymer bond and have family-specific terminal NH2 connectivity
     for (const d of ["protenix2", "mol1", "opendde"]) {
       const f = featuriserDialect(DIALECTS[d]);
       assert.throws(() => featuriseProtein("ACDE", { ...f,
         bonds: [{ from: { asym: 0, residue: 1, atom: "CA" }, to: { asym: 0, residue: 2, atom: "CB" } }] }), /adjacent polymer/);
       const nh2 = featuriseProtein("ACX", { ...f, modifications: [{ chain: 0, position: 3, ...NH2_CAP }] });
-      assert.equal(nh2.bondMatrix[1 * nh2.tokens + 2], 1);
+      assert.equal(nh2.bondMatrix?.[nh2.tokens + 2] ?? 0, d === "opendde" ? 0 : 1);
+      const explicit = featuriseProtein("ACX", { ...f, modifications: [{ chain: 0, position: 3, ...NH2_CAP, type: "NON-POLYMER" }],
+        bonds: [{ from: { asym: 0, residue: 2, atom: "C" }, to: { asym: 0, residue: 3, atom: "N" } }] });
+      assert.equal(explicit.bondMatrix[explicit.tokens + 2], 1);
     }
     // Boltz-2 / IntelliFold-2 paired MSA with 4096+4095 all-gap rows preserves terminal hit & exact row counts
     const gapRows = (n) => Array.from({ length: n }, (_, i) => `>g${i}\n----`).join("\n");

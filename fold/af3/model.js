@@ -20,7 +20,7 @@ import { ccdUrl, parseCcdComponent, ligandChain } from "../../shared/af3/featuri
 import { smilesComponent, rdkitAromatic } from "../../shared/chem/component.js";
 import { CROSSLINKER_COMPONENTS } from "../../shared/chem/crosslinkers.js";
 import { af3BatchFromA3m } from "../../shared/af3/featurise/batch.js";
-import { featuriserDialect, templatePolicyFor } from "../../shared/af3/dialect.js";
+import { ALPHAFOLD3, featuriserDialect, templatePolicyFor } from "../../shared/af3/dialect.js";
 import { foldBatch, toPdb, atomName, warmTrunkPipelines }
   from "../../webgpu/af3/fold.js";
 import { foldBatchWebGl2, preloadWebGl2Weights, releaseWebGl2Weights } from "../../webgl/af3/model/fold-batch.js";
@@ -922,6 +922,7 @@ export async function foldAf3(options) {
     // `confidence`, the structure is coloured by chain, and the status line
     // says so.
     confidence: result.scores === undefined ? undefined : {
+      af3Summary: options.weights.trunk.dialect === ALPHAFOLD3,
       plddt,
       meanPlddt: result.meanPlddt,
       ptm: result.ptm,

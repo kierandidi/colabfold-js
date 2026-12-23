@@ -126,7 +126,7 @@ export const SAMPLER_PRESETS = {
 /** ESMFold2's own sampler constants, from the checkpoint's config. */
 export const SAMPLER_DEFAULTS = {
   sigmaData: 16, gamma0: 0.605, gammaMin: 1.107, noiseScale: 0.901,
-  stepScale: 1.638, sMax: 160, sMin: 4e-4, p: 8, steps: 15, maxSigma: 256,
+  stepScale: 1.638, sMax: 160, sMin: 4e-4, p: 8, steps: 200, maxSigma: 256,
 };
 
 
@@ -276,7 +276,7 @@ export async function foldEsmfold2(device, options) {
   // function of six constants - and the bar cannot be laid out until it knows
   // how many denoiser calls are coming.
   const settings = { ...SAMPLER_DEFAULTS,
-                     ...(SAMPLER_PRESETS[options.sampler ?? "diffusion-15"] ?? {}),
+                     ...(SAMPLER_PRESETS[options.sampler] ?? {}),
                      ...(options.samplerOverrides ?? {}) };
   // (schedule, update and churn: cpu/esmfold2/sampler.js's options; biohub's own sampler without them)
   const schedule = noiseSchedule({ steps: settings.steps, sMax: settings.sMax,

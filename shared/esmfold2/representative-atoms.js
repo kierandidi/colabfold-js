@@ -48,11 +48,13 @@ export function representativeAtoms(features, tokens) {
   const alpha = new Int32Array(tokens).fill(-1);
   const beta = new Int32Array(tokens).fill(-1);
   const base = new Int32Array(tokens).fill(-1);
+  const sugar = new Int32Array(tokens).fill(-1);
   const first = new Int32Array(tokens).fill(-1);
   for (let atom = 0; atom < features.atoms; atom += 1) {
     if (features.mask[atom] === 0) continue;
     const token = features.atomToToken[atom];
     if (first[token] < 0) first[token] = atom;
+    if (named(atom, "C1'")) sugar[token] = atom;
     if (named(atom, "CA")) alpha[token] = atom;
     if (named(atom, "CB")) beta[token] = atom;
     if (named(atom, PURINE_RESIDUES.has(features.residueType[token]) ? "C4" : "C2")) {
@@ -63,7 +65,7 @@ export function representativeAtoms(features, tokens) {
   for (let token = 0; token < tokens; token += 1) {
     const nucleic = features.molType[token] === MOL_DNA
       || features.molType[token] === MOL_RNA;
-    const pick = nucleic ? base[token]
+    const pick = nucleic ? (base[token] >= 0 ? base[token] : sugar[token])
       : (beta[token] >= 0 ? beta[token] : alpha[token]);
     out[token] = pick >= 0 ? pick : Math.max(0, first[token]);
   }
