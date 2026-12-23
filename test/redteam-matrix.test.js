@@ -6,13 +6,14 @@ import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import { componentStereoCentres, featuriseProtein } from "../shared/af3/featurise/featurise.js";
 import { parseCcdComponent } from "../shared/af3/featurise/ccd-component.js";
 import { STANDARD_COMPONENTS } from "../shared/af3/featurise/standard-components.js";
-import { applyProtenixMsa } from "../shared/af3/featurise/family-msa.js";
+import { applyProtenixMsa, boltzChainMsa } from "../shared/af3/featurise/family-msa.js";
+import { CONTACT_CLASSES } from "../shared/af3/featurise/constraints.js";
 import { smilesComponent } from "../shared/chem/component.js";
 import { steerTokens } from "../fold/af3/model.js";
 import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmTermsFromLogits, tokenFrameMask } from "../shared/heads/tm-score.js";
 import { boltzTemplateMap, buildTemplate, gemmiMatchString, pdbSeqres, residuesFromCif } from "../fold/input/template-source.js";
-import { parseCIFPolySeq } from "../shared/input/mmcif-atoms.js";
-import { blankChainColumns } from "../shared/input/a3m.js";
+import { parseCIFAtoms, parseCIFPolySeq } from "../shared/input/mmcif-atoms.js";
+import { blankChainColumns, parseA3m } from "../shared/input/a3m.js";
 import { planA3mRecycles } from "../shared/input/a3m-features.js";
 import { jobFromJson } from "../fold/input/job-json.js";
 import { featuriseForEsmfold2 } from "../shared/esmfold2/featurise.js";
@@ -73,15 +74,51 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       assert.ok(batch.tokens > 8 && batch.aatype.length === batch.tokens, `${name} token shape`);
       assert.equal(batch.refPos.length, batch.tokens * 24 * 3, `${name} DENSE=24 layout`);
       assert.ok(batch.refPos.every(Number.isFinite), `${name} finite refPos`);
-      // Constraints: Boltz-2 / Chai-1 keep first-token [0] contact indexing, others refuse unsupported families
+      // Constraints: Boltz-2 / Chai-1 keep exact contact indexing & thresholds, others refuse unsupported families
       const pocket = [{ kind: "contact", token1: { asym: 0, residue: 1 }, token2: { asym: 1, residue: 1 }, maxDistance: 6 }];
-      if (dialect.constraintFamily) {
+      if (dialect.constraintFamily === "boltz2") {
         const c = af3BatchFromA3m("ACDE:FGHI", null, { ...featuriserDialect(dialect), constraints: pocket, modelName: name });
-        assert.ok(c.batch.tokens === 8, `${name} constraints`);
+        const n = c.batch.tokens;
+        assert.equal(n, 8);
+        assert.equal(c.batch.contactConditioning[0 * n + 4], CONTACT_CLASSES.CONTACT);
+        assert.equal(c.batch.contactConditioning[4 * n + 0], CONTACT_CLASSES.CONTACT);
+        assert.equal(c.batch.contactConditioning[1 * n + 4], CONTACT_CLASSES.UNSELECTED);
+        assert.equal(c.batch.contactThreshold[0 * n + 4], 6);
+        assert.equal(c.batch.contactThreshold[4 * n + 0], 6);
+        assert.equal(c.batch.contactThreshold[1 * n + 4], 0);
+      } else if (dialect.constraintFamily === "chai1") {
+        const c = af3BatchFromA3m("ACDE:FGHI", null, { ...featuriserDialect(dialect), constraints: pocket, modelName: name });
+        const n = c.batch.tokens;
+        assert.equal(n, 8);
+        assert.equal(c.batch.tokenDistanceRestraint[0 * n + 4], 6);
+        assert.equal(c.batch.tokenDistanceRestraint[4 * n + 0], -1);
       } else {
         assert.throws(() => af3BatchFromA3m("ACDE:FGHI", null, { ...featuriserDialect(dialect), constraints: pocket, modelName: name }));
       }
     }
+    // Boltz-2 contact conditioning indexes the FIRST token ([0]) of a multi-token atomized residue
+    const multiContact = af3BatchFromA3m("ACDE:FGHI", null, {
+      ...featuriserDialect(DIALECTS.boltz2),
+      modifiedAsOneToken: false,
+      modifications: [{ chain: 0, position: 2, ...ALA, code: "SEP" }],
+      constraints: [{ kind: "contact", token1: { asym: 0, residue: 2 }, token2: { asym: 1, residue: 1 }, maxDistance: 7.5 }],
+      modelName: "boltz2",
+    }).batch;
+    const modSpan = multiContact.modifiedSpans[0];
+    assert.ok(modSpan.count > 1, "atomized residue must span multiple tokens");
+    const firstModTok = modSpan.from;
+    const chain1Res1Tok = 4 + (modSpan.count - 1);
+    const nTok = multiContact.tokens;
+    assert.equal(multiContact.contactConditioning[firstModTok * nTok + chain1Res1Tok], CONTACT_CLASSES.CONTACT);
+    assert.equal(multiContact.contactConditioning[chain1Res1Tok * nTok + firstModTok], CONTACT_CLASSES.CONTACT);
+    assert.equal(multiContact.contactThreshold[firstModTok * nTok + chain1Res1Tok], 7.5);
+    assert.equal(multiContact.contactThreshold[chain1Res1Tok * nTok + firstModTok], 7.5);
+    for (let k = 1; k < modSpan.count; k += 1) {
+      assert.equal(multiContact.contactConditioning[(firstModTok + k) * nTok + chain1Res1Tok], CONTACT_CLASSES.UNSELECTED);
+      assert.equal(multiContact.contactThreshold[(firstModTok + k) * nTok + chain1Res1Tok], 0);
+    }
+    const markedContacts = Array.from(multiContact.contactConditioning).filter((cls) => cls === CONTACT_CLASSES.CONTACT).length;
+    assert.equal(markedContacts, 2);
     // DENSE = 24 refusal stays intact for >24-atom single-token modifications (Boltz-2 modifiedAsOneToken)
     const bigMod = { code: "BIG", parent: null, glycan: false, oneLetter: null,
       atoms: Array.from({ length: 25 }, (_, i) => ({ name: `C${i}`, element: 6, charge: 0, leaving: false, stereo: false, x: i, y: 0, z: 0 })),
@@ -103,6 +140,35 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       bonds: [{ from: { asym: 1, residue: 1, atom: "C" }, to: { asym: 2, residue: 1, atom: "N" } },
               { from: { asym: 3, residue: 1, atom: "CB" }, to: { asym: 4, residue: 1, atom: "O" } }] });
     assert.notEqual(topo.entityId[s1], topo.entityId[s3]);
+    // Exact labelled-graph isomorphism: triangular prism vs K_{3,3} with identical components & atom-labelled edge sets
+    const isoEdge = (u, au, v, av) => ({ from: { asym: 1 + u, residue: 1, atom: au }, to: { asym: 1 + v, residue: 1, atom: av } });
+    const prism1 = [
+      isoEdge(0, "C", 1, "N"), isoEdge(1, "C", 2, "N"), isoEdge(2, "C", 0, "N"),
+      isoEdge(3, "C", 4, "N"), isoEdge(4, "C", 5, "N"), isoEdge(5, "C", 3, "N"),
+      isoEdge(0, "CB", 3, "CB"), isoEdge(1, "CB", 4, "CB"), isoEdge(2, "CB", 5, "CB"),
+    ];
+    const k33 = [
+      isoEdge(6, "C", 7, "N"), isoEdge(7, "C", 8, "N"), isoEdge(8, "C", 9, "N"),
+      isoEdge(9, "C", 10, "N"), isoEdge(10, "C", 11, "N"), isoEdge(11, "C", 6, "N"),
+      isoEdge(6, "CB", 9, "CB"), isoEdge(7, "CB", 10, "CB"), isoEdge(8, "CB", 11, "CB"),
+    ];
+    // Permuted copy of triangular prism with reversed bond directionality must share entityId with prism1
+    const prism2 = [
+      isoEdge(13, "N", 12, "C"), isoEdge(14, "N", 13, "C"), isoEdge(12, "N", 14, "C"),
+      isoEdge(16, "N", 15, "C"), isoEdge(17, "N", 16, "C"), isoEdge(15, "N", 17, "C"),
+      isoEdge(15, "CB", 12, "CB"), isoEdge(16, "CB", 13, "CB"), isoEdge(17, "CB", 14, "CB"),
+    ];
+    const iso = featuriseProtein("AC", {
+      ...rf3,
+      ligands: Array.from({ length: 18 }, () => mkLig("LX1")),
+      bonds: [...prism1, ...k33, ...prism2],
+    });
+    const tPrism1 = 2;
+    const tK33 = 2 + 6 * ALA.atoms.length;
+    const tPrism2 = 2 + 12 * ALA.atoms.length;
+    assert.notEqual(iso.entityId[tPrism1], iso.entityId[tK33], "triangular prism and K_{3,3} must have distinct entityIds");
+    assert.equal(iso.entityId[tPrism1], iso.entityId[tPrism2], "isomorphic permuted prism must share entityId");
+    assert.notEqual(iso.symId[tPrism1], iso.symId[tPrism2]);
     // steerTokens and TM scores read outputAsymId when ligands merged into one asymId
     const steered = steerTokens(rev, { binder: 2, contacts: [{ asym: 0, residue: 1 }] });
     assert.equal(steered.binder.length, l2.atoms.length);
@@ -136,6 +202,19 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       bonds: [{ from: { asym: 0, residue: 2, atom: "SG" }, to: { asym: 1, residue: 1, atom: "CA" } }] });
     assert.equal(toMetal.tokens, 3 + multi.atoms.length);
     assert.ok(toCarbon.tokens > toMetal.tokens);
+    // OpenBind-0 adjacent atomized mods with explicit C1-N2 bond must keep both directed backbone entries (1, 1)
+    const ob0Adj = featuriseProtein("ACD", {
+      ...ob0,
+      modifications: [
+        { chain: 0, position: 1, ...ALA, code: "MD1" },
+        { chain: 0, position: 2, ...ALA, code: "MD2" },
+      ],
+      bonds: [{ from: { asym: 0, residue: 1, atom: "C" }, to: { asym: 0, residue: 2, atom: "N" } }],
+    });
+    const cTok = ob0Adj.modifiedSpans[0].from + ob0Adj.modifiedSpans[0].atoms.findIndex((x) => x.name === "C");
+    const nTok = ob0Adj.modifiedSpans[1].from + ob0Adj.modifiedSpans[1].atoms.findIndex((x) => x.name === "N");
+    assert.equal(ob0Adj.bondMatrix[cTok * ob0Adj.tokens + nTok], 1);
+    assert.equal(ob0Adj.bondMatrix[nTok * ob0Adj.tokens + cTok], 1);
     // Protenix/Mol1/OpenDDE refuse explicit non-backbone adjacent polymer bond AND auto-bond C-terminal NH2 cap
     for (const d of ["protenix2", "mol1", "opendde"]) {
       const f = featuriserDialect(DIALECTS[d]);
@@ -144,6 +223,38 @@ describe("Round-4 redteam matrix across all 9 AF3 dialects", () => {
       const nh2 = featuriseProtein("ACX", { ...f, modifications: [{ chain: 0, position: 3, ...NH2_CAP }] });
       assert.equal(nh2.bondMatrix[1 * nh2.tokens + 2], 1);
     }
+    // Boltz-2 / IntelliFold-2 paired MSA with 4096+4095 all-gap rows preserves terminal hit & exact row counts
+    const gapRows = (n) => Array.from({ length: n }, (_, i) => `>g${i}\n----`).join("\n");
+    const pairedA = [">q\nACDE", gapRows(4096), ">mid\nACDF", gapRows(4095), ">term\nACDG"].join("\n") + "\n";
+    const pairedB = [">q\nFGHI", gapRows(4096), ">mid\n----", gapRows(4095), ">term\nFGHK"].join("\n") + "\n";
+    const mBoltzA = boltzChainMsa(pairedA, ">q\nACDE\n", 8192);
+    const mBoltzB = boltzChainMsa(pairedB, ">q\nFGHI\n", 8192);
+    assert.deepEqual(mBoltzA.map((r) => r.key), [0, 4097, 8193]);
+    assert.deepEqual(mBoltzB.map((r) => r.key), [0, 8193]);
+    for (const model of ["boltz2", "intellifold2"]) {
+      const aligned = {
+        perChain: {
+          paired: [pairedA, pairedB],
+          unpaired: [">q\nACDE\n", ">q\nFGHI\n"],
+        },
+      };
+      const { batch } = af3BatchFromA3m("ACDE:FGHI", aligned, { ...featuriserDialect(DIALECTS[model]), modelName: model });
+      assert.equal(batch.sequences, 5, `${model} keeps all 5 rows (query, paired q, paired terminal hit, 2 unpaired)`);
+      // Row 2 is the species-paired terminal hit at original paired index 8193: ACDG (G=7) | FGHK (K=11)
+      assert.equal(batch.msa[2 * batch.tokens + 3], 7, `${model} preserves terminal hit on chain A`);
+      assert.equal(batch.msa[2 * batch.tokens + 7], 11, `${model} preserves terminal hit on chain B`);
+      if (model === "boltz2") {
+        assert.deepEqual(Array.from(batch.msaPaired.subarray(2 * batch.tokens, 3 * batch.tokens)), [1, 1, 1, 1, 1, 1, 1, 1]);
+      }
+    }
+    // IntelliFold-2 honors maxSeqs=16384 (>8192 non-gap paired rows) while Boltz-2 caps at 8192
+    const aa = "ACDEFGHIKLMNPQRSTVWY";
+    const densePaired = Array.from({ length: 8200 }, (_, i) => {
+      const s = aa[Math.floor(i / 8000) % 20] + aa[Math.floor(i / 400) % 20] + aa[Math.floor(i / 20) % 20] + aa[i % 20];
+      return `>p${i}\n${s}`;
+    }).join("\n") + "\n";
+    assert.equal(boltzChainMsa(densePaired, "", 8192).length, 8192);
+    assert.equal(boltzChainMsa(densePaired, "", 16384).length, 8200);
     // Protenix RNA-only MSA applies without protein MSA (length > 4)
     const rnaBatch = featuriseProtein("ACGUA", { ...featuriserDialect(DIALECTS.protenix2), chainKinds: ["rna"] });
     const applied = applyProtenixMsa(rnaBatch, [{ kind: "rna", sequence: "ACGUA", unpaired: ">q\nACGUA\n>h1\nACGAA\n", paired: null }]);
@@ -178,6 +289,46 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
     const unresCif = mkCif([[1, 1, "TRP"], [1, 2, "TRP"], [1, 3, "TRP"], [1, 4, "ALA"]], bbRows(1, "ATOM", "ALA", 1, 4, 0));
     assert.equal(boltzTemplateMap(residuesFromCif(unresCif, "A", templatePolicyFor(DIALECTS.boltz2)), "WWW"), null);
     assert.equal(buildTemplate({ text: unresCif, chain: "A", query: "WWW", tokens: 3, policy: templatePolicyFor(DIALECTS.boltz2) }), null);
+    // Wrapped multiline, quoted, semicolon-delimited, blank-line, and comment-interspersed mmCIF _atom_site keeps all 6 atoms
+    const wrappedCif = [
+      "data_wrapped",
+      "loop_",
+      "_atom_site.group_PDB",
+      "_atom_site.id",
+      "_atom_site.label_atom_id",
+      "_atom_site.label_comp_id",
+      "_atom_site.label_asym_id",
+      "_atom_site.label_entity_id",
+      "_atom_site.label_seq_id",
+      "_atom_site.Cartn_x",
+      "_atom_site.Cartn_y",
+      "_atom_site.Cartn_z",
+      "_atom_site.auth_asym_id",
+      "_atom_site.auth_seq_id",
+      "ATOM 1 N ALA A 1 1 0.0 0.0 0.0 A 1",
+      "# comment inside _atom_site loop",
+      "ATOM 2 CA ALA A 1 1 1.0 0.0 0.0 A 1",
+      "",
+      "ATOM 3 C ALA A",
+      "1 1 2.0 0.0 0.0 A 1",
+      "ATOM 4",
+      "'O5''",
+      "GLY A 1 2 3.0 0.0 0.0 A 2",
+      "ATOM 5",
+      ";",
+      "CA",
+      ";",
+      "GLY A 1 2 4.0 0.0 0.0 A 2",
+      "ATOM 6 \"OXT\" GLY A 1 2",
+      "# mid-record comment",
+      "5.0 0.0 0.0 A 2",
+      "_cell.length_a 10.0",
+    ].join("\n");
+    const parsed6 = parseCIFAtoms(wrappedCif);
+    assert.equal(parsed6.length, 6);
+    assert.deepEqual(parsed6.map((a) => a.name), ["N", "CA", "C", "O5'", "CA", "OXT"]);
+    assert.deepEqual(parsed6.map((a) => a.x), [0, 1, 2, 3, 4, 5]);
+    assert.deepEqual(parsed6.map((a) => a.resSeq), [1, 1, 1, 2, 2, 2]);
   });
 
   it("hardens AF2 blankChainColumns and makeA3mFeatures option validation", () => {
@@ -188,6 +339,11 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
     assert.equal(out[3], "CCCC");
     assert.equal(out[5], "AAaAA");
     assert.equal(out[6], "----");
+    // Leading-space headers and comments match parseA3m trimming and column accounting
+    const spaced = ">q\nAAAA\n>hit1\nCCCC\n >H2\nDDDD\n  #comment\n";
+    const spacedOut = blankChainColumns(spaced, ["AA", "AA"], [false, true]);
+    assert.equal(spacedOut, ">q\nAAAA\n>hit1\nCC--\n >H2\nDD--\n  #comment\n");
+    assert.deepEqual(parseA3m(spacedOut).sequences, ["AAAA", "CC--", "DD--"]);
     const a3m = ">q\nACDE\n>h1\nACDF\n";
     const tables = { atom37ToAtom14: new Int32Array(21 * 37), atom37Mask: new Float32Array(21 * 37) };
     for (const bad of [{ recycles: -1 }, { recycles: 1.5 }, { maxMsaSequences: 0 }, { maxExtraSequences: -1 }, { maskFraction: -0.1 }, { maskFraction: 1.1 }, { maskFraction: NaN }]) {
@@ -206,11 +362,13 @@ describe("Templates, AF2, ESMFold2, and BioEmu-2 hardening", () => {
       modifications: [{ chain: 0, position: 2, ...noNC }] });
     assert.equal(fellBack.bondMatrix[0 * 3 + 1], 1);
     assert.equal(fellBack.bondMatrix[1 * 3 + 2], 1);
-    const explicit = featuriseProtein("AXA", { atomizedBackboneBonds: "protein", terminalAtoms: false,
+    const explicit = featuriseProtein("AXA", { atomizedBackboneBonds: "protein", declaredPolymerBonds: "all", terminalAtoms: false,
       modifications: [{ chain: 0, position: 2, ...ALA, code: "MOD" }],
       bonds: [{ from: { asym: 0, residue: 1, atom: "CA" }, to: { asym: 0, residue: 2, atom: "CB" } }] });
     const nSlot = ALA.atoms.findIndex((a) => a.name === "N");
+    const cbSlot = ALA.atoms.findIndex((a) => a.name === "CB");
     assert.equal(explicit.bondMatrix[0 * explicit.tokens + (1 + nSlot)], 0);
+    assert.equal(explicit.bondMatrix[0 * explicit.tokens + (1 + cbSlot)], 1);
     assert.ok(featuriseForEsmfold2("AXA").tokens === 3);
     for (const steps of [0, -1, 1.5, NaN]) {
       assert.throws(() => noiseSchedule({ steps, sMax: 160, sMin: 0.0004, p: 7, sigmaData: 16, maxSigma: 160 }), RangeError);

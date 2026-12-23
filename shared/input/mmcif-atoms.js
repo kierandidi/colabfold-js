@@ -30,36 +30,104 @@
  * @property {string} element
  */
 
+function isCifSpace(ch) {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function isCifLoopBoundary(value) {
+  if (value.startsWith("_")) return true;
+  const lower = value.toLowerCase();
+  return lower === "loop_" || lower === "stop_" || lower === "global_"
+    || lower.startsWith("data_") || lower.startsWith("save_");
+}
+
+function nextCifToken(text, pos) {
+  const n = text.length;
+  while (pos < n) {
+    const ch = text[pos];
+    if (isCifSpace(ch)) { pos += 1; continue; }
+    if (ch === "#") {
+      const nl = text.indexOf("\n", pos + 1);
+      pos = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    break;
+  }
+  if (pos >= n) return null;
+
+  const ch = text[pos];
+  // Semicolon-delimited multiline text field: `;` at column 0 runs to `\n;`.
+  if (ch === ";" && (pos === 0 || text[pos - 1] === "\n")) {
+    const start = pos + 1;
+    let cur = start;
+    while (cur < n) {
+      const nl = text.indexOf("\n", cur);
+      if (nl < 0) return { value: text.slice(start).replace(/\r/g, ""), quoted: true, next: n };
+      if (nl + 1 < n && text[nl + 1] === ";") {
+        const raw = text.slice(start, nl).replace(/\r/g, "");
+        return { value: raw.startsWith("\n") ? raw.slice(1) : raw, quoted: true, next: nl + 2 };
+      }
+      cur = nl + 1;
+    }
+    return { value: text.slice(start).replace(/\r/g, ""), quoted: true, next: n };
+  }
+
+  // Single- or double-quoted value: closes at matching quote followed by whitespace or EOF.
+  if (ch === "'" || ch === '"') {
+    const quote = ch;
+    const nl = text.indexOf("\n", pos + 1);
+    let cur = pos + 1;
+    while (cur < n) {
+      const q = text.indexOf(quote, cur);
+      if (q < 0 || (nl >= 0 && q > nl)) {
+        const stop = nl < 0 ? n : nl;
+        return { value: text.slice(pos + 1, stop).replace(/\r$/, ""), quoted: true, next: stop };
+      }
+      if (q + 1 === n || isCifSpace(text[q + 1])) {
+        return { value: text.slice(pos + 1, q), quoted: true, next: q + 1 };
+      }
+      cur = q + 1;
+    }
+    return { value: text.slice(pos + 1), quoted: true, next: n };
+  }
+
+  let end = pos + 1;
+  while (end < n && !isCifSpace(text[end])) end += 1;
+  return { value: text.slice(pos, end), quoted: false, next: end };
+}
+
 /** @returns {RawAtom[]} */
 export function parseCIFAtoms(text) {
-  const lines = text.split("\n");
   const atoms = [];
-  let i = 0;
-  while (i < lines.length) {
-    if (lines[i].trim() !== "loop_") {
-      i++;
-      continue;
-    }
+  let pos = 0;
+  while (true) {
+    const tok = nextCifToken(text, pos);
+    if (tok === null) break;
+    pos = tok.next;
+    if (tok.quoted || tok.value.toLowerCase() !== "loop_") continue;
+
     // Collect the column names of this loop.
-    let j = i + 1;
     const columns = [];
-    while (j < lines.length && lines[j].trim().startsWith("_")) {
-      columns.push(lines[j].trim().split(/\s+/)[0]);
-      j++;
+    while (true) {
+      const header = nextCifToken(text, pos);
+      if (header === null || header.quoted || !header.value.startsWith("_")) break;
+      columns.push(header.value);
+      pos = header.next;
     }
-    if (!columns[0]?.startsWith("_atom_site.")) {
-      i = j;
-      continue;
-    }
+    if (columns.length === 0 || !columns[0].startsWith("_atom_site.")) continue;
+
     const col = Object.fromEntries(columns.map((c, k) => [c.replace("_atom_site.", ""), k]));
     const pick = (row, key, fallback = "") => (col[key] === undefined ? fallback : row[col[key]]);
 
     let firstModel = null;
-    for (; j < lines.length; j++) {
-      const line = lines[j].trim();
-      if (line === "" || line.startsWith("#") || line.startsWith("loop_")) break;
-      const row = line.match(/'[^']*'|"[^"]*"|\S+/g)?.map((s) => s.replace(/^['"]|['"]$/g, ""));
-      if (!row || row.length < columns.length) continue;
+    const row = [];
+    while (true) {
+      const cell = nextCifToken(text, pos);
+      if (cell === null) break;
+      if (!cell.quoted && isCifLoopBoundary(cell.value)) break;
+      pos = cell.next;
+      row.push(cell.value);
+      if (row.length < columns.length) continue;
 
       const model = pick(row, "pdbx_PDB_model_num", "1");
       if (firstModel === null) firstModel = model;
@@ -85,8 +153,8 @@ export function parseCIFAtoms(text) {
         element: pick(row, "type_symbol", "").toUpperCase(),
         entity: pick(row, "label_entity_id", ""),
       });
+      row.length = 0;
     }
-    i = j;
   }
   return atoms;
 }

@@ -1338,6 +1338,12 @@ export function featuriseProtein(sequence, options = {}) {
     return kind !== "" && !kind.includes("PEPTIDE") && !kind.includes("DNA") && !kind.includes("RNA");
   };
   const declaredBonds = [];
+  const retainedAdjacent = new Set();
+  const residueOffsetOf = [];
+  {
+    let start = 0;
+    for (const c of chains) { residueOffsetOf.push(start); start += c.length; }
+  }
   // chai-1's declared-bond feature (dialect `declaredBondFeature`): every declared bond, whatever the rule above
   // keeps, [from][to] in the job's direction - its own matrix, separate from the token bonds
   const declaredBondMatrix = options.declaredBondFeature === true && (options.bonds ?? []).length > 0
@@ -1400,6 +1406,10 @@ export function featuriseProtein(sequence, options = {}) {
     // covalent inhibitor's alike - and boltz2's bond-type plane reads it
     if (added && from === to) continue;
     declaredBonds.push({ from, to, order: added ? 5 : bond.order ?? 5, bothWays: added });
+    if (!fromLigand && !toLigand && bond.from.asym === bond.to.asym
+        && Math.abs(bond.from.residue - bond.to.residue) === 1) {
+      retainedAdjacent.add(residueOffsetOf[bond.from.asym] + Math.min(bond.from.residue, bond.to.residue) - 1);
+    }
   }
   // ...and protenix and OpenDDE bond a terminal ACE or NME cap to its chain (_add_bonds_to_terminal_residues), and keep
   // that as a token bond, declared or not (colabfold-cpp d1d3a30)
@@ -1604,16 +1614,7 @@ export function featuriseProtein(sequence, options = {}) {
     // ("protein": ESMFold2's - as true, in proteins alone)
     if (hasAtomizedBackbone) {
       const both = options.atomizedBackboneBonds === "both";
-      const declaredAdjacent = new Set();
-      {
-        let start = 0;
-        const offsetOf = chains.map((c) => { const at = start; start += c.length; return at; });
-        for (const bond of options.bonds ?? []) {
-          if (bond.from.asym >= chains.length || bond.to.asym >= chains.length) continue;
-          if (bond.from.asym !== bond.to.asym || Math.abs(bond.from.residue - bond.to.residue) !== 1) continue;
-          declaredAdjacent.add(offsetOf[bond.from.asym] + Math.min(bond.from.residue, bond.to.residue) - 1);
-        }
-      }
+      const suppressAdjacent = esmProtein ? retainedAdjacent : null;
       const spans = esmProtein ? [...modifiedSpans, ...unknownSpans] : modifiedSpans;
       const spanOf = (residue) => spans.find((other) => other.residue === residue);
       for (const span of spans) {
@@ -1635,12 +1636,16 @@ export function featuriseProtein(sequence, options = {}) {
         // 12-6, where the nine internal SEP bonds appear once each.
         const link = (a, b) => {
           if (a < 0 || b < 0 || a >= tokens || b >= tokens) return;
-          bondMatrix[a * tokens + b] = 1;
-          bondMatrix[b * tokens + a] = 1;
           // A peptide bond is a single bond. rf3 has no bond-order embedding,
           // so this changes nothing for it and is right rather than blank.
-          bondOrderMatrix[a * tokens + b] = 1;
-          bondOrderMatrix[b * tokens + a] = 1;
+          if (bondMatrix[a * tokens + b] === 0) {
+            bondMatrix[a * tokens + b] = 1;
+            bondOrderMatrix[a * tokens + b] = 1;
+          }
+          if (bondMatrix[b * tokens + a] === 0) {
+            bondMatrix[b * tokens + a] = 1;
+            bondOrderMatrix[b * tokens + a] = 1;
+          }
         };
         // The neighbouring residue's token is the one adjacent to the span - while that neighbour is
         // one token. 🔴 AN ATOMISED NEIGHBOUR IS MANY: the token before this span is then the previous
@@ -1649,11 +1654,11 @@ export function featuriseProtein(sequence, options = {}) {
         // skipped, and a forward link into an atomised residue lands on its own P (or N). AF3's
         // kitchen-sink DNA, 6OG at 1 and 6MA at 2, against rf3's batch: 67-70 both ways, not 69-70.
         if (!both && nitrogen >= 0 && sameChain(span.residue - 1)
-            && !declaredAdjacent.has(span.residue - 1) && spanOf(span.residue - 1) === undefined) {
+            && !(suppressAdjacent?.has(span.residue - 1)) && spanOf(span.residue - 1) === undefined) {
           link(span.from - 1, span.from + nitrogen);
         }
         if (carbon >= 0 && sameChain(span.residue + 1)
-            && !declaredAdjacent.has(span.residue) && (!both || spanOf(span.residue + 1) !== undefined)) {
+            && !(suppressAdjacent?.has(span.residue)) && (!both || spanOf(span.residue + 1) !== undefined)) {
           const next = spanOf(span.residue + 1);
           const rawInto = next === undefined ? 0
             : next.atoms.findIndex((atom) => atom.name === (nucleic ? "P" : "N"));
@@ -1758,34 +1763,101 @@ export function featuriseProtein(sequence, options = {}) {
           order: bond.order ?? 1,
         });
       }
+      const buildUnitGraph = (members, edges) => {
+        const n = members.length;
+        const idxOf = new Map(members.map((m, i) => [m, i]));
+        const labels = members.map((m) => ligandIdentity[m]);
+        const cells = Array.from({ length: n * n }, () => []);
+        const inc = Array.from({ length: n }, () => []);
+        for (const e of edges) {
+          const i = idxOf.get(e.a), j = idxOf.get(e.c);
+          cells[i * n + j].push(`${e.ra}:${e.aa}->${e.rc}:${e.ac}:${e.order}`);
+          cells[j * n + i].push(`${e.rc}:${e.ac}->${e.ra}:${e.aa}:${e.order}`);
+          inc[i].push(`${e.ra}:${e.aa}->${labels[j]}:${e.rc}:${e.ac}:${e.order}`);
+          inc[j].push(`${e.rc}:${e.ac}->${labels[i]}:${e.ra}:${e.aa}:${e.order}`);
+        }
+        const adjKey = cells.map((list) => (list.length === 0 ? "" : list.sort().join("\u0000")));
+        const nodeSig = labels.map((lbl, i) => `${lbl}|${inc[i].sort().join(";")}`);
+        const edgeKeys = edges.map((e) => {
+          const i = idxOf.get(e.a), j = idxOf.get(e.c);
+          const u = `${nodeSig[i]}@${e.ra}:${e.aa}`;
+          const v = `${nodeSig[j]}@${e.rc}:${e.ac}`;
+          return `${u < v ? `${u}--${v}` : `${v}--${u}`}:${e.order}`;
+        }).sort();
+        const key = `${n}\u0000${[...nodeSig].sort().join("\u0001")}\u0002${edgeKeys.join("\u0003")}`;
+        return { n, adjKey, nodeSig, key };
+      };
+      const graphsIsomorphic = (g1, g2) => {
+        const n = g1.n;
+        if (n !== g2.n) return false;
+        const bySig2 = new Map();
+        for (let v = 0; v < n; v += 1) {
+          const s = g2.nodeSig[v];
+          if (!bySig2.has(s)) bySig2.set(s, []);
+          bySig2.get(s).push(v);
+        }
+        const cands = g1.nodeSig.map((s) => bySig2.get(s) ?? []);
+        if (cands.some((list) => list.length === 0)) return false;
+        const order = [];
+        const picked = new Uint8Array(n);
+        for (let step = 0; step < n; step += 1) {
+          let best = -1, bestCands = Infinity, bestAdj = -1;
+          for (let u = 0; u < n; u += 1) {
+            if (picked[u]) continue;
+            let adj = 0;
+            for (const w of order) if (g1.adjKey[u * n + w] !== "") adj += 1;
+            const c = cands[u].length;
+            if (best < 0 || (step > 0 && adj > bestAdj && bestAdj === 0)
+                || ((adj > 0) === (bestAdj > 0) && (c < bestCands || (c === bestCands && adj > bestAdj)))) {
+              best = u; bestCands = c; bestAdj = adj;
+            }
+          }
+          picked[best] = 1;
+          order.push(best);
+        }
+        const map = new Int32Array(n).fill(-1);
+        const used = new Uint8Array(n);
+        const dfs = (depth) => {
+          if (depth === n) return true;
+          const u = order[depth];
+          for (const v of cands[u]) {
+            if (used[v]) continue;
+            let ok = true;
+            for (let k = 0; k < depth; k += 1) {
+              const w = order[k], pw = map[w];
+              if (g1.adjKey[u * n + w] !== g2.adjKey[v * n + pw]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            map[u] = v; used[v] = 1;
+            if (dfs(depth + 1)) return true;
+            map[u] = -1; used[v] = 0;
+          }
+          return false;
+        };
+        return dfs(0);
+      };
       const entityOfKey = new Map(), unitEntity = new Map();
+      let ligandEntities = 0;
       ligands.forEach((_, k) => {
         const r = find(k);
         if (r !== k) return;
         const members = membersOf.get(r);
-        let key;
+        let key, graph = null;
         if (members.length === 1) {
-          key = ligandIdentity[members[0]];
+          key = `1\u0000${ligandIdentity[members[0]]}`;
         } else {
-          const edges = edgesOf.get(r) ?? [];
-          const sigOf = new Map();
-          for (const m of members) {
-            const inc = [];
-            for (const e of edges) {
-              if (e.a === m) inc.push(`${e.ra}:${e.aa}->${ligandIdentity[e.c]}:${e.rc}:${e.ac}:${e.order}`);
-              if (e.c === m) inc.push(`${e.rc}:${e.ac}->${ligandIdentity[e.a]}:${e.ra}:${e.aa}:${e.order}`);
-            }
-            sigOf.set(m, `${ligandIdentity[m]}|${inc.sort().join(";")}`);
-          }
-          const edgeKeys = edges.map((e) => {
-            const u = `${sigOf.get(e.a)}@${e.ra}:${e.aa}`;
-            const v = `${sigOf.get(e.c)}@${e.rc}:${e.ac}`;
-            return `${u < v ? `${u}--${v}` : `${v}--${u}`}:${e.order}`;
-          }).sort();
-          key = `${members.map((m) => sigOf.get(m)).sort().join("\u0001")}\u0002${edgeKeys.join("\u0003")}`;
+          graph = buildUnitGraph(members, edgesOf.get(r) ?? []);
+          key = graph.key;
         }
-        if (!entityOfKey.has(key)) entityOfKey.set(key, polymerEntities + entityOfKey.size + 1);
-        unitEntity.set(r, entityOfKey.get(key));
+        let bucket = entityOfKey.get(key);
+        if (bucket === undefined) { bucket = []; entityOfKey.set(key, bucket); }
+        let found = bucket.find((entry) => entry.graph === null || graphsIsomorphic(entry.graph, graph));
+        if (found === undefined) {
+          ligandEntities += 1;
+          found = { graph, entity: polymerEntities + ligandEntities };
+          bucket.push(found);
+        }
+        unitEntity.set(r, found.entity);
       });
       ligands.forEach((ligand, k) => {
         const r = find(k), from = ligandStart[k], to = from + ligand.atoms.length;

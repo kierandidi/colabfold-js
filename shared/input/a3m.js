@@ -225,8 +225,8 @@ export function blankChainColumns(a3mText, chains, off) {
   let headerSeen = false;
   return lines.map((line) => {
     const trimmed = line.trim();
-    if (trimmed.length === 0 || line.startsWith("#")) return line;
-    if (line.startsWith(">")) {
+    if (trimmed.length === 0 || trimmed.startsWith("#")) return line;
+    if (trimmed.startsWith(">")) {
       headerSeen = true;
       seen += 1;
       column = 0;
@@ -239,7 +239,7 @@ export function blankChainColumns(a3mText, chains, off) {
     if (seen === 1) return line;                     // ...the query stands
     let out = "";
     for (const character of line) {
-      if (character === "\r") { out += character; continue; }
+      if (/\s/.test(character)) { out += character; continue; }
       if (character >= "a" && character <= "z") {
         // an insertion: it belongs to the column it sits before
         if (!blanked(column)) out += character;

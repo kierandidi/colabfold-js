@@ -118,12 +118,18 @@ export function perChainTexts(alignment, sequences, kinds, coversNucleic, refuse
 
 /** one chain's sequences as parse_csv leaves them (compute_msa's CSV, then parse_csv; maxSeqs its --max_msa_seqs) */
 export function boltzChainMsa(paired, unpaired, maxSeqs = 8192) {
-  const P = fastaRecords(paired).slice(0, 8192), U = fastaRecords(unpaired);
+  const P = fastaRecords(paired), U = fastaRecords(unpaired);
   const csv = [];
-  P.forEach((record, i) => { if (/[^-]/.test(record.row)) csv.push({ key: i, row: record.row }); });
+  for (let i = 0; i < P.length; i += 1) {
+    if (/[^-]/.test(P[i].row)) {
+      csv.push({ key: i, row: P[i].row });
+      if (csv.length >= maxSeqs) break;
+    }
+  }
   const havePaired = csv.length;
   let un = U.map((record) => record.row);
-  if (un.length > 16384 - havePaired) un = un.slice(0, 16384 - havePaired);
+  const unpairedCap = Math.max(0, 16384 - havePaired);
+  if (un.length > unpairedCap) un = un.slice(0, unpairedCap);
   if (havePaired && un.length > 0) un = un.slice(1);
   for (const row of un) csv.push({ key: -1, row });
   const visited = new Set();
