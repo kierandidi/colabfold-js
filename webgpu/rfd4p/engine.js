@@ -610,7 +610,8 @@ struct P { m: u32, n: u32, k: u32, b1: u32,
 @group(0) @binding(2) var<storage, read> b: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> c: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> bias: array<vec4<f32>>;
-${hasGate ? '@group(0) @binding(5) var<storage, read> gsc: array<vec4<f32>>;' : hasNormW ? '@group(0) @binding(5) var<storage, read> wNorm: array<vec4<f32>>;' : ''}
+${hasGate ? '@group(0) @binding(5) var<storage, read> gsc: array<vec4<f32>>;' : ''}
+${hasNormW ? `@group(0) @binding(${hasGate ? 6 : 5}) var<storage, read> wNorm: array<vec4<f32>>;` : ''}
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let wg = wid.x + wid.y * 65535u;
@@ -2298,83 +2299,233 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
 function distBinLimitsWgsl(dist) {
   const nLimits = Math.max(0, dist.dim - 1);
-  const sqDistFn = `fn _sqPart(v: f32) -> vec3<u32> {
-  let u = bitcast<u32>(v);
+  const pairDistFn = `fn _add64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let lo = a.y + b.y;
+  let c = select(0u, 1u, lo < a.y);
+  return vec2<u32>(a.x + b.x + c, lo);
+}
+fn _sub64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let lo = a.y - b.y;
+  let bw = select(0u, 1u, a.y < b.y);
+  return vec2<u32>(a.x - b.x - bw, lo);
+}
+fn _mul32to64(a: u32, b: u32) -> vec2<u32> {
+  let a0 = a & 0xffffu; let a1 = a >> 16u;
+  let b0 = b & 0xffffu; let b1 = b >> 16u;
+  let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;
+  let mid = p01 + p10;
+  let mc = select(0u, 0x10000u, mid < p01);
+  let lo = p00 + (mid << 16u);
+  let lc = select(0u, 1u, lo < p00);
+  return vec2<u32>(p11 + (mid >> 16u) + mc + lc, lo);
+}
+fn _shl64(v: vec2<u32>, s: u32) -> vec2<u32> {
+  if (s == 0u) { return v; }
+  if (s < 32u) { return vec2<u32>((v.x << s) | (v.y >> (32u - s)), v.y << s); }
+  if (s < 64u) { return vec2<u32>(v.y << (s - 32u), 0u); }
+  return vec2<u32>(0u);
+}
+fn _shr64Sticky(v: vec2<u32>, s: u32) -> vec3<u32> {
+  if (s == 0u) { return vec3<u32>(v.x, v.y, 0u); }
+  if (s < 32u) {
+    let st = select(0u, 1u, (v.y & ((1u << s) - 1u)) != 0u);
+    return vec3<u32>(v.x >> s, (v.x << (32u - s)) | (v.y >> s), st);
+  }
+  if (s < 64u) {
+    let s2 = s - 32u;
+    let st = select(0u, 1u, v.y != 0u || (s2 > 0u && (v.x & ((1u << s2) - 1u)) != 0u));
+    return vec3<u32>(0u, v.x >> s2, st);
+  }
+  return vec3<u32>(0u, 0u, select(0u, 1u, v.x != 0u || v.y != 0u));
+}
+fn _f32ToF64(u: u32) -> vec2<u32> {
+  let sign = u & 0x80000000u;
   let e = (u >> 23u) & 0xffu;
-  if (e == 0u || e == 255u) { return vec3<u32>(e, 0u, 0u); }
-  let m = (u & 0x7fffffu) | 0x800000u;
-  let m0 = m & 0xfffu;
-  let m1 = m >> 12u;
-  let p0 = m0 * m0;
-  let p1 = 2u * m0 * m1;
-  let p2 = m1 * m1;
-  let t = p0 + ((p1 & 0xfffu) << 12u);
-  return vec3<u32>(e, p2 + (p1 >> 12u) + (t >> 24u), t & 0xffffffu);
-}
-fn _alignPart(p: vec3<u32>, eMax: u32) -> vec3<u32> {
-  if (p.x == 0u) { return vec3<u32>(0u); }
-  let sh = 2u * (eMax - p.x);
-  if (sh == 0u) { return vec3<u32>(p.y, p.z, 0u); }
-  if (sh < 24u) {
-    let ah = p.y >> sh;
-    let al = ((p.y << (24u - sh)) | (p.z >> sh)) & 0xffffffu;
-    let st = select(0u, 1u, (p.z & ((1u << sh) - 1u)) != 0u);
-    return vec3<u32>(ah, al, st);
+  let m = u & 0x7fffffu;
+  if (e == 0u) {
+    if (m == 0u) { return vec2<u32>(sign, 0u); }
+    let sh = countLeadingZeros(m) - 8u;
+    let mn = (m << sh) & 0x7fffffu;
+    let e64 = 897u - sh;
+    return vec2<u32>(sign | (e64 << 20u) | (mn >> 3u), mn << 29u);
   }
-  if (sh < 48u) {
-    let s2 = sh - 24u;
-    let al = p.y >> s2;
-    let st = select(0u, 1u, p.z != 0u || (s2 > 0u && (p.y & ((1u << s2) - 1u)) != 0u));
-    return vec3<u32>(0u, al, st);
-  }
-  return vec3<u32>(0u, 0u, 1u);
+  if (e == 255u) { return vec2<u32>(sign | 0x7ff00000u | (m >> 3u), m << 29u); }
+  let e64 = e + 896u;
+  return vec2<u32>(sign | (e64 << 20u) | (m >> 3u), m << 29u);
 }
-fn sqDist3(dx: f32, dy: f32, dz: f32) -> f32 {
-  let px = _sqPart(dx);
-  let py = _sqPart(dy);
-  let pz = _sqPart(dz);
-  let eMax = max(px.x, max(py.x, pz.x));
-  if (eMax == 0u || eMax == 255u) { return dx * dx + dy * dy + dz * dz; }
-  let ax = _alignPart(px, eMax);
-  let ay = _alignPart(py, eMax);
-  let az = _alignPart(pz, eMax);
-  let sumL = ax.y + ay.y + az.y;
-  let low24 = sumL & 0xffffffu;
-  let sumH = ax.x + ay.x + az.x + (sumL >> 24u);
-  let sticky = ax.z | ay.z | az.z;
-  let msb = 31u - countLeadingZeros(sumH);
-  var mant: u32;
-  var roundBit: u32;
-  var rest: u32;
-  if (msb == 22u) {
-    mant = (sumH << 1u) | (low24 >> 23u);
-    roundBit = (low24 >> 22u) & 1u;
-    rest = (low24 & 0x3fffffu) | sticky;
-  } else if (msb == 23u) {
-    mant = sumH;
-    roundBit = (low24 >> 23u) & 1u;
-    rest = (low24 & 0x7fffffu) | sticky;
-  } else if (msb == 24u) {
-    mant = sumH >> 1u;
-    roundBit = sumH & 1u;
-    rest = low24 | sticky;
+fn _f64Pack(sign: u32, expIn: i32, mIn: vec2<u32>, rbit: u32, sticky: u32) -> vec2<u32> {
+  var m = mIn;
+  var exp = expIn;
+  if (rbit != 0u && (sticky != 0u || (m.y & 1u) != 0u)) {
+    m = _add64(m, vec2<u32>(0u, 1u));
+    if (m.x == 0x00200000u) { m = vec2<u32>(0x00100000u, 0u); exp += 1; }
+  }
+  if (exp >= 2047) { return vec2<u32>(sign | 0x7ff00000u, 0u); }
+  if (exp <= 0) { return vec2<u32>(sign, 0u); }
+  return vec2<u32>(sign | (u32(exp) << 20u) | (m.x & 0xfffffu), m.y);
+}
+fn _f64Add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let sa = a.x & 0x80000000u; let sb = b.x & 0x80000000u;
+  let ea = (a.x >> 20u) & 0x7ffu; let eb = (b.x >> 20u) & 0x7ffu;
+  let maHi = a.x & 0xfffffu; let maLo = a.y;
+  let mbHi = b.x & 0xfffffu; let mbLo = b.y;
+  if (ea == 2047u || eb == 2047u) {
+    if (ea == 2047u && (maHi != 0u || maLo != 0u)) { return vec2<u32>(0x7ff80000u, 0u); }
+    if (eb == 2047u && (mbHi != 0u || mbLo != 0u)) { return vec2<u32>(0x7ff80000u, 0u); }
+    if (ea == 2047u && eb == 2047u && sa != sb) { return vec2<u32>(0x7ff80000u, 0u); }
+    if (ea == 2047u) { return a; }
+    return b;
+  }
+  if (ea == 0u && maHi == 0u && maLo == 0u) {
+    if (eb == 0u && mbHi == 0u && mbLo == 0u) { return vec2<u32>(sa & sb, 0u); }
+    return b;
+  }
+  if (eb == 0u && mbHi == 0u && mbLo == 0u) { return a; }
+  let aGt = ea > eb || (ea == eb && (maHi > mbHi || (maHi == mbHi && maLo >= mbLo)));
+  let sA = select(sb, sa, aGt); let sB = select(sa, sb, aGt);
+  let eA = select(eb, ea, aGt); let eB = select(ea, eb, aGt);
+  let mA = vec2<u32>(select(mbHi, maHi, aGt) | 0x00100000u, select(mbLo, maLo, aGt));
+  let mB = vec2<u32>(select(maHi, mbHi, aGt) | 0x00100000u, select(maLo, mbLo, aGt));
+  let diff = eA - eB;
+  if (sA == sB) {
+    let aS = _shl64(mA, 2u);
+    let bS = _shr64Sticky(_shl64(mB, 2u), diff);
+    var r = _add64(aS, bS.xy);
+    var st = bS.z;
+    var exp = i32(eA);
+    if ((r.x & 0x00800000u) != 0u) {
+      st |= r.y & 1u;
+      r = _shr64Sticky(r, 1u).xy;
+      exp += 1;
+    }
+    let rbit = (r.y >> 1u) & 1u;
+    let sticky = (r.y & 1u) | st;
+    return _f64Pack(sA, exp, _shr64Sticky(r, 2u).xy, rbit, sticky);
+  }
+  if (diff == 0u && mA.x == mB.x && mA.y == mB.y) { return vec2<u32>(0u); }
+  let aS = _shl64(mA, 3u);
+  let bS = _shr64Sticky(_shl64(mB, 3u), diff);
+  let bAdj = vec2<u32>(bS.x, bS.y | bS.z);
+  var r = _sub64(aS, bAdj);
+  let lz = select(32u + countLeadingZeros(r.y), countLeadingZeros(r.x), r.x != 0u);
+  var exp = i32(eA);
+  if (lz > 8u) {
+    let sh = lz - 8u;
+    r = _shl64(r, sh);
+    exp -= i32(sh);
+  }
+  let rbit = (r.y >> 2u) & 1u;
+  let sticky = select(0u, 1u, (r.y & 3u) != 0u);
+  return _f64Pack(sA, exp, _shr64Sticky(r, 3u).xy, rbit, sticky);
+}
+fn _f64Sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  return _f64Add(a, vec2<u32>(b.x ^ 0x80000000u, b.y));
+}
+fn _f64Sq(a: vec2<u32>) -> vec2<u32> {
+  let e = (a.x >> 20u) & 0x7ffu;
+  let mHi = a.x & 0xfffffu; let mLo = a.y;
+  if (e == 2047u) {
+    if (mHi != 0u || mLo != 0u) { return vec2<u32>(0x7ff80000u, 0u); }
+    return vec2<u32>(0x7ff00000u, 0u);
+  }
+  if (e == 0u && mHi == 0u && mLo == 0u) { return vec2<u32>(0u); }
+  let ah = mHi | 0x00100000u; let al = mLo;
+  let ll = _mul32to64(al, al);
+  let hl = _mul32to64(ah, al);
+  let hh = _mul32to64(ah, ah);
+  let dhl = vec2<u32>((hl.x << 1u) | (hl.y >> 31u), hl.y << 1u);
+  let t1 = _add64(vec2<u32>(0u, ll.x), dhl);
+  let top = _add64(hh, vec2<u32>(0u, t1.x));
+  let w3 = top.x; let w2 = top.y; let w1 = t1.y;
+  var exp = 2 * i32(e) - 1023;
+  var m: vec2<u32>;
+  var rbit: u32;
+  var sticky: u32;
+  if ((w3 & 0x200u) != 0u) {
+    exp += 1;
+    m = vec2<u32>((w3 << 11u) | (w2 >> 21u), (w2 << 11u) | (w1 >> 21u));
+    rbit = (w1 >> 20u) & 1u;
+    sticky = select(0u, 1u, (w1 & 0xfffffu) != 0u || ll.y != 0u);
   } else {
-    mant = sumH >> 2u;
-    roundBit = (sumH >> 1u) & 1u;
-    rest = (sumH & 1u) | low24 | sticky;
+    m = vec2<u32>((w3 << 12u) | (w2 >> 20u), (w2 << 12u) | (w1 >> 20u));
+    rbit = (w1 >> 19u) & 1u;
+    sticky = select(0u, 1u, (w1 & 0x7ffffu) != 0u || ll.y != 0u);
   }
-  if (roundBit != 0u && (rest != 0u || (mant & 1u) != 0u)) { mant += 1u; }
-  var exp = i32(2u * eMax + msb) - 149;
-  if (mant == 0x1000000u) { mant = 0x800000u; exp += 1; }
-  if (exp >= 255 || exp <= 0) { return dx * dx + dy * dy + dz * dz; }
-  return bitcast<f32>((u32(exp) << 23u) | (mant & 0x7fffffu));
+  return _f64Pack(0u, exp, m, rbit, sticky);
+}
+fn _f64ToF32Bits(a: vec2<u32>) -> u32 {
+  let sign = a.x & 0x80000000u;
+  let e = (a.x >> 20u) & 0x7ffu;
+  let mHi = a.x & 0xfffffu; let mLo = a.y;
+  if (e == 2047u) {
+    if (mHi != 0u || mLo != 0u) { return 0x7fc00000u; }
+    return sign | 0x7f800000u;
+  }
+  if (e == 0u && mHi == 0u && mLo == 0u) { return sign; }
+  let exp32 = i32(e) - 896;
+  if (exp32 >= 255) { return sign | 0x7f800000u; }
+  let m = vec2<u32>(mHi | 0x00100000u, mLo);
+  if (exp32 > 0) {
+    var mant = (m.x << 3u) | (m.y >> 29u);
+    let rbit = (m.y >> 28u) & 1u;
+    let sticky = select(0u, 1u, (m.y & 0x0fffffffu) != 0u);
+    var outExp = exp32;
+    if (rbit != 0u && (sticky != 0u || (mant & 1u) != 0u)) {
+      mant += 1u;
+      if (mant == 0x1000000u) { mant = 0x800000u; outExp += 1; }
+    }
+    if (outExp >= 255) { return sign | 0x7f800000u; }
+    return sign | (u32(outExp) << 23u) | (mant & 0x7fffffu);
+  }
+  let sh = u32(30 - exp32);
+  if (sh > 53u) { return sign; }
+  let shifted = _shr64Sticky(m, sh - 1u);
+  var mant = shifted.y >> 1u;
+  let rbit = shifted.y & 1u;
+  if (rbit != 0u && (shifted.z != 0u || (mant & 1u) != 0u)) { mant += 1u; }
+  if (mant == 0x800000u) { return sign | 0x00800000u; }
+  return sign | mant;
+}
+fn _f32SqrtExact(u: u32) -> f32 {
+  if (u == 0u || (u & 0x7f800000u) == 0x7f800000u) { return bitcast<f32>(u); }
+  let e = (u >> 23u) & 0xffu;
+  var m: u32;
+  var E: i32;
+  if (e == 0u) {
+    let lz = countLeadingZeros(u);
+    m = u << (lz - 8u);
+    E = -118 - i32(lz);
+  } else {
+    m = (u & 0x7fffffu) | 0x800000u;
+    E = i32(e) - 127;
+  }
+  if ((E & 1) != 0) { m = m << 1u; E -= 1; }
+  let ah = m >> 7u;
+  let al = m << 25u;
+  var q = 0x1000000u;
+  for (var bit = 0x800000u; bit != 0u; bit >>= 1u) {
+    let cand = q | bit;
+    let cc = _mul32to64(cand, cand);
+    if (cc.x < ah || (cc.x == ah && cc.y <= al)) { q = cand; }
+  }
+  var mant = (q >> 1u) + (q & 1u);
+  var outExp = (E >> 1) + 127;
+  if (mant == 0x1000000u) { mant = 0x800000u; outExp += 1; }
+  return bitcast<f32>((u32(outExp) << 23u) | (mant & 0x7fffffu));
+}
+fn pairDist3(ix: f32, iy: f32, iz: f32, jx: f32, jy: f32, jz: f32) -> f32 {
+  let dx = _f64Sub(_f32ToF64(bitcast<u32>(ix)), _f32ToF64(bitcast<u32>(jx)));
+  let dy = _f64Sub(_f32ToF64(bitcast<u32>(iy)), _f32ToF64(bitcast<u32>(jy)));
+  let dz = _f64Sub(_f32ToF64(bitcast<u32>(iz)), _f32ToF64(bitcast<u32>(jz)));
+  let sq = _f64Add(_f64Add(_f64Sq(dx), _f64Sq(dy)), _f64Sq(dz));
+  return _f32SqrtExact(_f64ToF32Bits(sq));
 }`;
-  if (nLimits === 0) return sqDistFn;
+  if (nLimits === 0) return pairDistFn;
   const limits = new Float32Array(nLimits);
   for (let k = 0; k < nLimits; k += 1) {
     limits[k] = nLimits > 1 ? dist.min + ((dist.max - dist.min) * k) / (nLimits - 1) : dist.min;
   }
-  return `${sqDistFn}
+  return `${pairDistFn}
 var<private> _distLim: array<f32, ${nLimits}> = array<f32, ${nLimits}>(${Array.from(limits, (v) => `f32(${v})`).join(', ')});`;
 }
 
@@ -2595,10 +2746,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let rIdx_${k} = p.r0 + row_${k};
   let ri_${k} = (rIdx_${k} / p.n) * p.seqStride;
   let rj_${k} = (rIdx_${k} % p.n) * p.seqStride;
-  let dx_${k} = seqF[ri_${k}] - seqF[rj_${k}];
-  let dy_${k} = seqF[ri_${k} + 1u] - seqF[rj_${k} + 1u];
-  let dz_${k} = seqF[ri_${k} + 2u] - seqF[rj_${k} + 2u];
-  let dist_${k} = sqrt(sqDist3(dx_${k}, dy_${k}, dz_${k}));
+  let dist_${k} = pairDist3(seqF[ri_${k}], seqF[ri_${k} + 1u], seqF[ri_${k} + 2u], seqF[rj_${k}], seqF[rj_${k} + 1u], seqF[rj_${k} + 2u]);
   ${distBinWgsl(dist, `dist_${k}`, `bin_${k}`)}
   let binOff_${k} = (1u + bin_${k}) * ${P4}u + lane;
   let zb_${k} = rIdx_${k} * ${P4}u + lane;
@@ -2683,10 +2831,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let rIdx = p.r0 + min(row, p.rows - 1u);
   let ri = (rIdx / p.n) * p.seqStride;
   let rj = (rIdx % p.n) * p.seqStride;
-  let dx = seqF[ri] - seqF[rj];
-  let dy = seqF[ri + 1u] - seqF[rj + 1u];
-  let dz = seqF[ri + 2u] - seqF[rj + 2u];
-  let dist = sqrt(sqDist3(dx, dy, dz));
+  let dist = pairDist3(seqF[ri], seqF[ri + 1u], seqF[ri + 2u], seqF[rj], seqF[rj + 1u], seqF[rj + 2u]);
   ${distBinWgsl(dist, 'dist', 'bin')}
   if (!live) { return; }
   let binOff = (1u + bin) * ${P}u;
@@ -2725,10 +2870,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let rIdx = p.r0 + min(row, p.rows - 1u);
   let ri = (rIdx / p.n) * p.seqStride;
   let rj = (rIdx % p.n) * p.seqStride;
-  let dx = seqF[ri] - seqF[rj];
-  let dy = seqF[ri + 1u] - seqF[rj + 1u];
-  let dz = seqF[ri + 2u] - seqF[rj + 2u];
-  let dist = sqrt(sqDist3(dx, dy, dz));
+  let dist = pairDist3(seqF[ri], seqF[ri + 1u], seqF[ri + 2u], seqF[rj], seqF[rj + 1u], seqF[rj + 2u]);
   ${distBinWgsl(dist, 'dist', 'bin')}
   if (!live) { return; }
   let binOff = (1u + bin) * ${P4}u + lane;
@@ -3344,7 +3486,7 @@ export class Rfd4pEngine {
       const gemvGroups = Math.ceil(n / 16) * B0 * B1;
       const gemvKey = `gemv-m${m}-k${k}${inNorm ? `-${inNorm}` : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate ? (addOnly ? '-ga' : (gSigm ? '-gs' : '-gm')) : ''}`;
       const gemvSrc = gemvSource(m, k / 128, hasGate, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, inNorm);
-      const bufs = [spec.a, spec.b, spec.c, spec.bias ?? this.dummy, ...(hasGate ? [spec.gate.sc] : (inNorm === 'rmsPre' ? [spec.inNormW] : []))];
+      const bufs = [spec.a, spec.b, spec.c, spec.bias ?? this.dummy, ...(hasGate ? [spec.gate.sc] : []), ...(inNorm === 'rmsPre' ? [spec.inNormW] : [])];
       return this.step(gemvKey, gemvSrc, gemvGroups, bufs, u,
         spec.label ?? `gemm ${m}x${n}x${k}${B0 * B1 > 1 ? `[${B0 * B1}]` : ''}`);
     }

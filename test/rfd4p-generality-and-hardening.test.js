@@ -1809,15 +1809,15 @@ test('Audit v2 regressions (core, WebGL2, WebGPU): jplanes/normFast, pairFeature
     const reduceBody = normStep.pipeline.shader.code.match(/fn reduce\([\s\S]*?\n\}/)?.[0] ?? '';
     assert.equal((reduceBody.match(/workgroupBarrier\(\)/g) ?? []).length, 2, 'reduce() must synchronize after reading red[]');
 
-    // v2-10: pairToBias (zInitAda) and zInitBinAdd (both P%128===0 and P%128!==0) use error-free sqDist3, and dim=1 is valid WGSL
+    // v2-10: pairToBias (zInitAda) and zInitBinAdd (both P%128===0 and P%128!==0) use exact binary64 pairDist3, and dim=1 is valid WGSL
     for (const P of [128, 100]) {
       const zbs = await eng.zInitBinAdd({
         zStatic: eng.buffer(`zs${P}`, 4 * P), wLnBins: eng.weight(`wb${P}`, new Float32Array(28 * P), false),
         seqF: eng.buffer(`sf${P}`, 2 * 16), zOut: eng.buffer(`zo${P}`, 4 * P),
         rows: 4, n: 2, seqStride: 16, P, dist: { min: 0, max: 1, dim: 27 },
       });
-      assert.match(zbs.pipeline.shader.code, /fn sqDist3\(/);
-      assert.match(zbs.pipeline.shader.code, /sqrt\(sqDist3\(dx, dy, dz\)\)/);
+      assert.match(zbs.pipeline.shader.code, /fn pairDist3\(/);
+      assert.match(zbs.pipeline.shader.code, /pairDist3\(seqF\[ri\], seqF\[ri \+ 1u\], seqF\[ri \+ 2u\], seqF\[rj\], seqF\[rj \+ 1u\], seqF\[rj \+ 2u\]\)/);
     }
     const zb1 = await eng.zInitBinAdd({
       zStatic: eng.buffer('zs1', 4 * 128), wLnBins: eng.weight('wb1', new Float32Array(2 * 128), false),
@@ -1833,8 +1833,8 @@ test('Audit v2 regressions (core, WebGL2, WebGPU): jplanes/normFast, pairFeature
         gb: eng.buffer('pgb', 256), zStatic: eng.buffer('pzs', 4 * 128), seqF: eng.buffer('psf', 2 * 16), n: 2, seqStride: 16,
       },
     });
-    assert.match(p2b.pipeline.shader.code, /fn sqDist3\(/);
-    assert.match(p2b.pipeline.shader.code, /sqrt\(sqDist3\(dx_0, dy_0, dz_0\)\)/);
+    assert.match(p2b.pipeline.shader.code, /fn pairDist3\(/);
+    assert.match(p2b.pipeline.shader.code, /pairDist3\(seqF\[ri_0\], seqF\[ri_0 \+ 1u\], seqF\[ri_0 \+ 2u\], seqF\[rj_0\], seqF\[rj_0 \+ 1u\], seqF\[rj_0 \+ 2u\]\)/);
   }
 
   // v2-7b: TrunkGpu with PC=128 and odd P=127 (2*P=254, not %4===0) builds cleanly without throwing on inNorm='rmsPre'
@@ -1874,10 +1874,10 @@ test('Audit v2 regressions (core, WebGL2, WebGPU): jplanes/normFast, pairFeature
   }
 });
 
-test('Audit v3 regressions: WebGL2 noTriMM cH%4!==0, simulationStep step.output_parameterization precedence, 2-row GEMV rmsPre, FMA-free exact sqDist3', async () => {
+test('Audit v3/v4 regressions: WebGL2 noTriMM cH%4!==0 numerical contraction, simulationStep precedence, 2-row GEMV rmsPre + gate, exact binary64 pairDist3', async () => {
   const zero = (sh) => ({ data: new Float32Array(sh.reduce((a, b) => a * b, 1)), shape: sh });
 
-  // v3-1: WebGL2 noTriMM=true with cH=6 (%4!==0) uses scalar tri-s-* instead of tri2-* (uC/4)
+  // v3-1 / v4-1: WebGL2 noTriMM=true with cH=6 (%4!==0) uses scalar tri-s-* and evaluates exact outgoing & incoming contractions
   {
     const n = 3; const cZ = 6; const cH = 6; const pfx = 'tri';
     const weights = {
@@ -1905,9 +1905,62 @@ test('Audit v3 regressions: WebGL2 noTriMM cH%4!==0, simulationStep step.output_
     const pm = ctx.tensor(n * n);
     const outOut = gl.triMul(z, pm, n, cZ, cH, 'outgoing', pfx);
     const outIn = gl.triMul(z, pm, n, cZ, cH, 'incoming', pfx);
-    assert.ok(ctx.calls.some((c) => c.name === 'tri-s-out'), 'noTriMM cH=6 outgoing must use tri-s-out');
-    assert.ok(ctx.calls.some((c) => c.name === 'tri-s-in'), 'noTriMM cH=6 incoming must use tri-s-in');
+    const callOut = ctx.calls.find((c) => c.name === 'tri-s-out');
+    const callIn = ctx.calls.find((c) => c.name === 'tri-s-in');
+    assert.ok(callOut, 'noTriMM cH=6 outgoing must use tri-s-out');
+    assert.ok(callIn, 'noTriMM cH=6 incoming must use tri-s-in');
     assert.ok(!ctx.calls.some((c) => c.name === 'tri2-out' || c.name === 'tri2-in'), 'noTriMM cH=6 must not use tri2-*');
+
+    // Numerically evaluate the emitted GLSL bodies of tri-s-out and tri-s-in on asymmetric A, B
+    const evalTriGlsl = (call, A, B) => {
+      const bodyMatch = call.pre.match(/float triEl\(int e\)\s*\{([\s\S]*)\}\s*$/);
+      assert.ok(bodyMatch, `unexpected GLSL body for ${call.name}`);
+      const jsBody = bodyMatch[1]
+        .replace(/\bint\s+(\w+)\s*=\s*([^;]+)\/\s*([^;]+);/g, 'let $1 = Math.trunc(($2) / ($3));')
+        .replace(/\b(int|float)\s+/g, 'let ');
+      const fn = new Function('e', 'A', 'B', 'uN', 'uC', 'el', jsBody);
+      const el = (arr, idx) => {
+        assert.ok(idx >= 0 && idx < arr.length, `${call.name} out-of-bounds index ${idx}`);
+        return arr[idx];
+      };
+      const res = new Float32Array(call.size);
+      for (let e = 0; e < call.size; e += 1) {
+        res[e] = Math.fround(fn(e, A, B, call.ints.uN, call.ints.uC, el));
+      }
+      return res;
+    };
+    const A = new Float32Array(n * n * cH);
+    const B = new Float32Array(n * n * cH);
+    for (let i = 0; i < A.length; i += 1) {
+      A[i] = Math.fround(((i * 7 + 3) % 19 - 9) * 0.13);
+      B[i] = Math.fround(((i * 11 + 5) % 23 - 11) * 0.11);
+    }
+    const glslOut = evalTriGlsl(callOut, A, B);
+    const glslIn = evalTriGlsl(callIn, A, B);
+    const refOut = new Float32Array(n * n * cH);
+    const refIn = new Float32Array(n * n * cH);
+    for (let i = 0; i < n; i += 1) {
+      for (let j = 0; j < n; j += 1) {
+        for (let ch = 0; ch < cH; ch += 1) {
+          let so = 0; let si = 0;
+          for (let k = 0; k < n; k += 1) {
+            so += A[(i * n + k) * cH + ch] * B[(j * n + k) * cH + ch];
+            si += A[(k * n + i) * cH + ch] * B[(k * n + j) * cH + ch];
+          }
+          refOut[(i * n + j) * cH + ch] = so;
+          refIn[(i * n + j) * cH + ch] = si;
+        }
+      }
+    }
+    let maxErrOut = 0; let maxErrIn = 0; let maxOutVsIn = 0;
+    for (let i = 0; i < refOut.length; i += 1) {
+      maxErrOut = Math.max(maxErrOut, Math.abs(glslOut[i] - refOut[i]));
+      maxErrIn = Math.max(maxErrIn, Math.abs(glslIn[i] - refIn[i]));
+      maxOutVsIn = Math.max(maxOutVsIn, Math.abs(refOut[i] - refIn[i]));
+    }
+    assert.ok(maxOutVsIn > 0.5, 'test inputs must distinguish outgoing from incoming');
+    assert.ok(maxErrOut < 1e-5, `tri-s-out maxErr=${maxErrOut}`);
+    assert.ok(maxErrIn < 1e-5, `tri-s-in maxErr=${maxErrIn}`);
     outOut.free(); outIn.free(); z.free(); pm.free();
   }
 
@@ -1924,25 +1977,49 @@ test('Audit v3 regressions: WebGL2 noTriMM cH%4!==0, simulationStep step.output_
     assert.deepEqual(Array.from(x1), [4, 4, 4]);
   }
 
-  // v3-3: WebGPU 2-row GEMV with inNorm='rmsPre' normalizes both a0 and a1 rows
+  // v3-3 & v4-2: WebGPU 2-row GEMV with inNorm='rmsPre' normalizes both rows, and composes cleanly with gate
   {
     const dev = makeMockGpuDevice({ subgroups: true, f16: true });
     const eng = new Rfd4pEngine(dev);
+    const nw = eng.weight('nw', new Float32Array(768), false);
     const step = await eng.linear({
       x: eng.buffer('x', 2 * 768),
       w: eng.weight('w', new Float32Array(384 * 768), true),
       y: eng.buffer('y', 2 * 384),
       rows: 2, inC: 768, outC: 384,
       inNorm: 'rmsPre',
-      inNormW: eng.weight('nw', new Float32Array(768), false),
+      inNormW: nw,
     });
     assert.equal(step.pipeline.label, 'rfd4p.gemv-m2-k768-rmsPre');
     const code = step.pipeline.shader.code;
+    assert.match(code, /@binding\(5\) var<storage, read> wNorm: array<vec4<f32>>;/);
     assert.match(code, /a0_0 = a0_0 \* inv0 \* wNorm\[lane \+ 0u\]/);
     assert.match(code, /a1_0 = a1_0 \* inv1 \* wNorm\[lane \+ 0u\]/);
     assert.match(code, /a1_0 \*= inv3;/);
 
-    // v3-4: WebGPU sqDist3 avoids hardware fma and uses exact integer mantissa accumulation
+    // rmsPre + gate: { sc, addOnly: true } declares & binds both gsc (@binding 5) and wNorm (@binding 6)
+    const sc = eng.buffer('sc', 2 * 384);
+    for (const rows of [1, 2]) {
+      const gStep = await eng.linear({
+        x: eng.buffer(`gx${rows}`, rows * 768),
+        w: eng.weight(`gw${rows}`, new Float32Array(384 * 768), true),
+        y: eng.buffer(`gy${rows}`, rows * 384),
+        rows, inC: 768, outC: 384,
+        inNorm: 'rmsPre',
+        inNormW: nw,
+        gate: { sc, addOnly: true },
+      });
+      assert.equal(gStep.pipeline.label, `rfd4p.gemv-m${rows}-k768-rmsPre-ga`);
+      const gCode = gStep.pipeline.shader.code;
+      assert.match(gCode, /@binding\(5\) var<storage, read> gsc: array<vec4<f32>>;/);
+      assert.match(gCode, /@binding\(6\) var<storage, read> wNorm: array<vec4<f32>>;/);
+      const b5 = gStep.bindGroup.entries.find((e) => e.binding === 5);
+      const b6 = gStep.bindGroup.entries.find((e) => e.binding === 6);
+      assert.equal(b5?.resource?.buffer, sc);
+      assert.equal(b6?.resource?.buffer, nw);
+    }
+
+    // v3-4 / v4-3: WebGPU pairDist3 uses exact binary64 integer emulation (no fma, no f32 pre-subtraction)
     for (const P of [127, 128]) {
       const zbs = await eng.zInitBinAdd({
         zStatic: eng.buffer(`zs${P}`, 4 * P), wLnBins: eng.weight(`wb${P}`, new Float32Array(28 * P), false),
@@ -1950,17 +2027,35 @@ test('Audit v3 regressions: WebGL2 noTriMM cH%4!==0, simulationStep step.output_
         rows: 4, n: 2, seqStride: 16, P, dist: { min: 0, max: 1, dim: 27 },
       });
       const zCode = zbs.pipeline.shader.code;
-      assert.doesNotMatch(zCode, /\bfma\(/, 'sqDist3 must not rely on hardware fma');
-      assert.match(zCode, /fn _sqPart\(/);
-      assert.match(zCode, /fn _alignPart\(/);
-      assert.match(zCode, /countLeadingZeros\(/);
+      assert.doesNotMatch(zCode, /\bfma\(/, 'pairDist3 must not rely on hardware fma');
+      assert.doesNotMatch(zCode, /seqF\[ri\] - seqF\[rj\]/, 'coordinates must be subtracted in binary64, not f32');
+      assert.match(zCode, /fn _f32ToF64\(/);
+      assert.match(zCode, /fn _f64Sub\(/);
+      assert.match(zCode, /fn _f64Sq\(/);
+      assert.match(zCode, /fn _f64Add\(/);
+      assert.match(zCode, /fn _f64ToF32Bits\(/);
+      assert.match(zCode, /fn _f32SqrtExact\(/);
+      assert.match(zCode, /fn pairDist3\(/);
     }
-    // Verify CPU bin for the boundary displacement (0.00005, 0.2, 0) with {min:0, max:1, dim:27} is 5
-    const pf = pairFeatures(
-      { padding_mask: new Uint8Array([1, 1]) },
-      { n: 2, caNm: new Float32Array([0, 0, 0, 0.00005, 0.2, 0]), feats: ['xt_bb_ca_pair_dists'], dist: { min: 0, max: 1, dim: 27 } },
-    );
-    assert.equal(pf.data[1 * 27 + 5], 1);
-    assert.equal(pf.data[1 * 27 + 6], 0);
+    // Verify all 4 boundary distance-bin counterexamples on CPU pairFeatures ({min:0, max:1, dim:27})
+    const u2f = (bits) => {
+      const u = new Uint32Array([bits >>> 0]);
+      return new Float32Array(u.buffer)[0];
+    };
+    const distCases = [
+      [[0, 0, 0], [0.00005, 0.2, 0], 5],
+      [[0, 0, 0], [u2f(0x3e4ccccd), u2f(0x3877af59), u2f(0x3680004d)], 6],
+      [[0, 0, 0], [2 ** -75, 2 ** -75, 2 ** -75], 1],
+      [[Math.fround(0.2), 0, 0], [-(2 ** -27), 0, 0], 5],
+    ];
+    for (const [p0, p1, expectedBin] of distCases) {
+      const pf = pairFeatures(
+        { padding_mask: new Uint8Array([1, 1]) },
+        { n: 2, caNm: new Float32Array([...p0, ...p1]), feats: ['xt_bb_ca_pair_dists'], dist: { min: 0, max: 1, dim: 27 } },
+      );
+      let gotBin = -1;
+      for (let b = 0; b < 27; b += 1) if (pf.data[1 * 27 + b] === 1) gotBin = b;
+      assert.equal(gotBin, expectedBin);
+    }
   }
 });
