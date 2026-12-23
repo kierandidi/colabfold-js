@@ -77,9 +77,9 @@ function buildTensorIndex(weights, manifest) {
   return { shapes, lengths };
 }
 
-function shapeDim(idx, name, axis) {
+function shapeDim(idx, name, axis, rank = 2) {
   const sh = idx.shapes.get(name);
-  if (!Array.isArray(sh) || sh.length <= axis) return null;
+  if (!Array.isArray(sh) || sh.length !== rank || sh.length <= axis) return null;
   const v = sh[axis];
   return Number.isInteger(v) && v > 0 ? v : null;
 }

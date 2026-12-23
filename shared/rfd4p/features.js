@@ -794,9 +794,17 @@ export function trunkCondFeatures(batch, opts) {
 export function pairFeatures(batch, opts) {
   const { n, caNm, feats, dist = { dim: 30, min: 0.1, max: 3 }, seqSepDim = 64, cache = null, rowStride = 0, skipPairDists = false } = opts;
   const mask = need(batch, 'padding_mask');
-  const limits = new Float32Array(dist.dim - 1);
-  for (let k = 0; k < dist.dim - 1; k += 1) {
-    limits[k] = dist.dim > 2 ? dist.min + ((dist.max - dist.min) * k) / (dist.dim - 2) : dist.min;
+  const hasDistFeat = feats.some(
+    (f) => f === 'xt_bb_ca_pair_dists' || f === 'ca_coors_nm_pair_dists' || f === 'x1_bb_pair_dists_nm',
+  );
+  if (hasDistFeat && (!Number.isInteger(dist.dim) || dist.dim < 1)) {
+    throw new RangeError(`pairFeatures: dist.dim must be a positive integer when distance features are requested, got ${dist.dim}`);
+  }
+  const limits = hasDistFeat ? new Float32Array(Math.max(0, dist.dim - 1)) : null;
+  if (limits) {
+    for (let k = 0; k < limits.length; k += 1) {
+      limits[k] = dist.dim > 2 ? dist.min + ((dist.max - dist.min) * k) / (dist.dim - 2) : dist.min;
+    }
   }
   const distKey = `${dist.dim}:${dist.min}:${dist.max}:${seqSepDim}`;
   const featsKey = feats.join(',');

@@ -1233,7 +1233,7 @@ export async function generateRfd4pCpu(batch, weights, cfg, opts = {}) {
         dim: dm === 'bb_ca' ? 3 : latentDim,
         step: sched[dm].step,
         rng,
-        output_parameterization: trunkSpec.outputParameterization[dm],
+        output_parameterization: sched[dm].step?.output_parameterization ?? trunkSpec.outputParameterization[dm],
       });
     }
 

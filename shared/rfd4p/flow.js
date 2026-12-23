@@ -278,14 +278,16 @@ export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_p
     const stochastic = !(t > hi || t < lo);
     const eps = stochastic ? rng.randn(x.length) : null;
     const std = stochastic ? Math.sqrt(2 * gt * scn * dt) : 0;
+    const scoreScale = stochastic && gt !== 0 && scs !== 0 ? gt * scs : 0;
     for (let i = 0; i < x.length; i += 1) {
       if (!emit[(i / dim) | 0]) {
         x[i] = 0;
         continue;
       }
       const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
-      const score = (t * vi - x[i]) / (1 - t);
-      const delta = stochastic ? (vi + gt * scs * score) * dt + std * eps[i] : vi * dt;
+      const delta = stochastic
+        ? (scoreScale !== 0 ? vi + scoreScale * ((t * vi - x[i]) / (t < 1 ? 1 - t : 1e-7)) : vi) * dt + std * eps[i]
+        : vi * dt;
       x[i] = f32(x[i] + delta);
     }
   } else if (t !== 0) {
@@ -299,9 +301,16 @@ export function simulationStep({ x, v, t, dt, gt, emit, dim, step, rng, output_p
         continue;
       }
       const vi = param === 'x_1' ? (v[i] - x[i]) * invDenom : v[i];
-      const score = (t * vi - x[i]) / (1 - t);
-      const ss = score * r;
-      const vs = (x[i] + (1 - t) * ss) / t;
+      let vs;
+      let ss;
+      if (t < 1) {
+        const score = (t * vi - x[i]) / (1 - t);
+        ss = score * r;
+        vs = (x[i] + (1 - t) * ss) / t;
+      } else {
+        ss = ((t * vi - x[i]) / 1e-7) * r;
+        vs = (x[i] + (t * vi - x[i]) * r) / t;
+      }
       const delta = stochastic ? (vs + gt * ss) * dt + std * eps[i] : vs * dt;
       x[i] = f32(x[i] + delta);
     }

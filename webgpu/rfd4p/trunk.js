@@ -790,7 +790,7 @@ export class Rfd4pTrunkGpu {
           // compact pair conditioning -> AdaLN gamma/beta, one row
           await e.linear({ x: B.pairCondF, w: w.pairCondLin, y: B.zcond, rows: 1, inC: dims.pairCond, outC: PC }),
           ...(normType === 'rms' && !w.pairCondLnB && !w.pairAdaln.normCondB && !w.pairAdaln.hasBetaBias
-            ? (w.pairAdaln.gb.half && e.hasF16 && PC % 128 === 0 && PC <= 1024
+            ? (w.pairAdaln.gb.half && e.hasF16 && PC % 128 === 0 && PC <= 1024 && (2 * P) % 4 === 0
                 ? [await e.linear({ x: B.zcond, w: w.pairAdaln.gb, y: B.zgb, rows: 1, inC: PC, outC: 2 * P, bias: w.pairAdaln.gbBias, inNorm: 'rmsPre', inNormW: w.pairCondLn })]
                 : [
                     await e.norm({ type: 'rms', x: B.zcond, y: B.zcondN, rows: 1, width: PC, w: w.pairCondLn, preNorm: true }),

@@ -221,7 +221,7 @@ export class TokenBlocks {
       L0.allCondGbW = e.weight('allCondGbW', cat(...layers.map((L) => L.condGbWVal)), L0.half && dc % 2 === 0);
       L0.allCondGbB = e.weight('allCondGbB', cat(...layers.map((L) => L.condGbBVal)), false);
     }
-    if (L0.allCondGbW.half && e.hasF16 && cr <= 2 && dc % 128 === 0 && dc <= 1024) {
+    if (L0.allCondGbW.half && e.hasF16 && cr <= 2 && dc % 128 === 0 && dc <= 1024 && (2 * D) % 4 === 0) {
       return [
         await e.gemm({ m: cr, n: 2 * D, k: dc, a: cBuf, b: L0.allCondGbW, c: condBuf, bias: L0.allCondGbB,
           batches: [3 * nl, 1], inNorm: this.norm === 'rms' ? 'rmsCond' : 'lnCond',

@@ -32,12 +32,12 @@ export function fold2(groups) {
  * padded to 17 and 33 vec4s per k-row to eliminate shared-memory bank conflicts.
  * `half` B: float16 packed along k (sBk = 1, even offsets); `b16`: B panel staged as vec4<f16>.
  */
-function gemmSource(half, b16 = false, pair = null, gate = false, aF16 = false, cF16 = false, gF16 = false, fullK = false, vecEpilogue = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, inLn = false, variant = null, vecA = false, vecB = false, noSubgroups = false) {
+function gemmSource(half, b16 = false, pair = null, gate = false, aF16 = false, cF16 = false, gF16 = false, fullK = false, vecEpilogue = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, inLn = false, variant = null, vecA = false, vecB = false, noSubgroups = false, bF16 = aF16) {
   const rows = [0, 1, 2, 3];
   const EA = aF16 ? 'f16' : 'f32';
   const EB = b16 ? 'f16' : 'f32';
-  // Elementwise B shares A's type, as in `gemmSubmatSource`; packed (`half`) B is read as words.
-  const EBelem = aF16 ? 'f16' : 'f32';
+  // Elementwise B type is tracked independently of A; packed (`half`) B is read as words.
+  const EBelem = bF16 ? 'f16' : 'f32';
   const isBase = Boolean(variant?.baseline);
   const useShufTa2 = Boolean(!isBase && !noSubgroups && (variant?.shufTa2 ?? true) && vecA);
   const useShufTa = useShufTa2;
@@ -46,7 +46,7 @@ function gemmSource(half, b16 = false, pair = null, gate = false, aF16 = false, 
   const usePrefB = Boolean(!isBase && (variant?.prefAll ?? true) && useVecB && b16);
   const EC = (vecEpilogue || pair?.cVec4) ? ((pair?.cF16 ?? cF16) ? 'vec2<u32>' : 'vec4<f32>') : ((pair?.cF16 ?? cF16) ? 'f16' : 'f32');
   const EG = vecEpilogue ? (gF16 ? 'vec2<u32>' : 'vec4<f32>') : (gF16 ? 'f16' : 'f32');
-  const useF16 = b16 || aF16 || cF16 || gF16 || Boolean(pair?.cF16);
+  const useF16 = b16 || aF16 || bF16 || cF16 || gF16 || Boolean(pair?.cF16);
   const useSubgroups = (inLn && !noSubgroups) || useShufTa || useVecB;
   return `${useF16 ? 'enable f16;\n' : ''}${useSubgroups ? 'enable subgroups;\n' : ''}
 struct P { m: u32, n: u32, k: u32, b1: u32,
@@ -745,15 +745,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
  * Small-M GEMM: 32 x 64 tile, 256 lanes of 2 x 4 (one vec4 per row), K in steps of 16.
  * Used when `m * batches <= 512` to give 4x more workgroups and higher SM occupancy on token-track projections.
  */
-function gemmSmallSource(half, b16 = false, gate = false, aF16 = false, cF16 = false, gF16 = false) {
+function gemmSmallSource(half, b16 = false, gate = false, aF16 = false, cF16 = false, gF16 = false, bF16 = aF16) {
   const rows = [0, 1];
   const EA = aF16 ? 'f16' : 'f32';
   const EB = b16 ? 'f16' : 'f32';
-  // Elementwise B shares A's type, as in `gemmSubmatSource`; packed (`half`) B is read as words.
-  const EBelem = aF16 ? 'f16' : 'f32';
+  // Elementwise B type is tracked independently of A; packed (`half`) B is read as words.
+  const EBelem = bF16 ? 'f16' : 'f32';
   const EC = cF16 ? 'f16' : 'f32';
   const EG = gF16 ? 'f16' : 'f32';
-  const useF16 = b16 || aF16 || cF16 || gF16;
+  const useF16 = b16 || aF16 || bF16 || cF16 || gF16;
   return `${useF16 ? 'enable f16;\n' : ''}
 struct P { m: u32, n: u32, k: u32, b1: u32,
   offA: u32, sA0: u32, sA1: u32, sAm: u32, sAk: u32,
@@ -953,7 +953,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
  * Supports `tileM = 64` (4 row blocks per subgroup) and `tileM = 32` (2 row blocks per subgroup), as well as
  * packed `u32` (`vec2<f16>`) weights (`half = true`) and float32 activation `b` (`half = false`).
  */
-function gemmSubmatSource(pair = null, gate = false, half = true, tileM = 64, vecIO = false, aF16 = false, gF16 = false, cF16 = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, vecB = vecIO, vecEpilogue = false, inLn = false, sm8 = false) {
+function gemmSubmatSource(pair = null, gate = false, half = true, tileM = 64, vecIO = false, aF16 = false, gF16 = false, cF16 = false, addOnly = false, gSigm = true, hasAlpha = false, hasBias = false, actType = 0, acc = false, vecB = vecIO, vecEpilogue = false, inLn = false, sm8 = false, bF16 = aF16) {
   const numBlocks = tileM / 16;
   const blocks = Array.from({ length: numBlocks }, (_, i) => i);
   const numPairs = tileM / 32;
@@ -1037,7 +1037,7 @@ struct P { m: u32, n: u32, k: u32, b1: u32,
   gOff: u32, gStride: u32, gSigm: u32, pad0: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> a: array<${vecIO ? (aF16 ? 'vec2<u32>' : 'vec4<f32>') : (aF16 ? 'f16' : 'f32')}>;
-@group(0) @binding(2) var<storage, read> b: array<${vecB ? 'vec4<u32>' : (half ? 'u32' : (aF16 ? 'f16' : 'f32'))}>;
+@group(0) @binding(2) var<storage, read> b: array<${vecB ? 'vec4<u32>' : (half ? 'u32' : (bF16 ? 'f16' : 'f32'))}>;
 @group(0) @binding(3) var<storage, read_write> c: array<${vecEpilogue ? (cF16 ? 'vec2<u32>' : 'vec4<f32>') : (pair?.cVec4 ? (cF16 ? 'vec2<u32>' : 'vec4<f32>') : cType)}>;
 @group(0) @binding(4) var<storage, read> bias: array<${vecEpilogue ? 'vec4<f32>' : 'f32'}>;
 ${gate ? `@group(0) @binding(5) var<storage, read> gsc: array<${vecEpilogue ? (gF16 ? 'vec2<u32>' : 'vec4<f32>') : (gF16 ? 'f16' : 'f32')}>;` : ''}
@@ -2197,7 +2197,9 @@ fn reduce(li: u32, val: f32) -> f32 {
   let s = r32Add(val);
   if (li % 32u == 0u) { red[li / 32u] = s; }
   workgroupBarrier();
-  return red[0] + red[1];
+  let res = red[0] + red[1];
+  workgroupBarrier();
+  return res;
 }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -2289,16 +2291,34 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }
 
 function distBinLimitsWgsl(dist) {
-  const nLimits = dist.dim - 1;
+  const nLimits = Math.max(0, dist.dim - 1);
+  const sqDistFn = `fn sqDist3(dx: f32, dy: f32, dz: f32) -> f32 {
+  let x2 = dx * dx;
+  let xe = fma(dx, dx, -x2);
+  let y2 = dy * dy;
+  let ye = fma(dy, dy, -y2);
+  let z2 = dz * dz;
+  let ze = fma(dz, dz, -z2);
+  let s1 = x2 + y2;
+  let b1 = s1 - x2;
+  let e1 = (x2 - (s1 - b1)) + (y2 - b1);
+  let s2 = s1 + z2;
+  let b2 = s2 - s1;
+  let e2 = (s1 - (s2 - b2)) + (z2 - b2);
+  return s2 + ((((e1 + e2) + xe) + ye) + ze);
+}`;
+  if (nLimits === 0) return sqDistFn;
   const limits = new Float32Array(nLimits);
   for (let k = 0; k < nLimits; k += 1) {
     limits[k] = nLimits > 1 ? dist.min + ((dist.max - dist.min) * k) / (nLimits - 1) : dist.min;
   }
-  return `var<private> _distLim: array<f32, ${nLimits}> = array<f32, ${nLimits}>(${Array.from(limits, (v) => `f32(${v})`).join(', ')});`;
+  return `${sqDistFn}
+var<private> _distLim: array<f32, ${nLimits}> = array<f32, ${nLimits}>(${Array.from(limits, (v) => `f32(${v})`).join(', ')});`;
 }
 
 function distBinWgsl(dist, distExpr, outVar) {
-  const nLimits = dist.dim - 1;
+  const nLimits = Math.max(0, dist.dim - 1);
+  if (nLimits === 0) return `let ${outVar} = 0u;`;
   const last = nLimits - 1;
   if (nLimits <= 32) {
     return `let ${outVar} = r32MaxU(select(0u, lane + 1u, lane < ${nLimits}u && _distLim[min(lane, ${last}u)] < ${distExpr}));`;
@@ -2516,7 +2536,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let dx_${k} = seqF[ri_${k}] - seqF[rj_${k}];
   let dy_${k} = seqF[ri_${k} + 1u] - seqF[rj_${k} + 1u];
   let dz_${k} = seqF[ri_${k} + 2u] - seqF[rj_${k} + 2u];
-  let dist_${k} = sqrt(dx_${k} * dx_${k} + dy_${k} * dy_${k} + dz_${k} * dz_${k});
+  let dist_${k} = sqrt(sqDist3(dx_${k}, dy_${k}, dz_${k}));
   ${distBinWgsl(dist, `dist_${k}`, `bin_${k}`)}
   let binOff_${k} = (1u + bin_${k}) * ${P4}u + lane;
   let zb_${k} = rIdx_${k} * ${P4}u + lane;
@@ -2604,7 +2624,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let dx = seqF[ri] - seqF[rj];
   let dy = seqF[ri + 1u] - seqF[rj + 1u];
   let dz = seqF[ri + 2u] - seqF[rj + 2u];
-  let dist = sqrt(dx * dx + dy * dy + dz * dz);
+  let dist = sqrt(sqDist3(dx, dy, dz));
   ${distBinWgsl(dist, 'dist', 'bin')}
   if (!live) { return; }
   let binOff = (1u + bin) * ${P}u;
@@ -2646,7 +2666,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   let dx = seqF[ri] - seqF[rj];
   let dy = seqF[ri + 1u] - seqF[rj + 1u];
   let dz = seqF[ri + 2u] - seqF[rj + 2u];
-  let dist = sqrt(dx * dx + dy * dy + dz * dz);
+  let dist = sqrt(sqDist3(dx, dy, dz));
   ${distBinWgsl(dist, 'dist', 'bin')}
   if (!live) { return; }
   let binOff = (1u + bin) * ${P4}u + lane;
@@ -3208,6 +3228,7 @@ export class Rfd4pEngine {
     const small = (submat ? !spec.noSmall : !spec.pair && !spec.noSmall && spec.inNorm !== 'ln') &&
       (submat ? (m <= 32 || tiles64 < (k <= 64 ? 100 : 80)) : (m <= 32 || n <= 64 || tiles64 < 32));
     const aF16 = this.hasF16 && spec.aF16 === true;
+    const bF16 = this.hasF16 && (spec.bF16 ?? (spec.b.half === false ? false : (half || aF16)));
     const cF16 = this.hasF16 && spec.cF16 === true;
     const gF16 = this.hasF16 && hasGate && spec.gate?.f16 === true;
     // 🔴 THESE THREE TYPE THE BUFFER, NOT THE STAGING TILE, so dropping one on a device without
@@ -3217,19 +3238,19 @@ export class Rfd4pEngine {
     // `b16` is different and needs no guard, because it chooses the TILE's precision and both
     // choices compute the same thing. Every caller gates on `e.hasF16` already (trunk.js asks
     // `wantF16: this.half && e.hasF16`); this is what says so if one stops.
-    if (!this.hasF16 && (spec.aF16 === true || spec.cF16 === true || spec.gate?.f16 === true)) {
+    if (!this.hasF16 && (spec.aF16 === true || spec.bF16 === true || spec.cF16 === true || spec.gate?.f16 === true)) {
       throw new Error(`gemm ${m}x${n}x${k}: f16 operands asked of a device without shader-f16`);
     }
-    const wordB = half || (aF16 && B.k === 1 && B.n % 2 === 0 && B.off % 2 === 0 && B.s0 % 2 === 0 && B.s1 % 2 === 0);
+    const wordB = half || (bF16 && B.k === 1 && B.n % 2 === 0 && B.off % 2 === 0 && B.s0 % 2 === 0 && B.s1 % 2 === 0);
     const vecBStock = !this.noSubgroups && wordB &&
       B.k === 1 && B.n % 8 === 0 && B.off % 8 === 0 && B.s0 % 8 === 0 && B.s1 % 8 === 0 &&
       k % 16 === 0;
     const vecB = submat && half &&
       B.k === 1 && B.n % 8 === 0 && B.off % 8 === 0 && B.s0 % 8 === 0 && B.s1 % 8 === 0 &&
       (k % 16 === 0 || spec.b.stride === B.n);
-    const vecIO = submat && (half || aF16) &&
+    const vecIO = submat && (half || bF16) &&
       A.k === 1 && A.m % (aF16 ? 8 : 4) === 0 && A.off % (aF16 ? 8 : 4) === 0 && A.s0 % (aF16 ? 8 : 4) === 0 && A.s1 % (aF16 ? 8 : 4) === 0 &&
-      B.k === 1 && B.n % (aF16 && !half ? 16 : 8) === 0 && B.off % (aF16 && !half ? 16 : 8) === 0 && B.s0 % (aF16 && !half ? 16 : 8) === 0 && B.s1 % (aF16 && !half ? 16 : 8) === 0 &&
+      B.k === 1 && B.n % (bF16 && !half ? 16 : 8) === 0 && B.off % (bF16 && !half ? 16 : 8) === 0 && B.s0 % (bF16 && !half ? 16 : 8) === 0 && B.s1 % (bF16 && !half ? 16 : 8) === 0 &&
       k % 16 === 0;
     const groups = submat
       ? Math.ceil(m / (small ? 32 : 64)) * Math.ceil(n / 128) * B0 * B1
@@ -3307,10 +3328,10 @@ export class Rfd4pEngine {
       return this.step(dKey, dSrc, dGroups, bufs, u, spec.label ?? `gemm ${m}x${n}x${k}${B0 * B1 > 1 ? `[${B0 * B1}]` : ''}`);
     }
     const vKey = !submat && !small && this.gemmVariant ? `-v${JSON.stringify(this.gemmVariant)}` : '';
-    const key = `${small ? 'gemm-s' : 'gemm'}${submat ? `-sm${this.submat8 ? '8' : ''}${half ? '-h' : '-f'}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${vecIO ? '-v' : (vecB ? '-vb' : '')}${vecEpilogue ? '-ve' : ''}${inLn ? '-ln' : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}` : `${wordB ? '-h' : ''}${b16 ? '-b16' : ''}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${fullK ? '-fk' : ''}${vecAStock ? '-va' : ''}${vecBStock ? '-vb' : ''}${vecEpilogue ? '-ve' : ''}${inLn ? `-ln${this.noSubgroups ? '-nsg' : ''}` : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}${vKey}`}${spec.pair ? `-p-${spec.pair.key}` : ''}${hasGate ? `-g${gF16 ? '16' : ''}` : ''}`;
+    const key = `${small ? 'gemm-s' : 'gemm'}${submat ? `-sm${this.submat8 ? '8' : ''}${half ? '-h' : (bF16 ? '-bh' : '-f')}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${vecIO ? '-v' : (vecB ? '-vb' : '')}${vecEpilogue ? '-ve' : ''}${inLn ? '-ln' : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}` : `${wordB ? '-h' : (bF16 ? '-bh' : '')}${b16 ? '-b16' : ''}${aF16 ? '-a16' : ''}${cF16 ? '-c16' : ''}${fullK ? '-fk' : ''}${vecAStock ? '-va' : ''}${vecBStock ? '-vb' : ''}${vecEpilogue ? '-ve' : ''}${inLn ? `-ln${this.noSubgroups ? '-nsg' : ''}` : ''}${hasAlpha ? '-al' : ''}${hasBias ? '-b' : ''}${actType ? `-act${actType}` : ''}${acc ? '-ac' : ''}${hasGate && addOnly ? '-ga' : (hasGate && !gSigm ? '-gns' : '')}${vKey}`}${spec.pair ? `-p-${spec.pair.key}` : ''}${hasGate ? `-g${gF16 ? '16' : ''}` : ''}`;
     let src = submat
-      ? gemmSubmatSource(spec.pair ?? null, hasGate, half, small ? 32 : 64, vecIO, aF16, gF16, cF16, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, vecIO || vecB, vecEpilogue, inLn, this.submat8)
-      : (small ? gemmSmallSource(wordB, b16, hasGate, aF16, cF16, gF16) : gemmSource(wordB, b16, spec.pair ?? null, hasGate, aF16, cF16, gF16, fullK, vecEpilogue, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, inLn, this.gemmVariant, vecAStock, vecBStock, this.noSubgroups));
+      ? gemmSubmatSource(spec.pair ?? null, hasGate, half, small ? 32 : 64, vecIO, aF16, gF16, cF16, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, vecIO || vecB, vecEpilogue, inLn, this.submat8, bF16)
+      : (small ? gemmSmallSource(wordB, b16, hasGate, aF16, cF16, gF16, bF16) : gemmSource(wordB, b16, spec.pair ?? null, hasGate, aF16, cF16, gF16, fullK, vecEpilogue, addOnly, gSigm, hasAlpha, hasBias, actType, acc === 1, inLn, this.gemmVariant, vecAStock, vecBStock, this.noSubgroups, bF16));
     // The call's K compiled in rather than read from the uniform block: 1.014-1.016x a stock trunk pass at n = 100 / 208,
     // bit-identical (bench-kernels, 3 interleaved rounds, M2). `constAll` (every size and stride) was no steadier; a
     // variant `{constK: false}` measures without it.
@@ -3328,7 +3349,7 @@ export class Rfd4pEngine {
 
   /** y[rows, out] = x[rows, in] W^T (+ bias): a linear layer over contiguous (or strided) rows. */
   async linear({ x, w, y, rows, inC, outC, bias, act, accumulate, gate, inNorm = '', inNormW = null, nextNorm = null, nextNorm2 = null, skipSplitReduce = false, aF16 = false, cF16 = false, xOff = 0, xStride = inC, yOff = 0, yStride = outC, wOff = 0, label }) {
-    if (rows <= 512 && inC >= 768 && outC >= 256 && outC <= 1024 && inC % 64 === 0 && !cF16) {
+    if (rows <= 512 && inC >= 768 && outC >= 256 && outC <= 1024 && inC % 64 === 0 && !cF16 && !inNorm) {
       const splits = inC >= 3072 ? 8 : 4;
       const kSlice = inC / splits;
       const total = rows * outC;

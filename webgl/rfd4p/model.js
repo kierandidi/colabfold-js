@@ -865,7 +865,7 @@ vec4 compute(int r) {
   ${ln ? 'return vec4(k0 + m1, 1.0 / sqrt(max(m2 - m1 * m1, 0.0) + uEps), 0.0, 0.0);' : 'return vec4(0.0, 1.0 / sqrt(m2 + uEps), 0.0, 0.0);'}
 }`, c.tensor(rows * 4), { inputs: xin, ints: { uDim: dim, ...xints }, floats: { uEps: eps }, work: dim / 4 });
     if (half === 'stats') return stats;
-    const packed = half === 'packed';
+    const packed = half === 'packed' && dim % 8 === 0;
     const outHalf = packed ? 'packed' : half && this.halfPair;
     const inputs = { ...xin, S: stats, Wn: w ?? stats, Bn: b ?? stats };
     const ints = { uDim: dim, uW: w ? 1 : 0, uB: b ? 1 : 0, ...xints };
@@ -1585,7 +1585,7 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
     // Back to pairs: element (i, j, ch) is row ch * Ip + i (plane i & 3, as Ip is a multiple of 4), column j of the
     // batched result. A fragment reads 4 channels' texels (4 j each) and writes the 4 j as 4 targets: planes by j & 3,
     // row i * Jq + (j >> 2), which the LayerNorm after it reads (`jplanes`).
-    if (TW % (cH / 4) === 0 && !this.noJPlanes) {
+    if (cH % 4 === 0 && TW % (cH / 4) === 0 && !this.noJPlanes) {
       const Jq = Ip / 4;
       const jplanes = [0, 1, 2, 3].map(() => c.tensor(n * Jq * cH, Boolean(this.xHalf)));
       c.kernel('tri-gather4', `
@@ -1961,8 +1961,11 @@ void compute4(int t, out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3) {
       wd = c.upload(data, { weight: true });
       this.cache.set(key, wd);
     }
-    const limits = new Float32Array(pd.dim - 1);
-    for (let k = 0; k < pd.dim - 1; k += 1) limits[k] = pd.min + ((pd.max - pd.min) * k) / (pd.dim - 2);
+    const nLimits = Math.max(0, pd.dim - 1);
+    const limits = new Float32Array(Math.max(1, nLimits));
+    for (let k = 0; k < nLimits; k += 1) {
+      limits[k] = pd.dim > 2 ? pd.min + ((pd.max - pd.min) * k) / (pd.dim - 2) : pd.min;
+    }
     const lim = c.upload(limits);
     const ca = c.upload(Float32Array.from(pd.caNm));
     const out = P % 4 === 0
@@ -1982,10 +1985,10 @@ vec4 compute(int t) {
   int bin = 0;
   for (int k = 0; k < uNL; k++) if (el(LIM, k) < rr) bin++;
   return z + tx(WD, (bin * uP + d0) / 4);
-}`, c.tensor(n * n * P), { inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m }, ints: { uN: n, uP: P, uNL: pd.dim - 1 } })
+}`, c.tensor(n * n * P), { inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m }, ints: { uN: n, uP: P, uNL: nLimits } })
       : c.elementwise('pairdist-s', 'pairdistEl(e)', n * n * P, {
           inputs: { ZS: zs, WD: wd, CA: ca, LIM: lim, M: m },
-          ints: { uN: n, uP: P, uNL: pd.dim - 1 },
+          ints: { uN: n, uP: P, uNL: nLimits },
           pre: `float pairdistEl(int e) {
   int r = e / uP;
   int d = e - r * uP;

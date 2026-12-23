@@ -279,13 +279,17 @@ export class Rfd4pGeneratorGpu {
     const maxCondSlots = Math.max(2, ...depths);
     const recycleDim = this.trunk.spec.recycleConditioningDim;
     const tEmbDim = nnCfg.t_emb_dim ?? 256;
+    const bbParam = sched.bb_ca.step?.output_parameterization ?? this.trunk.spec.outputParameterization.bb_ca;
+    const latParam = sched.local_latents.step?.output_parameterization ?? this.trunk.spec.outputParameterization.local_latents;
     const gpuStepSupported =
       !resampleTargetBackbone &&
       (!pairNeedsXtDists || canFusePairDists) &&
       (sched.bb_ca.step?.sampling_mode ?? 'vf_tsr') === 'vf_tsr' &&
       (sched.local_latents.step?.sampling_mode ?? 'vf_tsr') === 'vf_tsr' &&
       !sched.bb_ca.step?.center_every_step &&
-      !sched.local_latents.step?.center_every_step;
+      !sched.local_latents.step?.center_every_step &&
+      bbParam === this.trunk.spec.outputParameterization.bb_ca &&
+      latParam === this.trunk.spec.outputParameterization.local_latents;
     const featCache = {};
     const simBuf = new Float32Array(16 + n * (3 + latentDim));
     let gpuStepLoop = false;
@@ -483,7 +487,7 @@ export class Rfd4pGeneratorGpu {
           dim: dm === 'bb_ca' ? 3 : latentDim,
           step: sched[dm].step,
           rng,
-          output_parameterization: this.trunk.spec.outputParameterization[dm],
+          output_parameterization: sched[dm].step?.output_parameterization ?? this.trunk.spec.outputParameterization[dm],
         });
       }
 
