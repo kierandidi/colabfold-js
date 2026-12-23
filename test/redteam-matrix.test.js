@@ -844,8 +844,8 @@ describe("Round-7 stock-parity contracts (AF3, Protenix v1/v2, Mol-1, ESMFold2)"
       assert.doesNotMatch(unmasked, /seqIdTex/);
       // Equal logits + values [0, 2] catches dropping the 2nd (value-accumulation) guard (would give [1, 1])
       assert.deepEqual(evalEmittedAttention(masked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1, 0, 0, 0]], [0, 2], [0, 1]), [0, 2]);
-      // Huge foreign logit catches dropping the 1st (max) guard (would underflow exp and give NaN)
-      assert.deepEqual(evalEmittedAttention(masked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1000, 0, 0, 0]], [0, 2], [0, 1]), [0, 2]);
+      // Huge foreign logit catches dropping the 1st (max) guard (would underflow exp in both f32 and f64 and give NaN)
+      assert.deepEqual(evalEmittedAttention(masked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [2000, 0, 0, 0]], [0, 2], [0, 1]), [0, 2]);
       // Unmasked variant attends across sequences
       assert.deepEqual(evalEmittedAttention(unmasked, [[1, 0, 0, 0], [1, 0, 0, 0]], [[1, 0, 0, 0], [1, 0, 0, 0]], [0, 2], [0, 1]), [1, 1]);
     }
