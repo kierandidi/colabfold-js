@@ -450,6 +450,28 @@ function residueNameRestype(code) {
   return code === "N" ? nucleicAatypeFor("rna", "N") : code === "DN" ? nucleicAatypeFor("dna", "N") : UNK_AATYPE;
 }
 
+/**
+ * The declared bonds as a family that reads selenomethionine as methionine (`mseResidue` "met") holds them: an end on
+ * a converted MSE's selenium is on methionine's SD - the covalent bonds and the coordination (metalc) ones alike.
+ * null where nothing is converted. The covalent half is also what the job's output writes (its LINK records), so a
+ * caller writing those takes them from here (colabfold-cpp featuriseProtein's outputBonds).
+ */
+export function mseRenamedBonds(sequence, options = {}) {
+  const mse = (options.modifications ?? []).some((mod) => mod.code === "MSE");
+  const isMseLigand = (ligand) => options.ccdRestype === true && ligand.code === "MSE" && ligand.residues === undefined
+    && typeof ligand.smiles !== "string";
+  if (options.mseResidue !== "met" || !(mse || (options.ligands ?? []).some(isMseLigand))) return null;
+  const polymers = sequence.split(":").filter((chain) => chain.length > 0);
+  const renamed = [
+    ...options.modifications?.filter((mod) => mod.code === "MSE").map((mod) => ({ asym: mod.chain, residue: mod.position })) ?? [],
+    ...(options.ligands ?? []).flatMap((ligand, k) => (isMseLigand(ligand) ? [{ asym: polymers.length + k, residue: 1 }] : [])),
+  ];
+  const sd = (end) => (end.atom === "SE" && renamed.some((at) => at.asym === end.asym && at.residue === end.residue)
+    ? { ...end, atom: "SD" } : end);   // (a declared bond to its selenium is to methionine's SD)
+  const rename = (list) => (list ?? []).map((bond) => ({ ...bond, from: sd(bond.from), to: sd(bond.to) }));
+  return { bonds: rename(options.bonds), coordinationBonds: rename(options.coordinationBonds) };
+}
+
 export function featuriseProtein(sequence, options = {}) {
   // 🔴 A COORDINATION BOND (bondedAtomTypes metalc, expandEntities' coordinationBonds) is left out of every model's
   // features but RoseTTAFold3's, which keeps it in its retained bond graph (colabfold-jax _declared_polymer_bonds
@@ -472,13 +494,7 @@ export function featuriseProtein(sequence, options = {}) {
   }
   if ((mse || mseLigand) && options.mseResidue === "met") {
     const polymers = sequence.split(":").filter((chain) => chain.length > 0);
-    const renamed = [
-      ...options.modifications?.filter((mod) => mod.code === "MSE").map((mod) => ({ asym: mod.chain, residue: mod.position })) ?? [],
-      ...(options.ligands ?? []).flatMap((ligand, k) => (options.ccdRestype === true && ligand.code === "MSE" && ligand.residues === undefined
-        && typeof ligand.smiles !== "string" ? [{ asym: polymers.length + k, residue: 1 }] : [])),
-    ];
-    const sd = (end) => (end.atom === "SE" && renamed.some((at) => at.asym === end.asym && at.residue === end.residue)
-      ? { ...end, atom: "SD" } : end);   // (a declared bond to its selenium is to methionine's SD)
+    const { bonds, coordinationBonds } = mseRenamedBonds(sequence, options);
     // (and the residue becomes MET whatever its letter was: colabfold-jax _mse_to_met)
     for (const mod of options.modifications?.filter((one) => one.code === "MSE") ?? []) {
       const chain = polymers[mod.chain];
@@ -489,7 +505,8 @@ export function featuriseProtein(sequence, options = {}) {
     options = {
       ...options,
       ...(options.modifications === undefined ? {} : { modifications: options.modifications.filter((mod) => mod.code !== "MSE") }),
-      bonds: (options.bonds ?? []).map((bond) => ({ ...bond, from: sd(bond.from), to: sd(bond.to) })),
+      bonds,
+      ...(options.coordinationBonds === undefined ? {} : { coordinationBonds }),
       // ...and an MSE ligand is a MET ligand, its atoms in MSE's order with the selenium SD, a sulphur (protenix's
       // mse_to_met renames the atom array's residue and atom): free, it is one MET token (freeResidue)
       ...(options.ligands === undefined ? {} : { ligands: options.ligands.map((ligand) => (
@@ -1373,6 +1390,11 @@ export function featuriseProtein(sequence, options = {}) {
     const where = `bond ${index + 1}`;
     // (resolved first, whichever way the rule goes: an endpoint this batch does not have is refused by name)
     const from = tokenOfEndpoint(bond.from, `${where} from`), to = tokenOfEndpoint(bond.to, `${where} to`);
+    // openbind0: OpenFold3 drops a bond to a metal before tokenising, and its token bonds join atomised tokens alone
+    // (cleanup.py filter_fully_atomized_bonds) - so a declared bond to a metal atom is no token bond, as the residue it
+    // names stays one token (above). Kept, it collapsed a calcium-bonded Asp onto itself (featurise.h)
+    if (options.atomizedBackboneBonds === "both"
+        && ((isLigandEnd(bond.from) && !nonMetal(bond.from)) || (isLigandEnd(bond.to) && !nonMetal(bond.to)))) continue;
     if (declaredBondMatrix !== undefined) declaredBondMatrix[from * tokens + to] = 1;
     const fromLigand = isLigandEnd(bond.from), toLigand = isLigandEnd(bond.to);
     let added;
@@ -1543,6 +1565,38 @@ export function featuriseProtein(sequence, options = {}) {
     }
   }
 
+  // 🔴 ESMFold2 LINKS PROTEIN UNK TO ITS NEIGHBOURS - an atomised amino acid and a plain one-token X alike (esm
+  // prepare_input's consecutive-residue links; colabfold-jax model_features): C of the earlier to N of the later, by
+  // name in an atomised residue and its first token where it is one token or lacks the atom (a cap), between
+  // CONSECUTIVE MODEL positions (a crop's gap is no link), and not where a declared bond already joins the two. Resolved
+  // before the matrices exist, since these can be the only bonds (colabfold-cpp featurise.h, atomizedBackboneBonds 3).
+  if (options.atomizedBackboneBonds === "protein") {
+    const linked = new Set(declaredBonds.map((bond) => {
+      const a = residueOfToken[bond.from], b = residueOfToken[bond.to];
+      return `${Math.min(a, b)},${Math.max(a, b)}`;
+    }));
+    const backboneToken = (residue, first, name) => {
+      if (residues[residue].tokens > 1) {
+        const at = residues[residue].modification.atoms.findIndex((atom) => atom.name === name);
+        if (at >= 0) return first + at;
+      }
+      return first;   // (one token, or the named atom absent)
+    };
+    for (let token = 1; token < polymerTokens; token += 1) {
+      const prev = residueOfToken[token - 1], next = residueOfToken[token];
+      if (next !== prev + 1 || asymId[token - 1] !== asymId[token] || residues[prev].kind !== "protein") continue;
+      if (residues[prev].modification === null && residues[next].modification === null
+          && aatype[token - 1] !== UNK_AATYPE && aatype[token] !== UNK_AATYPE) continue;
+      if (linked.has(`${prev},${next}`)) continue;   // (a declared link supplies its own endpoints)
+      // (`modelResidueNumbers`: one-based asym id -> each residue's model position, a crop's numbering - the page refuses
+      // a crop, job-json.js refuseCrop, so only a caller holding one passes it)
+      const numbers = options.modelResidueNumbers?.[asymId[token]];
+      if (numbers !== undefined && numbers[withinChain[next]] !== numbers[withinChain[prev]] + 1) continue;
+      declaredBonds.push({ from: backboneToken(prev, token - residues[prev].tokens, "C"),
+                           to: backboneToken(next, token, "N"), order: 1, bothWays: true });
+    }
+  }
+
   let bondMatrix;
   let bondOrderMatrix;
   // 🔴 boltz2's ONE-TOKEN MODIFIED RESIDUE BONDS TO ITSELF (af3-any-model's _modified_self_bonds, against boltz on SEP
@@ -1579,9 +1633,8 @@ export function featuriseProtein(sequence, options = {}) {
       }
     }
     // ("both": OpenBind-0's - of3's filter_fully_atomized_bonds keeps a link only between two atomised residues)
-    // ("protein": ESMFold2's - as true, in proteins alone)
-    if (options.atomizedBackboneBonds === true || options.atomizedBackboneBonds === "both"
-        || options.atomizedBackboneBonds === "protein") {
+    // ("protein", ESMFold2's, is resolved with the declared bonds above)
+    if (options.atomizedBackboneBonds === true || options.atomizedBackboneBonds === "both") {
       const both = options.atomizedBackboneBonds === "both";
       for (const span of modifiedSpans) {
         // The span's own N and C, by name - the atom ORDER is the component's
@@ -1590,7 +1643,6 @@ export function featuriseProtein(sequence, options = {}) {
         // (a nucleotide's backbone link is the phosphodiester: its P from the previous residue, its
         // O3' to the next - the reference bonds a modified base back into its chain the same way)
         const nucleic = residues[span.residue].kind !== "protein";
-        if (nucleic && options.atomizedBackboneBonds === "protein") continue;
         const nitrogen = slotOf(nucleic ? "P" : "N");
         const carbon = slotOf(nucleic ? "O3'" : "C");
         const sameChain = (residue) => residue >= 0 && residue < residueCount
