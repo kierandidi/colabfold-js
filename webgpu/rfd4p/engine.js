@@ -473,8 +473,10 @@ function gemmDirectSource({ pair = null, gate = false, aF16 = false, cF16 = fals
   const triGate4 = (v) => (triSilu ? `((${v}) / (vec4<f32>(1.0) + exp(-(${v}))))` : `(vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-(${v}))))`);
   const triEpi = triAB && `if (!inBatch) { return; }
   ${hasBias ? `let b0c = n0 + tx * 4u;
-  let bVal0 = vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]);
-  let bVal1 = vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]);` : ''}
+  var bVal0 = vec4<f32>(0.0);
+  if (b0c + 3u < p.n) { bVal0 = vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]); }
+  var bVal1 = vec4<f32>(0.0);
+  if (b0c + 67u < p.n) { bVal1 = vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]); }` : ''}
   if (n0 >= ${triAbCols}u) {
     let nColOff4 = (n0 - ${triAbCols}u) / 4u + tx;
     ${rows.map((i) => `{
@@ -3567,7 +3569,12 @@ export class Rfd4pEngine {
         C: { off: 0, s0: total, m: outC, n: 1 },
         label: label ?? `gemm ${rows}x${outC}x${inC}`,
       });
-      if (skipSplitReduce) return gemmStep;
+      if (skipSplitReduce) {
+        if (nextNorm || nextNorm2) {
+          throw new Error('linear: skipSplitReduce cannot be combined with nextNorm or nextNorm2');
+        }
+        return gemmStep;
+      }
       const hasGate = Boolean(gate);
       const addOnly = Boolean(gate?.addOnly);
       const gOff = gate?.off ?? 0;
@@ -3875,8 +3882,19 @@ export class Rfd4pEngine {
     const g1 = (v) => (isSilu ? `((${v}) / (1.0 + exp(-(${v}))))` : `(1.0 / (1.0 + exp(-(${v}))))`);
     const g4 = (v) => (isSilu ? `((${v}) / (vec4<f32>(1.0) + exp(-(${v}))))` : `(vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-(${v}))))`);
     const gateTag = isSilu ? '-silu' : '';
-    const hasB = Boolean(bias && !wSum);
+    if (bias && wSum) {
+      throw new Error('triProjG: cannot bind both projection bias and fused inNorm wSum');
+    }
+    const hasB = Boolean(bias);
     const biasTag = hasB ? '-b' : '';
+    const biasLoadVec = hasB
+      ? `let b0c = n0 + tx * 4u;
+  var bVal0 = vec4<f32>(0.0);
+  if (b0c + 3u < p.n) { bVal0 = vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]); }
+  var bVal1 = vec4<f32>(0.0);
+  if (b0c + 67u < p.n) { bVal1 = vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]); }
+  `
+      : '';
     if (aT && bT) {
       const f16Out = outF16 && this.hasF16 && w.half === true;
       const submat = this.hasSubgroupMatrix && w.half === true;
@@ -3901,10 +3919,7 @@ export class Rfd4pEngine {
           decls: `@group(0) @binding(5) var<storage, read_write> gz: array<${gzT}>;
 @group(0) @binding(6) var<storage, read_write> bT: array<${t}>;${submat || useTbOut ? '' : `\nvar<workgroup> shOut: array<vec4<${t}>, 512>;`}`,
           body: '',
-          epilogueBody: submat ? undefined : (triEpi2 ? `${hasB ? `let b0c = n0 + tx * 4u;
-  let bVal0 = vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]);
-  let bVal1 = vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]);
-  ` : ''}if (n0 >= ${abCols}u) {
+          epilogueBody: submat ? undefined : (triEpi2 ? `${biasLoadVec}if (n0 >= ${abCols}u) {
     if (inBatch) {
       let nColOff4 = (n0 - ${abCols}u) / 4u + tx;
       ${[0, 1, 2, 3].map((i) => `{
@@ -3966,10 +3981,7 @@ export class Rfd4pEngine {
       let cBase0 = ((n0 - ${aCols}u) / 2u) + 32u + cSub;
       ${[0, 1, 2, 3, 4, 5, 6, 7].map((k) => `bT[(cBase0 + ${k * 4}u) * p.sC0 + mPad] = ${t}(${shArr}[(cSub + ${k * 4}u) * 16u + r4][comp]);`).join('\n      ')}
     }
-  }` : `${hasB ? `let b0c = n0 + tx * 4u;
-  let bVal0 = vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]);
-  let bVal1 = vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]);
-  ` : ''}let y_0 = (acc_0_0 * p.alpha${hasB ? ' + bVal0' : ''}) * ${g4(hasB ? 'acc_0_1 * p.alpha + bVal1' : 'acc_0_1 * p.alpha')};
+  }` : `${biasLoadVec}let y_0 = (acc_0_0 * p.alpha${hasB ? ' + bVal0' : ''}) * ${g4(hasB ? 'acc_0_1 * p.alpha + bVal1' : 'acc_0_1 * p.alpha')};
   let y_1 = (acc_1_0 * p.alpha${hasB ? ' + bVal0' : ''}) * ${g4(hasB ? 'acc_1_1 * p.alpha + bVal1' : 'acc_1_1 * p.alpha')};
   let y_2 = (acc_2_0 * p.alpha${hasB ? ' + bVal0' : ''}) * ${g4(hasB ? 'acc_2_1 * p.alpha + bVal1' : 'acc_2_1 * p.alpha')};
   let y_3 = (acc_3_0 * p.alpha${hasB ? ' + bVal0' : ''}) * ${g4(hasB ? 'acc_3_1 * p.alpha + bVal1' : 'acc_3_1 * p.alpha')};
@@ -4075,11 +4087,11 @@ export class Rfd4pEngine {
     } else {
       let rE = li / 32u;
       let c4 = li % 32u;
+      let nColOff4 = (n0 - ${abCols}u) / 4u + c4;
+      if (nColOff4 < ${P4}u) {
       ${inLn ? `let nCol = n0 + c4 * 4u;
       let wSum4 = vec4<f32>(bias[nCol], bias[nCol + 1u], bias[nCol + 2u], bias[nCol + 3u]);` : (hasB ? `let nCol = n0 + c4 * 4u;
       let b4 = vec4<f32>(bias[nCol], bias[nCol + 1u], bias[nCol + 2u], bias[nCol + 3u]);` : '')}
-      let nColOff4 = (n0 - ${abCols}u) / 4u + c4;
-      if (nColOff4 < ${P4}u) {
       ${[0, 1, 2, 3].map((s) => `{
         let rLocal = ${pIdx * 32 + s * 8}u + rE;
         let m = m0 + rLocal;
@@ -4111,8 +4123,10 @@ export class Rfd4pEngine {
         buffers: [gz],
         decls: `@group(0) @binding(5) var<storage, read_write> gz: array<${pt}>;`,
         body: `fn pairOutCol(m: u32, n0: u32, col: u32, v0: f32, v1: f32) {
-  let u0 = v0${hasB ? ' + bias[n0 + col]' : ''};
-  let u1 = v1${hasB ? ' + bias[n0 + 64u + col]' : ''};
+  var u0 = v0;
+  var u1 = v1;
+  ${hasB ? `if (n0 + col < p.n) { u0 += bias[n0 + col]; }
+  if (n0 + 64u + col < p.n) { u1 += bias[n0 + 64u + col]; }` : ''}
   if (n0 < ${abCols}u) {
     c[m * ${aCols}u + (n0 / 2u) + col] = ${cast}(u0 * ${g1('u1')});
   } else {
@@ -4122,9 +4136,11 @@ export class Rfd4pEngine {
   }
 }
 fn pairOut(m: u32, n0: u32, tn0: u32, r0: vec4<f32>, r1: vec4<f32>) {
+  var u0 = r0;
+  var u1 = r1;
   ${hasB ? `let b0c = n0 + tn0;
-  let u0 = r0 + vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]);
-  let u1 = r1 + vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]);` : 'let u0 = r0;\n  let u1 = r1;'}
+  if (b0c + 3u < p.n) { u0 += vec4<f32>(bias[b0c], bias[b0c + 1u], bias[b0c + 2u], bias[b0c + 3u]); }
+  if (b0c + 67u < p.n) { u1 += vec4<f32>(bias[b0c + 64u], bias[b0c + 65u], bias[b0c + 66u], bias[b0c + 67u]); }` : ''}
   if (n0 < ${abCols}u) {
     let y = u0 * ${g4('u1')};
     let base = m * ${aCols}u + (n0 / 2u) + tn0;

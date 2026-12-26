@@ -249,8 +249,8 @@ export function encodeLatentsCpu(batch, { n, weights, cfg, rng, deterministic = 
         throw new Error('autoencoder encoder: pairFeats (or cfg.feats_pair_repr) is required when hasPairTrack is true');
       }
     }
-    if (typeof rawPair.length !== 'number' || !Number.isInteger(rawPair.length)) {
-      throw new Error('autoencoder encoder: malformed pairFeats (expected array-like with integer length)');
+    if (!(Array.isArray(rawPair) || ArrayBuffer.isView(rawPair))) {
+      throw new Error('autoencoder encoder: malformed pairFeats (expected Array or TypedArray)');
     }
     if (initPairW) {
       const inDim = initPairW.length / P;

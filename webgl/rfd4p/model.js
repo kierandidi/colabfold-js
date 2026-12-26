@@ -2484,8 +2484,8 @@ vec4 compute(int t) {
           throw new Error(`autoencoder ${role}: pairFeats (or cfg.feats_pair_repr) is required when hasPairTrack is true`);
         }
       }
-      if (typeof rawPair.length !== 'number' || !Number.isInteger(rawPair.length)) {
-        throw new Error(`autoencoder ${role}: malformed pairFeats (expected array-like with integer length)`);
+      if (!(Array.isArray(rawPair) || ArrayBuffer.isView(rawPair))) {
+        throw new Error(`autoencoder ${role}: malformed pairFeats (expected Array or TypedArray)`);
       }
       if (initPairName) {
         const rawEntry = this.weights.tensors ? this.weights.tensors[initPairName] : this.weights[initPairName];
