@@ -139,3 +139,71 @@ describe("the unrolled int5 fast path", () => {
     }
   });
 });
+
+describe("the unrolled int3 fast path", () => {
+  function perElementInt3(codes, scales, zeros, elements, block, groupBytes) {
+    const out = new Float32Array(elements);
+    for (let g = 0; g < Math.ceil(elements / block); g += 1) {
+      const scale = scales[g];
+      const zero = zeros[g];
+      const start = g * block;
+      const end = Math.min(start + block, elements);
+      let bit = g * groupBytes * 8;
+      for (let i = start; i < end; i += 1) {
+        const byte = bit >> 3;
+        out[i] = (((codes[byte] | (codes[byte + 1] << 8)) >> (bit & 7)) & 7) * scale + zero;
+        bit += 3;
+      }
+    }
+    return out;
+  }
+
+  it("decodes every size and block multiple of 8 identically to the per-element form", () => {
+    for (const block of [32, 64]) {
+      const groupBytes = (block * 3) / 8;
+      for (const elements of [1, 7, 8, 9, 31, 32, 33, 63, 64, 100, 257]) {
+        const groups = Math.ceil(elements / block);
+        const bytes = groups * groupBytes + 1;
+        const scaleAt = Math.ceil(bytes / 2) * 2;
+        const buffer = new ArrayBuffer(scaleAt + groups * 4);
+        const codes = new Uint8Array(buffer, 0, bytes);
+        for (let i = 0; i < bytes; i += 1) codes[i] = (i * 53 + 7) & 255;
+        const scales = new Float16Array(buffer, scaleAt, groups);
+        const zeros = new Float16Array(buffer, scaleAt + groups * 2, groups);
+        for (let g = 0; g < groups; g += 1) {
+          scales[g] = 0.002 * (g + 1);
+          zeros[g] = -0.25 + g * 0.02;
+        }
+        const record = {
+          dtype: "int3", shape: [elements], block,
+          byteOffset: 0, scaleOffset: scaleAt, zeroOffset: scaleAt + groups * 2,
+        };
+        const decoded = readTensor(record, buffer, 0);
+        const expected = perElementInt3(codes, scales, zeros, elements, block, groupBytes);
+        for (let i = 0; i < elements; i += 1) {
+          assert.equal(decoded[i], expected[i], `block ${block} element ${i} of ${elements}`);
+        }
+        if (typeof Float16Array === "function") {
+          const decoded16 = readTensor(record, buffer, 0, true, Float16Array);
+          for (let i = 0; i < elements; i += 1) {
+            assert.equal(decoded16[i], new Float16Array([expected[i]])[0], `f16 block ${block} element ${i}`);
+          }
+        }
+      }
+    }
+  });
+
+  it("decodes tightly packed buffers with no trailing slack byte", () => {
+    const buffer = new ArrayBuffer(4 + 20);
+    const scales = new Float16Array(buffer, 0, 1);
+    const zeros = new Float16Array(buffer, 2, 1);
+    scales[0] = 0.25;
+    zeros[0] = -1.0;
+    const codes = new Uint8Array(buffer, 4, 20);
+    codes.fill(0x55);
+    const record = { dtype: "int5", shape: [32], block: 32, byteOffset: 4, scaleOffset: 0, zeroOffset: 2 };
+    const decoded = readTensor(record, buffer, 4);
+    assert.equal(decoded.length, 32);
+    for (let i = 0; i < 32; i += 1) assert.ok(Number.isFinite(decoded[i]));
+  });
+});

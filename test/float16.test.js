@@ -107,4 +107,12 @@ describe("writeInto", () => {
     writeInto(target, source, 1);
     expect(Array.from(target)).toEqual([0, 1.5, -2.25, 3, 0]);
   });
+
+  it("copies Float16Array sources into Float16Array targets identically", () => {
+    if (typeof globalThis.Float16Array !== "function") return;
+    const source = new globalThis.Float16Array([1.5, -2.25, 3, 0.125]);
+    const target = new globalThis.Float16Array(6);
+    writeInto(target, source, 1);
+    expect(Array.from(target)).toEqual([0, 1.5, -2.25, 3, 0.125, 0]);
+  });
 });

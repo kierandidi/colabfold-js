@@ -17,7 +17,8 @@
  * (test/folded-grid-guard.test.js): a grid is rounded up to whole workgroups
  * and whole rows of 65535, and an unguarded tail clamps on Metal.
  */
-import { pipelineCacheForDevice } from "../runtime/pipeline-cache.js";
+import { numberToFloat16 } from "../../shared/weights/float16.js";
+import { hashShaderText, pipelineCacheForDevice } from "../runtime/pipeline-cache.js";
 import { planBlockUpload, runBlockUpload } from "../weights/quantised-upload.js";
 
 const MAX_X = 65535;
@@ -1757,7 +1758,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     // a binding the body never names is left out of the source AND the bind group: `auto` layouts drop it
     const used = bindings.map((_, k) => new RegExp(`\\bb${k}\\b`).test(body));
     const source = elementwiseSource(bindings.map((b, k) => (used[k] ? { type: b.type, write: b.write } : null)), body);
-    return this.step(`map:${name}:${hashText(source)}`, source, Math.ceil(count / 256),
+    return this.step(`map:${name}:${hashShaderText(source)}`, source, Math.ceil(count / 256),
                      bindings.map((b, k) => (used[k] ? b.buffer : null)), u);
   }
 
@@ -1881,34 +1882,5 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
   }
 }
 
-/** A short content hash, so two kernels of one name with different bodies are two keys. */
-function hashText(text) {
-  let h = 5381;
-  for (let i = 0; i < text.length; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
-  return h.toString(36);
-}
-
 /** float32 -> float16 bits, round to nearest even. */
-export function toHalf(value) {
-  const f = new Float32Array([value]);
-  const x = new Uint32Array(f.buffer)[0];
-  const sign = (x >>> 16) & 0x8000;
-  let exp = ((x >>> 23) & 0xff) - 127 + 15;
-  let mant = x & 0x7fffff;
-  if (((x >>> 23) & 0xff) === 0xff) return sign | 0x7c00 | (mant ? 0x200 : 0);
-  if (exp >= 31) return sign | 0x7c00;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant |= 0x800000;
-    const shift = 14 - exp;
-    let half = mant >>> shift;
-    const rem = mant & ((1 << shift) - 1);
-    const mid = 1 << (shift - 1);
-    if (rem > mid || (rem === mid && (half & 1))) half += 1;
-    return sign | half;
-  }
-  let half = (exp << 10) | (mant >>> 13);
-  const rem = mant & 0x1fff;
-  if (rem > 0x1000 || (rem === 0x1000 && (half & 1))) half += 1;
-  return sign | half;
-}
+export const toHalf = numberToFloat16;

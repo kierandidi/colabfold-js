@@ -10,6 +10,10 @@
  * touching a buffer (AGENTS.md).
  */
 
+import { numberToFloat16 } from '../../shared/weights/float16.js';
+import { deviceTuning } from '../runtime/device-profile.js';
+import { packHalfWords } from '../runtime/storage.js';
+import { hashShaderText } from '../runtime/pipeline-cache.js';
 import { compilerText } from '../runtime/wgsl-compat.js';
 
 const MAX_X = 65535;
@@ -2554,53 +2558,12 @@ ${body}
 }`;
 }
 
-function hashText(text) {
-  let h = 5381;
-  for (let i = 0; i < text.length; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
-  return h.toString(36);
-}
-
-const _f32 = new Float32Array(1);
-const _u32 = new Uint32Array(_f32.buffer);
 
 /** float32 -> float16 bits, round to nearest even. */
-export function toHalf(value) {
-  _f32[0] = value;
-  const x = _u32[0];
-  const sign = (x >>> 16) & 0x8000;
-  let exp = ((x >>> 23) & 0xff) - 127 + 15;
-  let mant = x & 0x7fffff;
-  if (((x >>> 23) & 0xff) === 0xff) return sign | 0x7c00 | (mant ? 0x200 : 0);
-  if (exp >= 31) return sign | 0x7c00;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant |= 0x800000;
-    const shift = 14 - exp;
-    let half = mant >>> shift;
-    const rem = mant & ((1 << shift) - 1);
-    const mid = 1 << (shift - 1);
-    if (rem > mid || (rem === mid && half & 1)) half += 1;
-    return sign | half;
-  }
-  let half = (exp << 10) | (mant >>> 13);
-  const rem = mant & 0x1fff;
-  if (rem > 0x1000 || (rem === 0x1000 && half & 1)) half += 1;
-  return sign | half;
-}
+export const toHalf = numberToFloat16;
 
 /** Pack float32 values into float16 pairs (u32 words), host side. */
-export function packHalf(values) {
-  if (typeof Float16Array !== 'undefined') {
-    const padded = new Float16Array(Math.ceil(values.length / 2) * 2);
-    padded.set(values);
-    return new Uint32Array(padded.buffer);
-  }
-  const words = new Uint32Array(Math.ceil(values.length / 2));
-  for (let i = 0; i < values.length; i += 2) {
-    words[i >> 1] = toHalf(values[i]) | ((i + 1 < values.length ? toHalf(values[i + 1]) : 0) << 16);
-  }
-  return words;
-}
+export const packHalf = packHalfWords;
 
 /**
  * How the kernels' 32-lane reductions run on this device. Every kernel lays its threads out as rows of 32 lanes
@@ -2969,7 +2932,7 @@ export class Rfd4pEngine {
     // Direct (`gemmDirectSource`): stock, half weights, unit-stride rows aligned to 8 halves (or 4 floats), K % 8 == 0,
     // row-major output or a `pairOut` / `triProjG` epilogue.
     const triAB = Boolean(spec.pair?.key?.startsWith('triprojg-ab'));
-    const direct = !submat && !small && (this.gemmVariant?.direct ?? true) && m >= Math.min(this.gemmVariant?.directMinRows ?? 1024, (this.gemmVariant?.directSmall ?? true) ? 0 : Infinity) &&
+    const direct = !submat && !small && (this.gemmVariant?.direct ?? deviceTuning(this.device).rfd4pDirectGemm ?? true) && m >= Math.min(this.gemmVariant?.directMinRows ?? 1024, (this.gemmVariant?.directSmall ?? true) ? 0 : Infinity) &&
       (half || (wordB && (this.gemmVariant?.directF16B ?? true))) && B.k === 1 && A.k === 1 && k % 8 === 0 &&
       [B.n, B.off, B.s0, B.s1].every((v) => v % 8 === 0) && [A.m, A.off, A.s0, A.s1].every((v) => v % (aF16 ? 8 : 4) === 0) &&
       (spec.pair ? (triAB || (spec.pair.body && !spec.pair.epilogueBody)) : vecEpilogue) &&
@@ -3673,7 +3636,7 @@ fn pairOut(m: u32, n0: u32, tn0: u32, r0: vec4<f32>, r1: vec4<f32>) {
     f.set(floats, 20);
     const used = bindings.map((_, k) => new RegExp(`\\bb${k}\\b`).test(body));
     const source = mapSource(bindings.map((b, k) => (used[k] ? { type: b.type, write: b.write } : null)), body);
-    return this.step(`map:${name}:${hashText(source)}`, source, Math.ceil(count / 256),
+    return this.step(`map:${name}:${hashShaderText(source)}`, source, Math.ceil(count / 256),
       bindings.map((b, k) => (used[k] ? b.buffer : null)), u, name);
   }
 

@@ -21,6 +21,25 @@ function subnormalHalf(mantissa, exponent) {
   return half;
 }
 
+/**
+ * One float16's bits to a number (exact in float32/float64 for every pattern).
+ */
+export function halfToFloat(bits) {
+  const sign = (bits & 0x8000) << 16;
+  const exponent = (bits >>> 10) & 0x1f;
+  const mantissa = bits & 0x3ff;
+  if (exponent === 0) {
+    const magnitude = mantissa * 2 ** -24;
+    return sign === 0 ? magnitude : -magnitude;
+  }
+  if (exponent === 0x1f) {
+    scratchUint[0] = sign | 0x7f800000 | (mantissa === 0 ? 0 : 0x400000);
+    return scratchFloat[0];
+  }
+  scratchUint[0] = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
+  return scratchFloat[0];
+}
+
 export function numberToFloat16(value) {
   scratchFloat[0] = value;
   const bits = scratchUint[0];
@@ -65,6 +84,11 @@ export function numberToFloat16(value) {
  * the two to each other wherever both exist.
  */
 const hasNativeFloat16 = typeof globalThis.Float16Array === "function";
+// V8 12.x (Node 22 --js-float16array) has not yet lowered Float16Array indexed
+// stores in TurboFan (~104 ms/8M vs 9.4 ms for TypedArray.set); V8 13+ / Chrome
+// inlines them (~4.4 ms). Keep the unrolled loop where indexed stores are fast.
+const v8Major = Number(globalThis.process?.versions?.v8?.split(".")[0]);
+const fastIndexedFloat16 = hasNativeFloat16 && !(v8Major > 0 && v8Major < 13);
 
 export function float32ToFloat16Array(values) {
   if (hasNativeFloat16) {
@@ -199,7 +223,9 @@ export function fitsFloat16(values) {
  * about 319 million floats on the way to a session's first fold.
  */
 export function writeInto(target, source, offset) {
-  if (!hasNativeFloat16 || !(target instanceof globalThis.Float16Array)) {
+  if (!fastIndexedFloat16
+    || !(target instanceof globalThis.Float16Array)
+    || source instanceof globalThis.Float16Array) {
     target.set(source, offset);
     return;
   }
