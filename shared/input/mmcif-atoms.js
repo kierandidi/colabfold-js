@@ -90,6 +90,7 @@ function splitFields(line) {
   while (i < n) {
     const c = line[i];
     if (isSpace(line.charCodeAt(i))) { i += 1; continue; }
+    if (c === "#") break;
     if (c === "'" || c === '"') {
       let close = line.indexOf(c, i + 1);
       while (close >= 0 && close + 1 < n && !isSpace(line.charCodeAt(close + 1))) close = line.indexOf(c, close + 1);
@@ -183,14 +184,27 @@ export function parseCIFAtoms(text) {
     const pending = [];
     while (at.pos <= text.length) {
       const raw = nextRawLine(text, at);
+      let stopAfterFlush = false;
       if (raw[0] === ";") {
         const parts = [raw.slice(1).replace(/\r$/, "")];
+        let afterClose = "";
         while (at.pos <= text.length) {
           const next = nextRawLine(text, at);
-          if (next[0] === ";") break;
+          if (next[0] === ";") {
+            afterClose = trimView(next.slice(1));
+            break;
+          }
           parts.push(next.replace(/\r$/, ""));
         }
         pending.push(parts.join("\n").trim());
+        if (afterClose !== "" && afterClose[0] !== "#") {
+          if (isLoopTerminator(afterClose)) {
+            stopAfterFlush = true;
+          } else {
+            const fields = splitFields(afterClose);
+            for (let f = 0; f < fields.length; f += 1) pending.push(fields[f]);
+          }
+        }
       } else {
         const line = trimView(raw);
         if (line === "") {
@@ -234,6 +248,7 @@ export function parseCIFAtoms(text) {
           entity: pick(row, "label_entity_id", ""),
         });
       }
+      if (stopAfterFlush) break;
     }
     return atoms;
   }

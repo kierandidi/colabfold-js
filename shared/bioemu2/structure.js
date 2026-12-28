@@ -68,7 +68,7 @@ export function bioemu2Pdb(atomKeys, topology, coords, { bFactors, links } = {})
   const bonds = (links ?? []).map((pair) => pair.map(([chain, residue, atom]) => [
     pdbChainOf(chain),
     Math.min(99999, Math.max(-999, Math.trunc(residue))),
-    String(atom).slice(0, 4).trim(),
+    String(atom).trim().slice(0, 4),
   ]));
   return `${[...pdbLinkRecords(lines, bonds), ...lines].join("\n")}\n`;
 }

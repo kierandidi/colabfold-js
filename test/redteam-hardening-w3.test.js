@@ -188,6 +188,8 @@ describe("CJW3-9: BioEmu2 potential schedules and potentialSpecs validation", ()
     assert.equal(linear(0.5, 0.5, 1, 2)(0.5), 1);
     assert.equal(exponential(1, 5, 800)(1), 5);
     assert.ok(Number.isFinite(exponential(1, 5, 800)(0.999)));
+    assert.equal(exponential(1, 5, 1e-20)(0.5), 3);
+    assert.equal(exponential(1, 5, 1e-320)(0.5), 3);
     assert.throws(() => piecewise([0.4], [1]), /values\.length === thresholds\.length \+ 1/);
   });
 
@@ -198,6 +200,10 @@ describe("CJW3-9: BioEmu2 potential schedules and potentialSpecs validation", ()
       { potentials: [null] },
       { potentials: [{}] },
       { potentials: [{ _target_: "x.ChiralAtomPotential", parameters: { buffer: {} } }] },
+      { potentials: [{ _target_: "x.ChiralAtomPotential", parameters: { buffer: [0.5] } }] },
+      { potentials: [{ _target_: "x.ChiralAtomPotential", parameters: { buffer: { _target_: "x.toString" } } }] },
+      { potentials: [{ _target_: "x.ChiralAtomPotential", parameters: { buffer: "0.5" } }] },
+      { potentials: [{ _target_: "x.ChiralAtomPotential", parameters: { buffer: NaN } }] },
     ];
     for (const raw of badInputs) {
       assert.throws(
@@ -209,9 +215,10 @@ describe("CJW3-9: BioEmu2 potential schedules and potentialSpecs validation", ()
 });
 
 describe("CJW3-10: parseSimpleYaml flow mappings, nested flow lists, prototype keys, escaped quotes", () => {
-  it("parses flow-mapping list items, nested flow lists, Object.prototype keys, and '' escapes", () => {
+  it("parses flow-mapping list items, nested flow lists, quoted colons/escapes, Object.prototype keys, and '' escapes", () => {
     assert.deepEqual(parseSimpleYaml("items:\n  - {a: 1, b: 2}\n"), { items: [{ a: 1, b: 2 }] });
     assert.deepEqual(parseSimpleYaml("x: [1, [2, 3]]\n"), { x: [1, [2, 3]] });
+    assert.deepEqual(parseSimpleYaml('m: {"a:b": 1, "c,\\"d": "e\\"f"}\n'), { m: { "a:b": 1, 'c,"d': 'e"f' } });
     const proto = parseSimpleYaml("toString: 1\nconstructor: 2\n");
     assert.equal(proto.toString, 1);
     assert.equal(proto.constructor, 2);
@@ -287,7 +294,7 @@ describe("CJW3-14: AF3 steering empty binder and non-positive beta", () => {
 });
 
 describe("CJW3-15: weightedRigidAlign overflow prevention on large coordinates", () => {
-  it("aligns large Float64 and Float32 coordinates without H / H^T H overflow", () => {
+  it("aligns large Float64 coordinates and large weights without centre / H / H^T H overflow", () => {
     const x64 = new Float64Array([0, 0, 0, 1e160, 0, 0, 0, 1e160, 0]);
     const t64 = new Float64Array([0, 0, 0, 0, 1e160, 0, -1e160, 0, 0]);
     const a64 = weightedRigidAlign(x64, t64, new Float64Array([1, 1, 1]), 3);
@@ -295,14 +302,26 @@ describe("CJW3-15: weightedRigidAlign overflow prevention on large coordinates",
     for (let i = 0; i < 9; i += 1) {
       assert.ok(Math.abs(a64[i] - t64[i]) <= 1e-12 * 1e160);
     }
+
+    const xBig = new Float64Array([0, 0, 0, 1e200, 0, 0, 0, 1e200, 0]);
+    const tBig = new Float64Array([0, 0, 0, 0, 1e200, 0, -1e200, 0, 0]);
+    const aBig = weightedRigidAlign(xBig, tBig, new Float64Array([1e200, 1e200, 1e200]), 3);
+    assert.ok(aBig.every(Number.isFinite));
+    for (let i = 0; i < 9; i += 1) {
+      assert.ok(Math.abs(aBig[i] - tBig[i]) <= 1e-12 * 1e200);
+    }
   });
 });
 
 describe("CJW3-16: rfd4p CIF tokenizer, multi-block stop, and _struct_conn '?' symmetry", () => {
-  it("keeps mid-token '#' intact and stops at the second data_ block", () => {
+  it("keeps mid-token '#' intact and stops at lowercase or uppercase second data_ blocks after loops", () => {
     const block = parseCifBlock("data_a\n_chem.name foo#bar\n_cell.length_a 10.0\ndata_b\n_cell.length_a 20.0\n");
     assert.deepEqual(block.chem.name, ["foo#bar"]);
     assert.deepEqual(block.cell.length_a, ["10.0"]);
+
+    const upper = parseCifBlock("DATA_FIRST\nLOOP_\n_item.k\n_item.v\na 1\nDATA_SECOND\n_item.k\nb\n");
+    assert.deepEqual(upper.item.k, ["a"]);
+    assert.deepEqual(upper.item.v, ["1"]);
   });
 
   it("extracts covalent _struct_conn bonds with '?' symmetry and '.' seq_id", () => {
@@ -393,7 +412,7 @@ describe("CJW3-17: rfd4p output.js PDB/CIF formatting and multi-model parsing", 
 });
 
 describe("CJW3-18: parseCIFAtoms skips non-finite coords, returns NaN for '?' resSeq, reads semicolon fields", () => {
-  it("handles missing coords, missing seq_id, and semicolon-delimited _atom_site values", () => {
+  it("handles missing coords, missing seq_id, inline '#' comments, and trailing fields after closing ';'", () => {
     const cif = [
       "data_t",
       "loop_",
@@ -406,18 +425,20 @@ describe("CJW3-18: parseCIFAtoms skips non-finite coords, returns NaN for '?' re
       "_atom_site.Cartn_y",
       "_atom_site.Cartn_z",
       "ATOM CA ALA A 1 . ? 3.0",
-      "ATOM CB ALA A ? 1.0 2.0 3.0",
+      "ATOM CB ALA A ? 1.0 2.0 3.0 # inline comment must not shift next row",
       "ATOM",
       ";N",
-      ";",
-      "ALA A 2 4.0 5.0 6.0",
+      "; ALA A 2 4.0 5.0 6.0 # trailing fields and comment after semicolon",
+      "ATOM C#1 ALA A 3 7.0 8.0 9.0",
     ].join("\n");
     const atoms = parseCIFAtoms(cif);
-    assert.equal(atoms.length, 2);
+    assert.equal(atoms.length, 3);
     assert.equal(atoms[0].name, "CB");
     assert.ok(Number.isNaN(atoms[0].resSeq));
     assert.equal(atoms[1].name, "N");
     assert.equal(atoms[1].resSeq, 2);
+    assert.equal(atoms[2].name, "C#1");
+    assert.equal(atoms[2].resSeq, 3);
   });
 });
 

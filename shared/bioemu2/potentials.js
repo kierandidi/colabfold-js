@@ -24,7 +24,9 @@ export const exponential = (start, end, alpha) => (t) => {
     const em = Math.exp(-alpha);
     return start + ((end - start) * (Math.exp(alpha * (t - 1)) - em)) / (1 - em);
   }
-  return start + ((end - start) * (Math.exp(alpha * t) - 1)) / (ea - 1);
+  const denom = Math.expm1(alpha);
+  if (denom === 0) return start + (end - start) * t;
+  return start + ((end - start) * Math.expm1(alpha * t)) / denom;
 };
 export const piecewise = (thresholds, values) => {
   if (!Array.isArray(thresholds) || !Array.isArray(values) || values.length !== thresholds.length + 1) {
@@ -103,10 +105,12 @@ export function potentialSpecs(raw) {
           throw new Error(`${kind} parameters[${k}] schedule needs a string _target_`);
         }
         const name = schedule.split(".").pop();
-        if (!(name in SCHEDULES)) throw new Error(`unknown schedule ${name}`);
+        if (!Object.hasOwn(SCHEDULES, name)) throw new Error(`unknown schedule ${name}`);
         params[k] = SCHEDULES[name](args);
-      } else {
+      } else if (typeof v === "number" && Number.isFinite(v)) {
         params[k] = v;
+      } else {
+        throw new Error(`${kind} parameters[${k}] must be a finite number or schedule mapping`);
       }
     }
     for (const need of REQUIRED[kind] ?? []) if (!(need in params)) throw new Error(`${kind} needs parameters[${need}]`);

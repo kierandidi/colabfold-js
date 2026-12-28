@@ -284,7 +284,7 @@ export function parseCifBlock(cifText) {
       i++;
       continue;
     }
-    if (!tok.quoted && tok.value === 'loop_') {
+    if (!tok.quoted && tok.value.toLowerCase() === 'loop_') {
       i++;
       const headers = [];
       while (i < n && !tokens[i].quoted && tokens[i].value.startsWith('_')) {
@@ -300,8 +300,12 @@ export function parseCifBlock(cifText) {
       if (nCols === 0) continue;
       while (i < n) {
         const t = tokens[i];
-        if (!t.quoted && (t.value === 'loop_' || t.value.startsWith('_') || t.value.startsWith('data_'))) {
-          break;
+        if (!t.quoted) {
+          const low = t.value.toLowerCase();
+          if (low === 'loop_' || low.startsWith('_') || low.startsWith('data_')
+            || low === 'stop_' || low === 'global_' || low.startsWith('save_')) {
+            break;
+          }
         }
         for (let c = 0; c < nCols && i < n; c++, i++) {
           const h = headers[c];

@@ -11,14 +11,15 @@
  *             thresholds: [0.4]
  *             values: [0.125, 0.0]
  *
- * Block mappings, block sequences of mappings (`- key: value`), flow lists of
- * scalars (`[0.4, 0.6]`), flat flow mappings (`{guidance_weight: 0.3}`), scalars (numbers, true/false, null/~, plain and
- * quoted strings) and `#` comments - every construct the vendor's own preset
- * files and its README use. Anything else (anchors, multi-line strings, nested
- * flow collections, tabs) is REFUSED by name rather than half-read, because a
- * potential whose parameter silently became a string is a steering run that
- * did not do what its file says. potentialSpecs() in potentials.js then reads
- * the result exactly as af3-any-model's load_potentials does.
+ * Block mappings, block sequences of mappings (`- key: value`), flow lists
+ * (`[0.4, 0.6]`) and flow mappings (`{guidance_weight: 0.3}`, including nested
+ * flow collections), scalars (numbers, true/false, null/~, plain and quoted
+ * strings) and `#` comments - every construct the vendor's own preset files
+ * and its README use. Anything else (anchors, multi-line strings, tabs) is
+ * REFUSED by name rather than half-read, because a potential whose parameter
+ * silently became a string is a steering run that did not do what its file
+ * says. potentialSpecs() in potentials.js then reads the result exactly as
+ * af3-any-model's load_potentials does.
  */
 
 function splitFlow(inner, where) {
@@ -29,6 +30,7 @@ function splitFlow(inner, where) {
   for (let i = 0; i < inner.length; i += 1) {
     const c = inner[i];
     if (quote) {
+      if (quote === '"' && c === "\\") { i += 1; continue; }
       if (c === quote) {
         if (quote === "'" && inner[i + 1] === "'") { i += 1; continue; }
         quote = null;
@@ -51,8 +53,29 @@ function splitFlow(inner, where) {
   return parts;
 }
 
+function findFlowColon(part) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < part.length; i += 1) {
+    const c = part[i];
+    if (quote) {
+      if (quote === '"' && c === "\\") { i += 1; continue; }
+      if (c === quote) {
+        if (quote === "'" && part[i + 1] === "'") { i += 1; continue; }
+        quote = null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "[" || c === "{") depth += 1;
+    else if (c === "]" || c === "}") depth -= 1;
+    else if (c === ":" && depth === 0) return i;
+  }
+  return -1;
+}
+
 function unquoteScalar(t) {
-  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1);
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1).replace(/\\(["\\])/g, "$1");
   if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replaceAll("''", "'");
   return null;
 }
@@ -72,13 +95,13 @@ function scalar(text, where) {
     return inner === "" ? [] : splitFlow(inner, where).map((v) => scalar(v, where));
   }
   if (t.startsWith("{")) {
-    // a flat flow mapping of scalars, `{guidance_weight: 0.3, buffer: 0.2}`
+    // flow mapping, e.g. `{guidance_weight: 0.3, buffer: 0.2}`
     if (!t.endsWith("}")) throw new Error(`${where}: an unclosed flow mapping`);
     const inner = t.slice(1, -1).trim();
     const out = {};
     if (inner === "") return out;
     for (const part of splitFlow(inner, where)) {
-      const colon = part.indexOf(":");
+      const colon = findFlowColon(part);
       if (colon < 0) throw new Error(`${where}: "${part.trim()}" in a flow mapping is not "key: value"`);
       const rawKey = part.slice(0, colon).trim();
       const key = unquoteScalar(rawKey) ?? rawKey;
@@ -96,7 +119,14 @@ function uncomment(line) {
   let quote = null;
   for (let i = 0; i < line.length; i += 1) {
     const c = line[i];
-    if (quote) { if (c === quote) quote = null; continue; }
+    if (quote) {
+      if (quote === '"' && c === "\\") { i += 1; continue; }
+      if (c === quote) {
+        if (quote === "'" && line[i + 1] === "'") { i += 1; continue; }
+        quote = null;
+      }
+      continue;
+    }
     if (c === '"' || c === "'") quote = c;
     else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
   }

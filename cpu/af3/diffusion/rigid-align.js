@@ -11,18 +11,28 @@
  * inside out.
  */
 export function weightedRigidAlign(x, target, weights, atoms) {
+  let maxW = 0;
+  for (let atom = 0; atom < atoms; atom += 1) {
+    const aw = Math.abs(weights[atom]);
+    if (aw > maxW) maxW = aw;
+  }
+  const invW = maxW > 0 ? 1 / maxW : 0;
+
   let total = 0;
   const centre = [0, 0, 0];
   const centreTarget = [0, 0, 0];
-  for (let atom = 0; atom < atoms; atom += 1) {
-    const w = weights[atom];
-    total += w;
-    for (let axis = 0; axis < 3; axis += 1) {
-      centre[axis] += w * x[atom * 3 + axis];
-      centreTarget[axis] += w * target[atom * 3 + axis];
+  if (invW > 0) {
+    for (let atom = 0; atom < atoms; atom += 1) {
+      const w = weights[atom] * invW;
+      total += w;
+      for (let axis = 0; axis < 3; axis += 1) {
+        centre[axis] += w * x[atom * 3 + axis];
+        centreTarget[axis] += w * target[atom * 3 + axis];
+      }
     }
   }
-  const by = 1 / Math.max(total, 1e-8);
+  const denom = Math.max(total, 1e-8 * invW);
+  const by = denom > 0 ? 1 / denom : 0;
   for (let axis = 0; axis < 3; axis += 1) {
     centre[axis] *= by;
     centreTarget[axis] *= by;
@@ -32,22 +42,19 @@ export function weightedRigidAlign(x, target, weights, atoms) {
   // Normalize centered coordinates and weights before accumulating H (and H before
   // H^T H) so large coordinates/weights cannot overflow to Infinity/NaN; the optimal
   // rotation R is invariant to positive scalar rescaling.
-  let maxW = 0;
   let scaleX = 0;
   let scaleTarget = 0;
-  for (let atom = 0; atom < atoms; atom += 1) {
-    const w = weights[atom];
-    if (w === 0) continue;
-    const aw = Math.abs(w);
-    if (aw > maxW) maxW = aw;
-    for (let i = 0; i < 3; i += 1) {
-      const dx = Math.abs(x[atom * 3 + i] - centre[i]);
-      const dt = Math.abs(target[atom * 3 + i] - centreTarget[i]);
-      if (dx > scaleX) scaleX = dx;
-      if (dt > scaleTarget) scaleTarget = dt;
+  if (invW > 0) {
+    for (let atom = 0; atom < atoms; atom += 1) {
+      if (weights[atom] === 0) continue;
+      for (let i = 0; i < 3; i += 1) {
+        const dx = Math.abs(x[atom * 3 + i] - centre[i]);
+        const dt = Math.abs(target[atom * 3 + i] - centreTarget[i]);
+        if (dx > scaleX) scaleX = dx;
+        if (dt > scaleTarget) scaleTarget = dt;
+      }
     }
   }
-  const invW = maxW > 0 ? 1 / maxW : 0;
   const invX = scaleX > 0 ? 1 / scaleX : 0;
   const invTarget = scaleTarget > 0 ? 1 / scaleTarget : 0;
 
