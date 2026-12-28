@@ -132,7 +132,7 @@ export function superpose(model, truth) {
     const moved = place(a);
     const dev = Math.hypot(moved[0] - b[0], moved[1] - b[1], moved[2] - b[2]);
     deviations.push(dev);
-    if (dev > maxDev) maxDev = dev;
+    maxDev = Math.max(maxDev, dev);
     const ratio = dev / d0;
     tm += 1 / (1 + ratio * ratio);
   }

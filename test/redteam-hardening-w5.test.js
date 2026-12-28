@@ -590,6 +590,18 @@ describe("W5P-13: tools/gpu/superpose.js enforces proper SO(3) rotation, handles
     assert.ok(res.rmsd < 1e-12 * scale, `expected near-zero relative rmsd, got ${res.rmsd}`);
     assert.ok(Number.isFinite(res.tm), `expected finite tm, got ${res.tm}`);
   });
+
+  it("propagates NaN coordinates into rmsd instead of returning 0", () => {
+    const target = [[0, 0, 0], [3, 0, 0], [0, 4, 0], [1, 1, 5]];
+    const withNan = [[NaN, 0, 0], [3, 0, 0], [0, 4, 0], [1, 1, 5]];
+    const resNan = gpuSuperpose(withNan, target);
+    assert.ok(Number.isNaN(resNan.rmsd), `expected NaN rmsd, got ${resNan.rmsd}`);
+    assert.ok(Number.isNaN(resNan.tm), `expected NaN tm, got ${resNan.tm}`);
+
+    const withNanAndInf = [[NaN, 0, 0], [Infinity, 0, 0], [0, 4, 0], [1, 1, 5]];
+    const resMix = gpuSuperpose(withNanAndInf, target);
+    assert.ok(Number.isNaN(resMix.rmsd), `expected NaN rmsd on NaN+Inf, got ${resMix.rmsd}`);
+  });
 });
 
 describe("W5P-15 & W5P-16: tokenFrameMask dead ligand atoms and reduceTmScore NaN propagation", () => {
