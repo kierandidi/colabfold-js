@@ -187,7 +187,7 @@ ${Array.from({ length: OPM_PROJECT_ROWS }, (_, r) => `    let row_in_${r} = firs
     }
     let mean = total / f32(C_M);
     ${variance === "fast"
-      ? "let variance = squares / f32(C_M) - mean * mean;"
+      ? "let variance = max(squares / f32(C_M) - mean * mean, 0.0);"
       : `var variance = 0.0;
     for (var c = 0u; c < C_M; c += 1u) {
       let d = normalized_rows[base + c] - mean;

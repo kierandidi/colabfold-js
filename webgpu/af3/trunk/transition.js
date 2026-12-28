@@ -450,7 +450,7 @@ ${channels % WORKGROUP === 0 && WORKGROUP <= 128 ? (() => {
     }
     let mean = reduce_a[0] / ${vector}(f32(CHANNELS));
     ${variance === "fast"
-      ? `let variance = reduce_b[0] / ${vector}(f32(CHANNELS)) - mean * mean;`
+      ? `let variance = max(reduce_b[0] / ${vector}(f32(CHANNELS)) - mean * mean, ${zero});`
       : `var centered_total = ${zero};
     for (var c = local; c < CHANNELS; c += WORKGROUP) {
       var d: ${vector};
@@ -1019,7 +1019,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
     }
     let mean = row_total / f32(CHANNELS);
     ${fastVariance
-      ? "let variance = row_squares / f32(CHANNELS) - mean * mean;"
+      ? "let variance = max(row_squares / f32(CHANNELS) - mean * mean, 0.0);"
       : `var variance = 0.0;
     for (var c = 0u; c < CHANNELS; c += 1u) {
       let d = tile[slot * CHANNELS + c] - mean;

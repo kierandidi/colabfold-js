@@ -75,7 +75,7 @@ ${variance === "fast" ? `  float totalSquares = 0.0;
     totalSquares += v * v;
   }
   float mean = total / float(CHANNELS);
-  float inverseStd = inversesqrt(totalSquares / float(CHANNELS) - mean * mean + epsilon);`
+  float inverseStd = inversesqrt(max(totalSquares / float(CHANNELS) - mean * mean, 0.0) + epsilon);`
     : `  for (int c = 0; c < CHANNELS; ++c) total += fetch1(xTex, base + c);
   float mean = total / float(CHANNELS);
   float spread = 0.0;
@@ -146,7 +146,7 @@ ${variance === "fast"
     totalSquares += dot(v, v);
   }
   float mean = total / float(CHANNELS);
-  float inverseStd = inversesqrt(totalSquares / float(CHANNELS) - mean * mean + epsilon);`
+  float inverseStd = inversesqrt(max(totalSquares / float(CHANNELS) - mean * mean, 0.0) + epsilon);`
     : `  float total = 0.0;
   for (int i = 0; i < CH4; ++i) {
     vec4 v = fetch4(xTex, base + i);
@@ -207,7 +207,7 @@ ${variance === "fast"
     totalSquares += dot(v, v);
   }
   float mean = total / float(CHANNELS);
-  float inverseStd = inversesqrt(totalSquares / float(CHANNELS) - mean * mean + epsilon);`
+  float inverseStd = inversesqrt(max(totalSquares / float(CHANNELS) - mean * mean, 0.0) + epsilon);`
     : `  float total = 0.0;
   for (int i = 0; i < CH4; ++i) {
     vec4 v = fetch4(xTex, base + i);

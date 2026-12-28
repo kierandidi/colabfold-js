@@ -168,7 +168,7 @@ const W_OUT: u32 = ${offsets.outputLinear ?? 0}u;
 `;
 
   const varianceCode = (count, read) => variance === "fast"
-    ? `let variance = squares / f32(${count}) - mean * mean;`
+    ? `let variance = max(squares / f32(${count}) - mean * mean, 0.0);`
     : `var variance = 0.0;
   for (var c = 0u; c < ${count}; c += 1u) {
     let d = ${read} - mean;

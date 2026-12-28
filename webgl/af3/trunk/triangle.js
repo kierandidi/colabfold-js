@@ -236,7 +236,7 @@ void main() {
   }
   // AF3's fast variance, as everywhere else in this trunk.
   float mean = total / float(C);
-  float inverseStd = inversesqrt(totalSquares / float(C) - mean * mean + epsilon);
+  float inverseStd = inversesqrt(max(totalSquares / float(C) - mean * mean, 0.0) + epsilon);
   result = (mine - mean) * inverseStd * fetch4(scaleTex, group) + fetch4(offsetTex, group);
 }`);
 
@@ -362,7 +362,7 @@ void main() {
   }
   // AF3's fast variance, as everywhere else in this trunk.
   float mean = total / float(C);
-  float inverseStd = inversesqrt(totalSquares / float(C) - mean * mean + epsilon);
+  float inverseStd = inversesqrt(max(totalSquares / float(C) - mean * mean, 0.0) + epsilon);
   result = (mine - mean) * inverseStd * fetch4(scaleTex, group) + fetch4(offsetTex, group);
 }`);
 

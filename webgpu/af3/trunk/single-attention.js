@@ -264,7 +264,7 @@ ${vec4Rows ? `  let row_0 = min(token, N - 1u);
   }
   let mean = reduce_a[0] / f32(CHANNELS);
   ${variance === "fast"
-    ? "let variance = reduce_b[0] / f32(CHANNELS) - mean * mean;"
+    ? "let variance = max(reduce_b[0] / f32(CHANNELS) - mean * mean, vec4<f32>(0.0));"
     : `var centered = vec4<f32>(0.0);
   for (var c = local; c < CHANNELS; c += ${projectLanes}u) {
     let d = vec4<f32>(single[base_0 + c], single[base_1 + c], single[base_2 + c], single[base_3 + c]) - mean;
@@ -312,7 +312,7 @@ ${vec4Rows ? `  let row_0 = min(token, N - 1u);
   }
   let mean = reduce_a[0] / f32(CHANNELS);
   ${variance === "fast"
-    ? "let variance = reduce_b[0] / f32(CHANNELS) - mean * mean;"
+    ? "let variance = max(reduce_b[0] / f32(CHANNELS) - mean * mean, 0.0);"
     : `var centered = 0.0;
   for (var c = local; c < CHANNELS; c += ${projectLanes}u) {
     let d = single[base + c] - mean;

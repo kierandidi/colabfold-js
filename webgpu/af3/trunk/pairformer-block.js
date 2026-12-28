@@ -201,7 +201,7 @@ ${Array.from({ length: unroll }, (_, u) => `    {
   }
   let mean = total / f32(CHANNELS);
   ${variance === "fast"
-    ? "let variance = squares / f32(CHANNELS) - mean * mean;"
+    ? "let variance = max(squares / f32(CHANNELS) - mean * mean, 0.0);"
     : `var variance = 0.0;
   for (var c0 = 0u; c0 < CHANNELS; c0 += ${unroll}u) {
 ${Array.from({ length: unroll }, (_, u) => `    {

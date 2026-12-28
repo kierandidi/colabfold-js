@@ -285,7 +285,7 @@ const EPSILON: f32 = ${epsilon};
 `;
 
   const varianceCode = (count, read) => variance === "fast"
-    ? `let variance = squares / f32(${count}) - mean * mean;`
+    ? `let variance = max(squares / f32(${count}) - mean * mean, 0.0);`
     : `var variance = 0.0;
   for (var c = 0u; c < ${count}; c += 1u) {
     let d = ${read} - mean;
@@ -488,7 +488,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   if (local < 1u) { reduce_a[local] += reduce_a[local + 1u]; reduce_b[local] += reduce_b[local + 1u]; }
   workgroupBarrier();
   let mean = reduce_a[0] / f32(TARGET_WIDTH);
-  let variance = reduce_b[0] / f32(TARGET_WIDTH) - mean * mean;
+  let variance = max(reduce_b[0] / f32(TARGET_WIDTH) - mean * mean, 0.0);
   let inverse = inverseSqrt(variance + EPSILON);
   workgroupBarrier();
   for (var f = local; f < TARGET_WIDTH; f += 64u) {
@@ -660,7 +660,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   if (local < 1u) { reduce_a[local] += reduce_a[local + 1u]; reduce_b[local] += reduce_b[local + 1u]; }
   workgroupBarrier();
   let mean = reduce_a[0] / f32(C_Z);
-  let variance = reduce_b[0] / f32(C_Z) - mean * mean;
+  let variance = max(reduce_b[0] / f32(C_Z) - mean * mean, 0.0);
   let inverse = inverseSqrt(variance + EPSILON);
   workgroupBarrier();
 
@@ -1023,7 +1023,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   let mean = reduce_a[0] / f32(C_S);
   let squares_total = reduce_b[0];
   ${variance === "fast"
-    ? "let variance = squares_total / f32(C_S) - mean * mean;"
+    ? "let variance = max(squares_total / f32(C_S) - mean * mean, 0.0);"
     : `var centered = 0.0;
   for (var c = local; c < C_S; c += 64u) {
     let d = single[base + c] - mean;

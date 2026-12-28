@@ -312,7 +312,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   workgroupBarrier();
   let mean = reduce_a[0] / f32(C_Z);
   ${variance === "fast"
-    ? "let variance = reduce_b[0] / f32(C_Z) - mean * mean;"
+    ? "let variance = max(reduce_b[0] / f32(C_Z) - mean * mean, 0.0);"
     : `var centered = 0.0;
   for (var c = local; c < C_Z; c += 64u) {
     let d = previous[base + c] - mean;
@@ -506,7 +506,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   workgroupBarrier();
   let mean = reduce_a[0] / f32(C_S);
   ${variance === "fast"
-    ? "let variance = reduce_b[0] / f32(C_S) - mean * mean;"
+    ? "let variance = max(reduce_b[0] / f32(C_S) - mean * mean, 0.0);"
     : `var centered = 0.0;
   for (var c = local; c < C_S; c += 64u) {
     let d = previous[base + c] - mean;

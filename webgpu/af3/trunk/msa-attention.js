@@ -84,7 +84,7 @@ fn logistic(value: f32) -> f32 { return 1.0 / (1.0 + exp(-value)); }
 `;
 
   const varianceCode = (count, read) => variance === "fast"
-    ? `let variance = squares / f32(${count}) - mean * mean;`
+    ? `let variance = max(squares / f32(${count}) - mean * mean, 0.0);`
     : `var variance = 0.0;
   for (var c = 0u; c < ${count}; c += 1u) {
     let d = ${read} - mean;
@@ -256,7 +256,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   }
   let mean = reduce_a[0] / f32(C_M);
   ${variance === "fast"
-    ? "let variance = reduce_b[0] / f32(C_M) - mean * mean;"
+    ? "let variance = max(reduce_b[0] / f32(C_M) - mean * mean, 0.0);"
     : `workgroupBarrier();
   var centred = 0.0;
   for (var c = local; c < C_M; c += 64u) {
@@ -342,7 +342,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   }
 ${variance === "fast" ? `  if (local < PROJECT_ROWS) {
     let mean = reduce_a[local * 64u] / f32(C_M);
-    let variance = reduce_b[local * 64u] / f32(C_M) - mean * mean;
+    let variance = max(reduce_b[local * 64u] / f32(C_M) - mean * mean, 0.0);
     stats[local] = vec2<f32>(mean, inverseSqrt(variance + EPSILON));
   }
   workgroupBarrier();` : `  if (local < PROJECT_ROWS) { stats[local] = vec2<f32>(reduce_a[local * 64u] / f32(C_M), 0.0); }

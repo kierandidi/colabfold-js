@@ -77,7 +77,7 @@ export function layerNorm(input, rows, channels, scale, offset) {
       sumSquares += value * value;
     }
     const mean = sum / channels;
-    const variance = sumSquares / channels - mean * mean;
+    const variance = Math.max(0, sumSquares / channels - mean * mean);
     const inverse = 1 / Math.sqrt(variance + EPSILON);
     for (let c = 0; c < channels; c += 1) {
       output[base + c] = (input[base + c] - mean) * inverse * scale[c] + offset[c];
@@ -283,7 +283,7 @@ export function triangleMultiplication(pair, mask, n, channels, direction, weigh
       sumSquares += value * value;
     }
     const mean = sum / channels;
-    const inverse = 1 / Math.sqrt(sumSquares / channels - mean * mean + EPSILON);
+    const inverse = 1 / Math.sqrt(Math.max(0, sumSquares / channels - mean * mean) + EPSILON);
     for (let c = 0; c < channels; c += 1) {
       centred[index * channels + c] =
         (product[c * pairs + index] - mean) * inverse * weights.centerNormScale[c]

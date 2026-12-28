@@ -63,7 +63,7 @@ function varianceCode(variance, count, at) {
     let value = ${at("c")};
     sum_squares += value * value;
   }
-  let variance = sum_squares / f32(${count}) - mean * mean;`;
+  let variance = max(sum_squares / f32(${count}) - mean * mean, 0.0);`;
   }
   return `var variance = 0.0;
   for (var c = 0u; c < ${count}; c += 1u) {
@@ -340,7 +340,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
     }
     let mean = row_total / f32(${count});
     ${fastVariance
-      ? `let variance = row_squares / f32(${count}) - mean * mean;`
+      ? `let variance = max(row_squares / f32(${count}) - mean * mean, 0.0);`
       : `var variance = 0.0;
     for (var c = 0u; c < ${count}; c += 1u) {
       let centered = tile[slot * ${strideExpr} + c] - mean;
