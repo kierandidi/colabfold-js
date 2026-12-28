@@ -93,6 +93,8 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
       // protein chains otherwise)
       chainOfColumn: sequence.split(":").flatMap((chain, index) => (options.msaColumnKinds !== undefined
         || (options.chainKinds?.[index] ?? "protein") === "protein" ? Array(chain.length).fill(index) : [])),
+      expectedQuery: (sequence === "" ? [] : sequence.split(":")).filter((_, index) => options.msaColumnKinds !== undefined
+        || (options.chainKinds?.[index] ?? "protein") === "protein").join("").toUpperCase(),
     });
   // (UNK on an X, as a job made from an mmCIF may list it, modifies nothing: the labs' code reads it as the plain X -
   // unless a bond names its CB or CG, which an X may lack; colabfold-cpp af02576)

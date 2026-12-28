@@ -307,6 +307,16 @@ export function af3MsaFromA3m(alignment, options = {}) {
     if (codeTables !== null && parsed.length !== codeTables.length) {
       throw new Error(`the alignment is ${parsed.length} columns and its chains ${codeTables.length}`);
     }
+    if (options.expectedQuery !== undefined) {
+      if (parsed.length !== options.expectedQuery.length) {
+        throw new Error("MSA query has wrong aligned length");
+      }
+      for (let c = 0; c < parsed.length; c += 1) {
+        if (codeOf(parsed.sequences[0], c) !== codeOf(options.expectedQuery, c)) {
+          throw new Error("MSA query is not its sequence");
+        }
+      }
+    }
     return parsed;
   };
   const paired = parse(texts.paired);

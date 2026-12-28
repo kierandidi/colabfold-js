@@ -152,7 +152,7 @@ export function firstAtomSiteBlock(text) {
     }
     if (found || !ciEq(line, "loop_")) continue;
     const columns = loopColumns(text, at);
-    if (columns.length > 0 && columns[0].startsWith("_atom_site.")) found = true;
+    if (columns.length > 0 && ciStartsWith(columns[0], "_atom_site.")) found = true;
   }
   return found ? text.slice(blockStart) : text;
 }
@@ -165,13 +165,19 @@ export function parseCIFAtoms(text) {
   const atoms = [];
   const at = { pos: 0 };
   for (let columns = nextLoop(text, at); columns !== null; columns = nextLoop(text, at)) {
-    if (columns.length === 0 || !columns[0].startsWith("_atom_site.")) continue;
+    if (columns.length === 0 || !ciStartsWith(columns[0], "_atom_site.")) continue;
     const col = {};
     columns.forEach((c, k) => {
-      const where = c.indexOf("_atom_site.");
-      if (where >= 0 && col[c.slice(where + 11)] === undefined) col[c.slice(where + 11)] = k;
+      const lower = c.toLowerCase();
+      const where = lower.indexOf("_atom_site.");
+      if (where >= 0 && col[lower.slice(where + 11)] === undefined) col[lower.slice(where + 11)] = k;
     });
     const pick = (row, key, fallback = "") => (col[key] === undefined ? fallback : row[col[key]]);
+    const pickPresent = (row, key, fallback = "") => {
+      if (col[key] === undefined) return fallback;
+      const value = row[col[key]];
+      return value === "" || value === "." || value === "?" ? fallback : value;
+    };
 
     let firstModel = null;
     while (at.pos <= text.length) {
@@ -180,26 +186,26 @@ export function parseCIFAtoms(text) {
       const row = splitFields(line);
       if (row.length === 0 || row.length < columns.length) continue;
 
-      const model = pick(row, "pdbx_PDB_model_num", "1");
+      const model = pick(row, "pdbx_pdb_model_num", "1");
       if (firstModel === null) firstModel = model;
       if (model !== firstModel) break;
 
-      const iCode = pick(row, "pdbx_PDB_ins_code", "");
+      const iCode = pick(row, "pdbx_pdb_ins_code", "");
       const altLoc = pick(row, "label_alt_id", "");
       atoms.push({
-        hetero: pick(row, "group_PDB", "ATOM") === "HETATM",
-        name: pick(row, "auth_atom_id", pick(row, "label_atom_id", "")),
+        hetero: pick(row, "group_pdb", "ATOM") === "HETATM",
+        name: pickPresent(row, "auth_atom_id", pickPresent(row, "label_atom_id", "")),
         altLoc: altLoc === "." || altLoc === "?" ? "" : altLoc,
-        resName: pick(row, "auth_comp_id", pick(row, "label_comp_id", "")).toUpperCase(),
-        chain: pick(row, "auth_asym_id", pick(row, "label_asym_id", "A")),
-        resSeq: parseInt(pick(row, "auth_seq_id", pick(row, "label_seq_id", "0")), 10),
+        resName: pickPresent(row, "auth_comp_id", pickPresent(row, "label_comp_id", "")).toUpperCase(),
+        chain: pickPresent(row, "auth_asym_id", pickPresent(row, "label_asym_id", "A")),
+        resSeq: parseInt(pickPresent(row, "auth_seq_id", pickPresent(row, "label_seq_id", "0")), 10),
         // (the position in the entity's FULL sequence, unresolved residues counted - what an AF3 job's
         // templateIndices index; NaN where the file has none)
         labelSeq: parseInt(pick(row, "label_seq_id", "."), 10),
         iCode: iCode === "." || iCode === "?" ? "" : iCode,
-        x: parseFloat(pick(row, "Cartn_x", "0")),
-        y: parseFloat(pick(row, "Cartn_y", "0")),
-        z: parseFloat(pick(row, "Cartn_z", "0")),
+        x: parseFloat(pick(row, "cartn_x", "0")),
+        y: parseFloat(pick(row, "cartn_y", "0")),
+        z: parseFloat(pick(row, "cartn_z", "0")),
         occupancy: parseFloat(pick(row, "occupancy", "1")) || 0,
         element: pick(row, "type_symbol", "").toUpperCase(),
         entity: pick(row, "label_entity_id", ""),
@@ -221,9 +227,10 @@ export function parseCIFPolySeq(text) {
   const out = new Map();
   const at = { pos: 0 };
   for (let columns = nextLoop(text, at); columns !== null; columns = nextLoop(text, at)) {
-    if (columns.length === 0 || !columns[0].startsWith("_entity_poly_seq.")) continue;
-    const ce = columns.lastIndexOf("_entity_poly_seq.entity_id"), cn = columns.lastIndexOf("_entity_poly_seq.num");
-    const cm = columns.lastIndexOf("_entity_poly_seq.mon_id");
+    if (columns.length === 0 || !ciStartsWith(columns[0], "_entity_poly_seq.")) continue;
+    const lower = columns.map((c) => c.toLowerCase());
+    const ce = lower.lastIndexOf("_entity_poly_seq.entity_id"), cn = lower.lastIndexOf("_entity_poly_seq.num");
+    const cm = lower.lastIndexOf("_entity_poly_seq.mon_id");
     if (ce < 0 || cn < 0 || cm < 0) continue;
     const seen = new Set();
     while (at.pos <= text.length) {

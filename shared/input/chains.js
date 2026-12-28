@@ -623,9 +623,41 @@ export function rowAlignBySpecies(picked, refusesUnequal, paired, unpaired) {
  * @param {readonly string[]} chainKinds "protein" | "rna" | "dna", one per chain
  * @returns {{alignment: {unpaired: ?string, paired: ?string}, msaColumnKinds: string[]}}
  */
+const PROTEIN_QUERY_MAP = {
+  A: "A", R: "R", N: "N", D: "D", C: "C", Q: "Q", E: "E", G: "G", H: "H", I: "I",
+  L: "L", K: "K", M: "M", F: "F", P: "P", S: "S", T: "T", W: "W", Y: "Y", V: "V",
+  X: "X", "-": "-", B: "D", Z: "E", U: "C", J: "X", O: "X",
+};
+const RNA_QUERY_BASES = new Set(["A", "G", "C", "U", "-"]);
+const DNA_QUERY_BASES = new Set(["A", "G", "C", "T", "-"]);
+
+function canonicalQueryLetter(ch, kind) {
+  if (kind === "rna") return RNA_QUERY_BASES.has(ch) ? ch : "?";
+  if (kind === "dna") return DNA_QUERY_BASES.has(ch) ? ch : "?";
+  return PROTEIN_QUERY_MAP[ch] ?? "X";
+}
+
+function checkChainA3mQuery(text, expected, kind) {
+  if (!text || text.trim() === "") return;
+  const parsed = parseA3m(text, { anyLetter: kind !== "protein" });
+  if (parsed.length !== expected.length) throw new Error("MSA query has wrong aligned length");
+  const query = parsed.sequences[0];
+  const want = expected.toUpperCase();
+  for (let c = 0; c < parsed.length; c += 1) {
+    if (canonicalQueryLetter(query[c], kind) !== canonicalQueryLetter(want[c], kind)) {
+      throw new Error("MSA query is not its sequence");
+    }
+  }
+}
+
 export function mergeJobAlignments(perChain, chains, chainKinds) {
   if (perChain.unpaired.length !== chains.length || perChain.paired.length !== chains.length) {
     throw new Error(`the job's alignments name ${perChain.unpaired.length} chains and the fold has ${chains.length}`);
+  }
+  for (let i = 0; i < chains.length; i += 1) {
+    const kind = chainKinds[i] ?? "protein";
+    checkChainA3mQuery(perChain.unpaired[i], chains[i], kind);
+    checkChainA3mQuery(perChain.paired[i], chains[i], kind);
   }
   const anyLetter = chainKinds.some((kind) => kind !== "protein");
   const fill = (list) => list.map((text, i) => (text ? text : `>query\n${chains[i]}\n`));

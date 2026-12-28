@@ -525,7 +525,7 @@ export function residuesFromCif(text, chain, policy = {}) {
   }
   const atoms = parsed.filter((atom) =>
     (!atom.hetero || atom.resName === "MSE" || (keepsHetero(atom.resName) && labelled(atom)))
-    && Number.isFinite(atom.x));
+    && Number.isFinite(atom.x) && Number.isFinite(atom.y) && Number.isFinite(atom.z));
   // (an atom at occupancy 0 is still a template atom, as AlphaFold 3 has it - its template atom mask is 1 for every atom
   // present - and occupancy only chooses between alternate locations; colabfold-cpp#3, twin of templates.h)
   const wanted = chain ?? atoms[0]?.chain;

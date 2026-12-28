@@ -467,6 +467,9 @@ function readAtom(smiles, start, fail) {
   let hydrogens = 0;
   if (hydrogenRaw !== undefined) {
     hydrogens = hydrogenRaw === "H" ? 1 : Number.parseInt(hydrogenRaw.slice(1), 10);
+    if (!Number.isSafeInteger(hydrogens) || hydrogens < 0 || hydrogens > 9) {
+      fail(`hydrogen count "${hydrogenRaw}" must be between 0 and 9`);
+    }
   }
 
   let charge = 0;

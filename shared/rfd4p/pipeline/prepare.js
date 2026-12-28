@@ -205,24 +205,36 @@ export const RCSB_REMOVE_CCDS = [
 ];
 export const WATER_CCDS = ['HOH', 'DOD', 'WAT', 'H2O'];
 
+const MAX_ASSEMBLY_OPERATIONS = 4096;
+
 /**
  * biotite `_parse_operation_expression`: `'1,2'`, `'1-60'`, `'(1-60)'`, `'(1,2)(3-4)'`, `'(X0)(1-5)'`. Parenthesized
  * groups combine right to left: each operation lists its steps in application order (rightmost group first).
  * @returns {string[][]}
  */
-export function parseOperationExpression(expr) {
+export function parseOperationExpression(expr, { maxOperations = MAX_ASSEMBLY_OPERATIONS } = {}) {
   const text = String(expr).trim();
+  if (!text) return [];
   const groups = text.includes('(') ? [...text.matchAll(/\(([^)]*)\)/g)].map((m) => m[1]) : [text];
+  if (groups.length === 0) return [];
   const expanded = groups.map((g) => g.split(',').flatMap((part) => {
     const p = part.trim();
     const range = /^(\d+)-(\d+)$/.exec(p);
     if (!range) return p ? [p] : [];
+    const lo = Number(range[1]);
+    const hi = Number(range[2]);
+    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi || hi - lo + 1 > maxOperations) {
+      throw new Error(`operation expression range "${p}" is invalid or exceeds ${maxOperations} steps`);
+    }
     const out = [];
-    for (let i = Number(range[1]); i <= Number(range[2]); i += 1) out.push(String(i));
+    for (let i = lo; i <= hi; i += 1) out.push(String(i));
     return out;
   }));
   let ops = [[]];
   for (const group of expanded.reverse()) {
+    if (ops.length * group.length > maxOperations) {
+      throw new Error(`operation expression "${text}" expands past ${maxOperations} operations`);
+    }
     const next = [];
     for (const prefix of ops) for (const step of group) next.push([...prefix, step]);
     ops = next;

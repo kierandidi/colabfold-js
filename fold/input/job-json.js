@@ -395,17 +395,22 @@ function checkChainIds(entities) {
   }
 }
 
+const MAX_COPIES = 1000;
+
 /** How many copies an entry asks for: a `count`, or the length of an id list. */
 function copiesOf(body, where) {
   if (body.count !== undefined) {
     const count = Number(body.count);
-    if (!Number.isInteger(count) || count < 1) refuse(`${where}: count ${body.count}`);
+    if (!Number.isInteger(count) || count < 1 || count > MAX_COPIES) refuse(`${where}: count ${body.count}`);
     return count;
   }
   // 🔴 `id` IS COPIES IN THE OPEN-SOURCE DIALECT. `{"id": ["A", "B"]}` is two
   // copies of one chain, which is the only place that dialect says how many -
   // read as a name it would fold a monomer where a dimer was asked for.
-  if (Array.isArray(body.id)) return Math.max(1, body.id.length);
+  if (Array.isArray(body.id)) {
+    if (body.id.length > MAX_COPIES) refuse(`${where}: ${body.id.length} chain ids exceeds limit (${MAX_COPIES})`);
+    return Math.max(1, body.id.length);
+  }
   return 1;
 }
 
@@ -456,6 +461,9 @@ function readTemplates(body, where) {
       + " per chain");
   }
   const [template] = templates;
+  if (!template || typeof template !== "object" || Array.isArray(template)) {
+    refuse(`${where}: each template must be an object`);
+  }
   if (template.mmcifPath !== undefined && template.mmcifPath !== null) {
     refuse(`${where}: mmcifPath points at a file beside the JSON, which a page`
       + " cannot read - inline the mmCIF or pick a template on the row");
@@ -573,8 +581,14 @@ function readEntry(entry, index, state) {
   if (typeof sequence !== "string" || sequence.trim() === "") {
     refuse(`${where}: no sequence`);
   }
+  if (body.modifications !== undefined && body.modifications !== null && !Array.isArray(body.modifications)) {
+    refuse(`${where}: modifications is not a list`);
+  }
   const modifications = [];
   for (const modification of body.modifications ?? []) {
+    if (!modification || typeof modification !== "object" || Array.isArray(modification)) {
+      refuse(`${where}: each modification must be an object`);
+    }
     // The open-source dialect names a base modification differently from a
     // protein one (modificationType / basePosition), so the field is read
     // either way.

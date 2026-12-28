@@ -245,6 +245,9 @@ export function rdkitViewOfGraph(graph, presetTags = null) {
   // ---- AddHs.
   const all = atoms.map((atom) => ({ ...atom }));
   for (let i = 0; i < n; i += 1) {
+    if (!Number.isSafeInteger(atoms[i].hs) || atoms[i].hs < 0 || atoms[i].hs > 9) {
+      throw new Error(`atom ${i} has invalid hydrogen count ${atoms[i].hs}`);
+    }
     for (let k = 0; k < atoms[i].hs; k += 1) {
       const h = all.length;
       all.push({ element: 1, isotope: 0, charge: 0, map: 0, hs: 0, explicitHs: 0,
