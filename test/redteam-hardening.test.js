@@ -181,11 +181,14 @@ ATOM CA ? GLY . A ? 2 ? 4.0 5.0 6.0 1.0 C
     const poly = parseCIFPolySeq(cif);
     assert.deepEqual(poly.get("1"), [[1, "ALA"], [2, "GLY"]]);
     const atoms = parseCIFAtoms(cif);
-    assert.equal(atoms.length, 3);
+    assert.equal(atoms.length, 2);
     assert.equal(atoms[0].name, "N");
     assert.equal(atoms[0].resName, "ALA");
     assert.equal(atoms[0].chain, "A");
     assert.equal(atoms[0].resSeq, 1);
+    assert.equal(atoms[1].name, "CA");
+    assert.equal(atoms[1].resName, "GLY");
+    assert.equal(atoms[1].resSeq, 2);
 
     const { residues } = residuesFromCif(cif, "A");
     const firstAtoms = [...residues[0].atoms.values()];
