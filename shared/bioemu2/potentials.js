@@ -69,10 +69,32 @@ const REQUIRED = {
   ChiralAtomPotential: ["buffer"], StereoBondPotential: ["buffer"], PlanarBondPotential: ["buffer"],
   PolymerLocalClashPotential: ["minimum_distance"],
 };
+const finiteNumber = (v, what) => {
+  if (typeof v !== "number" || !Number.isFinite(v)) {
+    throw new Error(`${what} must be a finite number`);
+  }
+  return v;
+};
+const finiteArray = (arr, what) => {
+  if (!Array.isArray(arr)) throw new Error(`${what} must be a list of finite numbers`);
+  return arr.map((v, i) => finiteNumber(v, `${what}[${i}]`));
+};
 const SCHEDULES = {
-  ExponentialInterpolation: (a) => exponential(a.start, a.end, a.alpha),
-  PiecewiseStepFunction: (a) => piecewise(a.thresholds, a.values),
-  LinearInterpolation: (a) => linear(a.start_t, a.end_t, a.start_val, a.end_val),
+  ExponentialInterpolation: (a) => exponential(
+    finiteNumber(a.start, "ExponentialInterpolation.start"),
+    finiteNumber(a.end, "ExponentialInterpolation.end"),
+    finiteNumber(a.alpha, "ExponentialInterpolation.alpha"),
+  ),
+  PiecewiseStepFunction: (a) => piecewise(
+    finiteArray(a.thresholds, "PiecewiseStepFunction.thresholds"),
+    finiteArray(a.values, "PiecewiseStepFunction.values"),
+  ),
+  LinearInterpolation: (a) => linear(
+    finiteNumber(a.start_t, "LinearInterpolation.start_t"),
+    finiteNumber(a.end_t, "LinearInterpolation.end_t"),
+    finiteNumber(a.start_val, "LinearInterpolation.start_val"),
+    finiteNumber(a.end_val, "LinearInterpolation.end_val"),
+  ),
 };
 
 /**
@@ -116,6 +138,11 @@ export function potentialSpecs(raw) {
     for (const need of REQUIRED[kind] ?? []) if (!(need in params)) throw new Error(`${kind} needs parameters[${need}]`);
     if ((kind === "BondLengthPotential" || kind === "BondAnglePotential") && !("sigma_tolerance" in rest)) {
       throw new Error(`${kind} needs sigma_tolerance`);
+    }
+    // sigma_tolerance accepts finite numbers and explicit YAML `.inf` (infinite tolerance),
+    // while rejecting strings, nulls, booleans, and NaN (matching C++ potentials_yaml.h).
+    if ("sigma_tolerance" in rest && (typeof rest.sigma_tolerance !== "number" || Number.isNaN(rest.sigma_tolerance))) {
+      throw new Error(`${kind} sigma_tolerance must be a number`);
     }
     const extra = Object.keys(rest).filter((k) => k !== "sigma_tolerance");
     if (extra.length) throw new Error(`${kind} takes no ${extra}`);

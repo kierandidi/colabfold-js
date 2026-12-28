@@ -2,6 +2,9 @@ import { chainIdentity, residueIndexPerChain, residueIndexWithChainBreaks } from
 
 const RESTYPES = "ARNDCQEGHILKMFPSTWYV";
 const RESTYPE_INDEX = new Map([...RESTYPES].map((residue, index) => [residue, index]));
+// Same ambiguity resolution as shared/input/a3m.js and C++ featurise/msa.h:
+// B/Z to the acid, U (selenocysteine) to cysteine, J/O to unknown.
+const AMBIGUOUS = new Map([["B", "D"], ["Z", "E"], ["U", "C"], ["J", "X"], ["O", "X"]]);
 
 function randomGenerator(seed) {
   let state = seed >>> 0;
@@ -40,15 +43,16 @@ export function makeQueryOnlyFeatures(
   tables,
   options = {},
 ) {
-  const sequence = sequenceValue.trim().toUpperCase();
-  if (sequence.length === 0 || [...sequence].some((residue) => residue !== "X" && !RESTYPE_INDEX.has(residue))) {
-    throw new Error("query must contain only the 20 standard amino acids or X");
+  const rawSequence = sequenceValue.trim().toUpperCase();
+  const resolved = [...rawSequence].map((residue) => AMBIGUOUS.get(residue) ?? residue);
+  if (resolved.length === 0 || resolved.some((residue) => residue !== "X" && !RESTYPE_INDEX.has(residue))) {
+    throw new Error("query must contain only the 20 standard amino acids or X (or ambiguity codes B, Z, U, J, O)");
   }
   if (tables.atom37ToAtom14.length !== 21 * 37 || tables.atom37Mask.length !== 21 * 37) {
     throw new RangeError("residue feature tables must have shape [21, 37]");
   }
-  const length = sequence.length;
-  const aatype = Float32Array.from(sequence, (residue) => RESTYPE_INDEX.get(residue) ?? 20);
+  const length = resolved.length;
+  const aatype = Float32Array.from(resolved, (residue) => RESTYPE_INDEX.get(residue) ?? 20);
   const targetFeatures = new Float32Array(length * 22);
   const seqMask = new Float32Array(length).fill(1);
   const msaMask = new Float32Array(length).fill(1);

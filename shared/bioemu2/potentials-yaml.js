@@ -85,7 +85,11 @@ function scalar(text, where) {
   if (t === "" || t === "~" || t === "null" || t === "Null" || t === "NULL") return null;
   if (t === "true" || t === "True" || t === "TRUE") return true;
   if (t === "false" || t === "False" || t === "FALSE") return false;
-  if (/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(t)) return Number(t);
+  if (/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(t)) {
+    const value = Number(t);
+    if (!Number.isFinite(value)) throw new Error(`${where}: "${t}" overflows float64`);
+    return value;
+  }
   if (/^[-+]?\.(inf|Inf|INF)$/.test(t)) return t.startsWith("-") ? -Infinity : Infinity;
   const unquoted = unquoteScalar(t);
   if (unquoted !== null) return unquoted;
@@ -182,13 +186,14 @@ export function parseSimpleYaml(text) {
     const out = [];
     while (at < lines.length && lines[at].indent === indent && (lines[at].text.startsWith("- ") || lines[at].text === "-")) {
       const line = lines[at];
-      const rest = line.text === "-" ? "" : line.text.slice(2).trim();
+      const rawRest = line.text === "-" ? "" : line.text.slice(2);
+      const rest = rawRest.trim();
       if (rest === "") {
         at += 1;
         out.push(at < lines.length && lines[at].indent > indent ? block(lines[at].indent) : null);
       } else if (/:(\s|$)/.test(rest) && !rest.startsWith("[") && !rest.startsWith("{") && !/^['"]/.test(rest)) {
-        // `- key: value` opens a mapping whose further keys sit two columns in
-        const childIndent = indent + 2 + (rest.length - rest.trimStart().length);
+        // `- key: value` opens a mapping whose further keys sit aligned with `key`
+        const childIndent = indent + 2 + (rawRest.length - rawRest.trimStart().length);
         lines[at] = { ...line, indent: childIndent, text: rest };
         out.push(mapping(childIndent));
       } else {
