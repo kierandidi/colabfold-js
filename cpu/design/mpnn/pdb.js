@@ -9,6 +9,7 @@ import {
   DNA_BACKBONE, naDisplaySequence, NA_ATOMS, NA_RESTYPE_TO_INT, NA_RNA_TO_DNA,
   NA_UNKNOWN, POLYTYPE, PROTEIN_BACKBONE, RNA_BACKBONE,
 } from "./na.js";
+import { parseCIFAtoms as parseSharedCIFAtoms } from "../../../shared/input/mmcif-atoms.js";
 
 /** Residues treated as protein even though they carry a non-standard name. */
 const EXTRA_PROTEIN = new Set([
@@ -96,15 +97,25 @@ function elementFromAtomName(name) {
 /** @returns {RawAtom[]} */
 export function parsePDBAtoms(text) {
   const atoms = [];
+  const parseField = (slice) => {
+    const trimmed = slice.trim();
+    return trimmed === "" ? NaN : Number(trimmed);
+  };
   for (const line of text.split("\n")) {
     const isAtom = line.startsWith("ATOM  ");
     const isHet = line.startsWith("HETATM");
     if (!isAtom && !isHet) {
       // Only the first model of a multi-model file is used.
-      if (line.startsWith("ENDMDL")) break;
+      if (line.startsWith("ENDMDL") && atoms.length > 0) break;
       continue;
     }
-    const occupancy = parseFloat(line.slice(54, 60)) || 0;
+    const x = parseField(line.slice(30, 38));
+    const y = parseField(line.slice(38, 46));
+    const z = parseField(line.slice(46, 54));
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const occText = line.slice(54, 60).trim();
+    const parsedOcc = occText === "" ? 1 : Number(occText);
+    const occupancy = Number.isFinite(parsedOcc) ? parsedOcc : 0;
     const element = (line.slice(76, 78).trim() || elementFromAtomName(line.slice(12, 16)))
       .toUpperCase();
     atoms.push({
@@ -115,9 +126,9 @@ export function parsePDBAtoms(text) {
       chain: line.slice(21, 22).trim() || "A",
       resSeq: parseInt(line.slice(22, 26), 10),
       iCode: line.slice(26, 27).trim(),
-      x: parseFloat(line.slice(30, 38)),
-      y: parseFloat(line.slice(38, 46)),
-      z: parseFloat(line.slice(46, 54)),
+      x,
+      y,
+      z,
       occupancy,
       element,
     });
@@ -127,62 +138,7 @@ export function parsePDBAtoms(text) {
 
 /** @returns {RawAtom[]} */
 export function parseCIFAtoms(text) {
-  const lines = text.split("\n");
-  const atoms = [];
-  let i = 0;
-  while (i < lines.length) {
-    if (lines[i].trim() !== "loop_") {
-      i++;
-      continue;
-    }
-    // Collect the column names of this loop.
-    let j = i + 1;
-    const columns = [];
-    while (j < lines.length && lines[j].trim().startsWith("_")) {
-      columns.push(lines[j].trim().split(/\s+/)[0]);
-      j++;
-    }
-    if (!columns[0]?.startsWith("_atom_site.")) {
-      i = j;
-      continue;
-    }
-    const col = Object.fromEntries(columns.map((c, k) => [c.replace("_atom_site.", ""), k]));
-    const pick = (row, key, fallback = "") => (col[key] === undefined ? fallback : row[col[key]]);
-
-    let firstModel = null;
-    for (; j < lines.length; j++) {
-      const line = lines[j].trim();
-      if (line === "" || line.startsWith("#") || line.startsWith("loop_")) break;
-      const row = line.match(/'[^']*'|"[^"]*"|\S+/g)?.map((s) => s.replace(/^['"]|['"]$/g, ""));
-      if (!row || row.length < columns.length) continue;
-
-      const model = pick(row, "pdbx_PDB_model_num", "1");
-      if (firstModel === null) firstModel = model;
-      if (model !== firstModel) break;
-
-      const iCode = pick(row, "pdbx_PDB_ins_code", "");
-      const altLoc = pick(row, "label_alt_id", "");
-      atoms.push({
-        hetero: pick(row, "group_PDB", "ATOM") === "HETATM",
-        name: pick(row, "auth_atom_id", pick(row, "label_atom_id", "")),
-        altLoc: altLoc === "." || altLoc === "?" ? "" : altLoc,
-        resName: pick(row, "auth_comp_id", pick(row, "label_comp_id", "")).toUpperCase(),
-        chain: pick(row, "auth_asym_id", pick(row, "label_asym_id", "A")),
-        resSeq: parseInt(pick(row, "auth_seq_id", pick(row, "label_seq_id", "0")), 10),
-        // (the position in the entity's FULL sequence, unresolved residues counted - what an AF3 job's
-        // templateIndices index; NaN where the file has none)
-        labelSeq: parseInt(pick(row, "label_seq_id", "."), 10),
-        iCode: iCode === "." || iCode === "?" ? "" : iCode,
-        x: parseFloat(pick(row, "Cartn_x", "0")),
-        y: parseFloat(pick(row, "Cartn_y", "0")),
-        z: parseFloat(pick(row, "Cartn_z", "0")),
-        occupancy: parseFloat(pick(row, "occupancy", "1")) || 0,
-        element: pick(row, "type_symbol", "").toUpperCase(),
-      });
-    }
-    i = j;
-  }
-  return atoms;
+  return parseSharedCIFAtoms(text);
 }
 
 /**
@@ -222,19 +178,20 @@ export function parseCIFModres(text) {
   for (const [prefix, idKey, parentKey] of pairs) {
     // Key-value form: one record, `_cat.key value` per line.
     const single = {};
+    const prefixRe = new RegExp(`^\\s*${prefix.replace(".", "\\.")}(\\S+)\\s+(\\S.*)$`, "i");
     for (const line of lines) {
-      const m = line.match(new RegExp(`^\\s*${prefix.replace(".", "\\.")}(\\S+)\\s+(\\S.*)$`));
-      if (m) single[m[1]] = clean(m[2].trim());
+      const m = line.match(prefixRe);
+      if (m) single[m[1].toLowerCase()] = clean(m[2].trim());
     }
     if (single[idKey] && single[parentKey]) out.set(single[idKey], single[parentKey]);
 
     // Loop form.
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].trim() !== "loop_") continue;
+      if (lines[i].trim().toLowerCase() !== "loop_") continue;
       let j = i + 1;
       const columns = [];
       while (j < lines.length && lines[j].trim().startsWith("_")) {
-        columns.push(lines[j].trim().split(/\s+/)[0]);
+        columns.push(lines[j].trim().split(/\s+/)[0].toLowerCase());
         j++;
       }
       if (!columns[0]?.startsWith(prefix)) continue;
@@ -243,7 +200,7 @@ export function parseCIFModres(text) {
       if (idAt < 0 || parentAt < 0) continue;
       for (; j < lines.length; j++) {
         const line = lines[j].trim();
-        if (line === "" || line.startsWith("#") || line.startsWith("loop_")) break;
+        if (line === "" || line.startsWith("#") || line.toLowerCase().startsWith("loop_")) break;
         const row = line.match(/'[^']*'|"[^"]*"|\S+/g);
         if (!row || row.length < columns.length) continue;
         const id = clean(row[idAt]);
@@ -257,7 +214,7 @@ export function parseCIFModres(text) {
 
 /** @returns {{atoms: RawAtom[], modres: Map<string, string>}} */
 export function parseAtoms(text) {
-  const looksCIF = /^\s*(data_|#)/.test(text) || text.includes("_atom_site.");
+  const looksCIF = /^\s*(data_|#)/i.test(text) || /_atom_site\./i.test(text);
   return looksCIF
     ? { atoms: parseCIFAtoms(text), modres: parseCIFModres(text) }
     : { atoms: parsePDBAtoms(text), modres: parsePDBModres(text) };

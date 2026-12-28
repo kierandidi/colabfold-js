@@ -269,6 +269,27 @@ function tokenizeCif(text) {
  * Parse an mmCIF string into a block dictionary:
  *   block[categoryName][fieldName] = Array<string>
  */
+// Canonicalize mmCIF category/item names case-insensitively (matching C++ rfd4p/featurise/cif.h:dataName)
+// while preserving the mixed-case spellings expected by downstream readers and the annotation registry.
+const CANONICAL_CIF_NAMES = new Map([
+  'group_PDB', 'pdbx_PDB_model_num', 'pdbx_PDB_ins_code', 'B_iso_or_equiv',
+  'Cartn_x', 'Cartn_y', 'Cartn_z', 'database_PDB_rev',
+  'model_Cartn_x', 'model_Cartn_y', 'model_Cartn_z',
+  'pdbx_model_Cartn_x_ideal', 'pdbx_model_Cartn_y_ideal', 'pdbx_model_Cartn_z_ideal',
+  ...Object.keys(SCALAR_1BODY_ANNOTATIONS),
+  ...Object.keys(NONSCALAR_1BODY_ANNOTATIONS),
+].map((name) => [name.toLowerCase(), name]));
+
+function canonicalCifName(name) {
+  const lower = name.toLowerCase();
+  const hit = CANONICAL_CIF_NAMES.get(lower);
+  if (hit !== undefined) return hit;
+  // Preserve uppercase residue codes in `condition_sequence-probability-<RES>_1_residue` / `mask_...`
+  const seqProb = lower.match(/^(condition|mask)_sequence-probability-([a-z0-9]+)_1_residue$/);
+  if (seqProb) return `${seqProb[1]}_sequence-probability-${seqProb[2].toUpperCase()}_1_residue`;
+  return lower;
+}
+
 export function parseCifBlock(cifText) {
   const tokens = tokenizeCif(cifText);
   const block = {};
@@ -289,8 +310,9 @@ export function parseCifBlock(cifText) {
       const headers = [];
       while (i < n && !tokens[i].quoted && tokens[i].value.startsWith('_')) {
         const dot = tokens[i].value.indexOf('.');
-        const cat = tokens[i].value.slice(1, dot);
-        const col = tokens[i].value.slice(dot + 1);
+        const cat = canonicalCifName(dot >= 0 ? tokens[i].value.slice(1, dot) : tokens[i].value.slice(1));
+        const rawCol = dot >= 0 ? tokens[i].value.slice(dot + 1) : '';
+        const col = cat === 'msa_paths_by_chain_id' ? rawCol : canonicalCifName(rawCol);
         headers.push({ cat, col });
         if (!block[cat]) block[cat] = {};
         if (!block[cat][col]) block[cat][col] = [];
@@ -316,8 +338,9 @@ export function parseCifBlock(cifText) {
     }
     if (!tok.quoted && tok.value.startsWith('_')) {
       const dot = tok.value.indexOf('.');
-      const cat = tok.value.slice(1, dot);
-      const col = tok.value.slice(dot + 1);
+      const cat = canonicalCifName(dot >= 0 ? tokens[i].value.slice(1, dot) : tokens[i].value.slice(1));
+      const rawCol = dot >= 0 ? tokens[i].value.slice(dot + 1) : '';
+      const col = cat === 'msa_paths_by_chain_id' ? rawCol : canonicalCifName(rawCol);
       if (!block[cat]) block[cat] = {};
       const val = i + 1 < n ? tokens[i + 1].value : '';
       block[cat][col] = [val];
@@ -923,7 +946,7 @@ export function mergeCcdIntoBlock(cifBlock, blocks) {
 export function parseCifToAtomArray(cifInput, opts = {}) {
   const rawText = decodeTextOrZstd(cifInput);
   const cifText =
-    !rawText.includes('_atom_site.') && /(?:^|\n)(?:ATOM  |HETATM)/.test(rawText)
+    !/_atom_site\./i.test(rawText) && /(?:^|\n)(?:ATOM  |HETATM)/.test(rawText)
       ? pdbTextToCifText(rawText)
       : rawText;
   const block = parseCifBlock(cifText);

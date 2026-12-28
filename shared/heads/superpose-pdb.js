@@ -75,6 +75,7 @@ export function coordinateAtoms(pdb) {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
     const record = line.slice(...RECORD);
+    if (record === "ENDMDL" && at.length > 0) break;
     if (record !== "ATOM  " && record !== "HETATM") continue;
     const x = parseField(line.slice(...X));
     const y = parseField(line.slice(...Y));
@@ -108,10 +109,28 @@ export function coordinateAtoms(pdb) {
  * @param {(chain: string) => boolean} wanted
  * @returns {number[]} indices into `atoms.points`
  */
+// Standard and common polymer modified amino acids that may appear on HETATM lines in PDB files.
+// Kept inline so superpose-pdb.js stays a zero-import leaf (test/no-import-cycles.test.js).
+const POLYMER_HETATM_AA = new Set([
+  "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+  "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+  "UNK", "SEC", "PYL",
+  "MSE", "SEP", "TPO", "PTR", "CSO", "HYP", "KCX", "MLY", "M3L", "MLZ",
+  "PCA", "ALY", "CGU", "CME", "CSD", "CSS", "CSX", "CAS", "OCS", "TYS",
+  "FME", "LLP", "MEN", "MHS", "NEP", "HIP", "HIC", "YCM", "SCH", "SNC",
+  "SCY", "SMC", "ABA", "AIB", "NLE", "NVA", "ORN", "SAR", "MED",
+  "DAL", "DAR", "DAS", "DCY", "DGL", "DGN", "DHI", "DIL", "DLE", "DLY",
+  "DPN", "DPR", "DSG", "DSN", "DTH", "DTR", "DTY", "DVA",
+]);
+
 export function alphaCarbons(atoms, wanted) {
   const indices = [];
   for (let index = 0; index < atoms.names.length; index += 1) {
-    if (atoms.names[index] === "CA" && wanted(atoms.chains[index])) indices.push(index);
+    if (atoms.names[index] !== "CA" || !wanted(atoms.chains[index])) continue;
+    // Exclude non-polymer HETATM records (e.g., calcium ion `HETATM ... CA  CA`, ligands like SAM)
+    // while keeping polymer modified amino acids written as HETATM (e.g., MSE, SEP, TPO, PTR).
+    if (atoms.hetero?.[index] === true && !POLYMER_HETATM_AA.has(atoms.residueNames?.[index])) continue;
+    indices.push(index);
   }
   return indices;
 }

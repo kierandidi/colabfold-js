@@ -13,8 +13,19 @@
  */
 
 const isAtom = (line) => line.startsWith("ATOM  ") || line.startsWith("HETATM");
-const coordinates = (lines) => lines.filter(isAtom).map((line) => [
-  Number.parseFloat(line.slice(30, 38)), Number.parseFloat(line.slice(38, 46)), Number.parseFloat(line.slice(46, 54))]);
+function coordinates(lines) {
+  const out = [];
+  for (const line of lines) {
+    if (line.startsWith("ENDMDL") && out.length > 0) break;
+    if (!isAtom(line)) continue;
+    out.push([
+      Number.parseFloat(line.slice(30, 38)),
+      Number.parseFloat(line.slice(38, 46)),
+      Number.parseFloat(line.slice(46, 54)),
+    ]);
+  }
+  return out;
+}
 
 // the eigenvector of the largest eigenvalue of a symmetric 4x4 (cyclic Jacobi)
 function topEigenvector(a) {
@@ -86,7 +97,13 @@ export function superposePdbOnto(text, reference) {
     [2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z],
   ];
   let a = 0;
+  let pastFirstModel = false;
   return lines.map((line) => {
+    if (pastFirstModel) return line;
+    if (line.startsWith("ENDMDL") && a > 0) {
+      pastFirstModel = true;
+      return line;
+    }
     if (!isAtom(line)) return line;
     const p = moving[a].map((value, k) => value - cm[k]);
     a += 1;

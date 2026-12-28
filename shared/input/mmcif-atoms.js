@@ -229,6 +229,8 @@ export function parseCIFAtoms(text) {
 
         const iCode = pick(row, "pdbx_pdb_ins_code", "");
         const altLoc = pick(row, "label_alt_id", "");
+        const rawOcc = pick(row, "occupancy", "1");
+        const parsedOcc = rawOcc === "." || rawOcc === "?" || rawOcc === "" ? 1 : parseFloat(rawOcc);
         atoms.push({
           hetero: pick(row, "group_pdb", "ATOM") === "HETATM",
           name: pickPresent(row, "auth_atom_id", pickPresent(row, "label_atom_id", "")),
@@ -243,7 +245,7 @@ export function parseCIFAtoms(text) {
           x,
           y,
           z,
-          occupancy: parseFloat(pick(row, "occupancy", "1")) || 0,
+          occupancy: Number.isFinite(parsedOcc) ? parsedOcc : 0,
           element: pick(row, "type_symbol", "").toUpperCase(),
           entity: pick(row, "label_entity_id", ""),
         });
