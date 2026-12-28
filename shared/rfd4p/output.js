@@ -11,6 +11,7 @@
  * - `rfproteina/transforms/unindexing.py` (`annotate_unindexed_insertion`, `_restage_internal_coord_cwi_per_group`)
  */
 
+import { cifHeaderLines } from "../input/mmcif-atoms.js";
 import {
   UNIFIED_ATOM37_ENCODING,
   UNIFIED_ATOM37_TOKENS,
@@ -1558,14 +1559,14 @@ function splitCifTokens(line) {
  * }>}
  */
 export function parseAtomSiteCif(cifText, options = {}) {
-  const lines = String(cifText || '').split(/\r?\n/);
+  const lines = cifHeaderLines(String(cifText || ''));
   const headers = [];
   const atoms = [];
   let inAtomSite = false;
   let selectedModel = options.modelNum != null ? String(options.modelNum) : null;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
+  for (const line of lines) {
+    const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) {
       if (inAtomSite && atoms.length > 0) break;
       continue;

@@ -345,7 +345,8 @@ export function af3MsaFromA3m(alignment, options = {}) {
       if (ranges.length === 0 || ranges[ranges.length - 1].chain !== chain) ranges.push({ chain, from: column, to: column });
       ranges[ranges.length - 1].to = column + 1;
     }
-    const nPaired = Math.min(paired.depth, MAX_PAIRED);
+    // Only a block with paired hits contributes its query below the batch's own query.
+    const nPaired = paired.depth > 1 ? Math.min(paired.depth, MAX_PAIRED) : 0;
     const rowsOut = [], deletionsOut = [];
     const push = (aligned, deletions) => {
       const codes = new Int8Array(aligned.length);

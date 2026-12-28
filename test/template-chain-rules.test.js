@@ -8,6 +8,9 @@ import { residuesFromCif } from "../fold/input/template-source.js";
 import { firstAtomSiteBlock, parseCIFAtoms, parseCIFPolySeq } from "../shared/input/mmcif-atoms.js";
 import { slotCodes, GAP_RESTYPE } from "../webgl/af3/trunk/template.js";
 import { ALPHAFOLD3, BOLTZ2, templatePolicyFor } from "../shared/af3/dialect.js";
+import { loopOf } from "../shared/af3/featurise/ccd-component.js";
+import { parseCIFModres } from "../cpu/design/mpnn/pdb.js";
+import { parseAtomSiteCif } from "../shared/rfd4p/output.js";
 
 // a three-residue entity, residue 1 (ALA) unresolved; GLY 2 and SER 3 have atoms
 const CIF = `data_t
@@ -114,3 +117,18 @@ test("text fields skipped, sequence tables from the atoms' own block (colabfold-
   assert.equal(read.sequence, "GS");
   assert.equal(read.counted, 2);
 });
+
+for (const header of ["loop_ # header\n", "loop_\n# comment\n", "LOOP_ "]) {
+  test(`STAR tags and comments after ${JSON.stringify(header)}`, () => {
+    const block = CIF.replaceAll("loop_\n", header).replaceAll(".entity_id\n", ".entity_id # id\n# comment\n")
+      .replace("_atom_site.Cartn_x\n_atom_site.Cartn_y", "_atom_site.Cartn_x _atom_site.Cartn_y");
+    const multi = `data_empty\n${block}data_next\n`;
+    assert.equal(firstAtomSiteBlock(multi), block);
+    assert.deepEqual(parseCIFPolySeq(block), parseCIFPolySeq(CIF));
+    assert.deepEqual(parseCIFAtoms(multi), parseCIFAtoms(CIF));
+    assert.deepEqual(parseAtomSiteCif(multi), parseAtomSiteCif(CIF));
+    const chem = header + "_chem_comp.id # id\n# parent\n_chem_comp.mon_nstd_parent_comp_id\nMSE MET\n";
+    assert.deepEqual(loopOf(chem, "_chem_comp").rows, [["MSE", "MET"]]);
+    assert.equal(parseCIFModres(chem).get("MSE"), "MET");
+  });
+}

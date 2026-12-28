@@ -5,6 +5,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { applyBoltzMsa, applyProtenixMsa, applyRf3Msa, boltzChainMsa, splitMerged } from "../shared/af3/featurise/family-msa.js";
+import { mergeJobAlignments } from "../shared/input/chains.js";
+import { dialectFor, featuriserDialect } from "../shared/af3/dialect.js";
+import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 
 const toyBatch = (lengths) => {
   const T = lengths.reduce((a, b) => a + b, 0), asymId = [], residueIndex = [];
@@ -100,4 +103,28 @@ test("a merged paired block splits back per chain with every row kept (its row i
   const [one, two] = splitMerged(">1:q 2:q\nACKL\n>1:a 2:b\nAD--\n", [2, 2], [1, 2], true);
   assert.equal(one, ">q\nAC\n>a\nAD\n");
   assert.equal(two, ">q\nKL\n>b\n--\n");
+});
+
+test("query-only paired and duplicate-self MSAs preserve each family's real homologs", () => {
+  const q = ">q\nACDEF\n", u = q + ">hit\nACDEG\n", dup = q + ">dup\nACDEF\n", k = ">q\nKKKKK\n";
+  const rows = (family, chains, unpaired, paired) => {
+    const chainKinds = chains.map(() => "protein");
+    const { alignment, msaColumnKinds } = mergeJobAlignments({ unpaired, paired }, chains, chainKinds);
+    const dialect = dialectFor(family === "openfold3" ? "openbind0" : family);
+    const { batch: b } = af3BatchFromA3m(chains.join(":"), alignment, { ...featuriserDialect(dialect), chainKinds,
+      msaColumnKinds, mainMsaKeepRepeats: family === "openfold3" });
+    assert.ok(b.msaMask.every((cell) => cell === 1));
+    assert.ok(b.deletionMatrix.every((cell) => cell === 0));
+    return Array.from({ length: b.sequences }, (_, r) => Array.from(b.msa.slice(r * b.tokens, (r + 1) * b.tokens),
+      (code) => "ARNDCQEGHILKMFPSTWYVX-"[code]).join(""));
+  };
+  for (const family of ["boltz2", "intellifold2"]) {
+    assert.deepEqual(rows(family, ["ACDEF", "ACDEF"], [u, u], [q, q]), ["ACDEFACDEF", "ACDEGACDEG"]);
+  }
+  assert.deepEqual(rows("opendde", ["ACDEF", "ACDEF"], [dup, dup], ["", ""]), ["ACDEFACDEF"]);
+  assert.ok(rows("opendde", ["ACDEF", "ACDEF"], [u, u], ["", ""]).includes("ACDEGACDEG"));
+  const repeated = [u + ">again\nACDEG\n", k + ">hit\nKKKKA\n"];
+  const expected = ["ACDEFKKKKK", "ACDEGKKKKA"];
+  assert.deepEqual(rows("openbind0", ["ACDEF", "KKKKK"], repeated, ["", k]), expected);
+  assert.deepEqual(rows("openfold3", ["ACDEF", "KKKKK"], repeated, ["", k]), [...expected, "ACDEG-----"]);
 });

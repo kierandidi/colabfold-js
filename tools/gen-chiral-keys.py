@@ -3,25 +3,16 @@ RoseTTAFold3's featuriser builds them (atomworks ml/transforms/chirals.py, take_
 setting rf3's configs/datasets/base.yaml gives inference) - every CCD stereocentre (pdbx_stereo_config R or S), its
 explicit heavy neighbours sorted by CCD atom order, all plane pairs (c, i, j, k), sorted - as atom names.
 
+    # Requires gemmi.
     python3 tools/gen-chiral-keys.py <components.cif>"""
 import itertools, json, sys, pathlib
+from gemmi import cif
+from cif_rows import category_rows
+
 CODES = ["ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER",
          "THR", "TRP", "TYR", "VAL", "UNK", "A", "G", "C", "U", "DA", "DG", "DC", "DT", "N", "DN"]
-text = open(sys.argv[1]).read()
-def block(code):
-    i = text.index(f"\ndata_{code}\n") + 1; j = text.find("\ndata_", i + 1)
-    return text[i:j if j > 0 else None]
-def loop(b, cat):
-    lines = b.splitlines(); cols = []; rows = []; i = 0
-    while i < len(lines):
-        if lines[i].strip() == "loop_" and i + 1 < len(lines) and lines[i + 1].startswith(cat + "."):
-            i += 1
-            while i < len(lines) and lines[i].startswith(cat + "."): cols.append(lines[i].split()[0][len(cat) + 1:]); i += 1
-            while i < len(lines) and lines[i].strip() and not lines[i].startswith(("loop_", "_", "#")):
-                rows.append(dict(zip(cols, lines[i].replace('"', ' " ').split() if False else __import__('shlex').split(lines[i])))); i += 1
-            return rows
-        i += 1
-    return rows
+components = cif.read(sys.argv[1])
+
 def keys(atoms, stereo, bonds):
     out = []
     for c in range(len(atoms)):
@@ -35,12 +26,12 @@ def keys(atoms, stereo, bonds):
     return sorted(out)
 table = {}
 for code in CODES:
-    b = block(code)
-    atoms = [r for r in loop(b, "_chem_comp_atom") if r["type_symbol"] != "H"]
+    b = components[code]
+    atoms = [r for r in category_rows(b, "_chem_comp_atom") if r["type_symbol"] != "H"]
     names = [a["atom_id"] for a in atoms]; index = {n: k for k, n in enumerate(names)}
     stereo = [a.get("pdbx_stereo_config", "N") in ("R", "S") for a in atoms]
     bonds = {}
-    for r in loop(b, "_chem_comp_bond"):
+    for r in category_rows(b, "_chem_comp_bond"):
         x, y = r["atom_id_1"], r["atom_id_2"]
         if x in index and y in index: bonds.setdefault(index[x], []).append(index[y]); bonds.setdefault(index[y], []).append(index[x])
     table[code] = [[names[k] for k in key] for key in keys(names, stereo, bonds)]

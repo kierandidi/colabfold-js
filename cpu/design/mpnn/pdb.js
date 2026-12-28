@@ -9,7 +9,7 @@ import {
   DNA_BACKBONE, naDisplaySequence, NA_ATOMS, NA_RESTYPE_TO_INT, NA_RNA_TO_DNA,
   NA_UNKNOWN, POLYTYPE, PROTEIN_BACKBONE, RNA_BACKBONE,
 } from "./na.js";
-import { parseCIFAtoms as parseSharedCIFAtoms } from "../../../shared/input/mmcif-atoms.js";
+import { cifHeaderLines, parseCIFAtoms as parseSharedCIFAtoms } from "../../../shared/input/mmcif-atoms.js";
 
 /** Residues treated as protein even though they carry a non-standard name. */
 const EXTRA_PROTEIN = new Set([
@@ -191,7 +191,7 @@ export function parseCIFModres(text) {
   ];
   const clean = (s) => (s === "." || s === "?" ? "" : s.replace(/^['"]|['"]$/g, "").toUpperCase());
 
-  const lines = text.split("\n");
+  const lines = Array.from(cifHeaderLines(text));
   for (const [prefix, idKey, parentKey] of pairs) {
     // Key-value form: one record, `_cat.key value` per line.
     const single = {};

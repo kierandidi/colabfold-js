@@ -256,7 +256,7 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     // (Protenix-2, Mol-1 and OpenDDE: genuine Protenix's - msa_pair_as_unpair - over ColabFold's paired rows as given)
     else if (familyMsa === "protenix") {
       applyProtenixMsa(batch, sequences.map((one, c) => ({ sequence: one, kind: kinds[c], paired: texts.paired[c],
-                                                            unpaired: texts.unpaired[c] })));
+                                                            unpaired: texts.unpaired[c] })), options.dedupeSelfMsa === true);
     }
     else {
       const if2 = familyMsa === "intellifold2";

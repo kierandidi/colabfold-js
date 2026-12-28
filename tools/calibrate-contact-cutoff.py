@@ -15,10 +15,13 @@ the minimum distance between the two tokens' actual heavy atoms, under 5 A - and
 the sweep asks which representative-distance threshold reproduces it best, per
 pair kind, over real deposited structures.
 
+    # Requires gemmi.
     python3 tools/calibrate-contact-cutoff.py
     python3 tools/calibrate-contact-cutoff.py --entries 3PTB,1STP --truth 4.5
 """
 import argparse, gzip, itertools, math, os, sys, urllib.request
+from gemmi import cif
+from cif_rows import atom_rows
 
 CACHE = "oracle-dumps/structures"
 # Protein+ligand, protein+DNA, protein+RNA, and one of each with several kinds
@@ -51,29 +54,10 @@ def fetch(entry):
 
 def atom_site(text):
     """The _atom_site loop, as dicts. Only the first model, no alternates."""
-    lines = text.splitlines()
-    for start, line in enumerate(lines):
-        if line.startswith("_atom_site."):
-            break
-    else:
-        return []
-    columns, at = [], start
-    while lines[at].startswith("_atom_site."):
-        columns.append(lines[at].strip().split(".")[1])
-        at += 1
-    index = {name: i for i, name in enumerate(columns)}
-    rows = []
-    for line in lines[at:]:
-        if line.startswith("#") or line.startswith("loop_"):
-            break
-        parts = line.split()
-        if len(parts) != len(columns):
-            continue
-        rows.append(parts)
     out = []
-    for parts in rows:
-        get = lambda name, default="": parts[index[name]] if name in index else default
-        if get("pdbx_PDB_model_num", "1") != "1":
+    for row in atom_rows(cif.read_string(text)):
+        get = lambda name, default="": row.get(name, default)
+        if get("pdbx_pdb_model_num", "1") != "1":
             continue
         if get("label_alt_id", ".") not in (".", "?", "A"):
             continue
@@ -83,11 +67,11 @@ def atom_site(text):
         if comp in WATERS:
             continue
         out.append({
-            "group": get("group_PDB"), "comp": comp,
+            "group": get("group_pdb"), "comp": comp,
             "chain": get("auth_asym_id") or get("label_asym_id"),
             "seq": get("auth_seq_id") or get("label_seq_id"),
-            "name": get("label_atom_id").strip('"'),
-            "xyz": (float(get("Cartn_x")), float(get("Cartn_y")), float(get("Cartn_z"))),
+            "name": get("label_atom_id"),
+            "xyz": (float(get("cartn_x")), float(get("cartn_y")), float(get("cartn_z"))),
         })
     return out
 

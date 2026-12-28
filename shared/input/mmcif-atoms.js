@@ -108,28 +108,49 @@ function splitFields(line) {
   return out;
 }
 
-/** a loop's column names, read from `at.pos`; `at.pos` left at the first line that is not one */
-function loopColumns(text, at) {
+/** Read whitespace-separated STAR tags, leaving the cursor at the first data value. */
+function loopColumns(text, raw, start, at) {
+  let k = 0;
+  while (isSpace(raw.charCodeAt(k))) k += 1;
+  if (!ciEq(raw.slice(k, k + 5), "loop_") || (k + 5 < raw.length && !isSpace(raw.charCodeAt(k + 5)))) return null;
+  let i = start + k + 5;
   const columns = [];
-  while (at.pos <= text.length) {
-    const saved = at.pos;
-    const raw = nextRawLine(text, at);
-    if (raw[0] === ";") { at.pos = saved; break; }
-    const h = trimView(raw);
-    if (h === "" || h[0] !== "_") { at.pos = saved; break; }
-    let sp = 0;
-    while (sp < h.length && !isSpace(h.charCodeAt(sp))) sp += 1;
-    columns.push(h.slice(0, sp));
+  while (i < text.length) {
+    if (isSpace(text.charCodeAt(i))) { i += 1; continue; }
+    if (text[i] === "#") {
+      const newline = text.indexOf("\n", i);
+      i = newline < 0 ? text.length : newline + 1;
+      continue;
+    }
+    if (text[i] !== "_") break;
+    const tag = i++;
+    while (i < text.length && !isSpace(text.charCodeAt(i))) i += 1;
+    columns.push(text.slice(tag, i));
   }
+  at.pos = text[i] === ";" && text[i - 1] !== "\n" ? i - 1 : i;
   return columns;
 }
 
-/** the next `loop_` line's columns from `at.pos` (a text field skipped on the way), or null at the end */
+/** Yield logical header lines for line-oriented CIF consumers, preserving text fields verbatim. */
+export function* cifHeaderLines(text) {
+  const at = { pos: 0 };
+  let inText = false;
+  while (at.pos < text.length) {
+    const start = at.pos, raw = nextRawLine(text, at).replace(/\r$/, "");
+    if (raw[0] === ";") { inText = !inText; yield raw; continue; }
+    const tags = inText ? null : loopColumns(text, raw, start, at);
+    if (tags === null) yield raw;
+    else { yield "loop_"; yield* tags; }
+  }
+}
+
+/** The next loop's columns, skipping semicolon-delimited text. */
 function nextLoop(text, at) {
   while (at.pos <= text.length) {
-    const raw = nextRawLine(text, at);
+    const start = at.pos, raw = nextRawLine(text, at);
     if (raw[0] === ";") { skipTextField(text, at); continue; }
-    if (ciEq(trimView(raw), "loop_")) return loopColumns(text, at);
+    const columns = loopColumns(text, raw, start, at);
+    if (columns !== null) return columns;
   }
   return null;
 }
@@ -151,9 +172,9 @@ export function firstAtomSiteBlock(text) {
       blockStart = lineStart;
       continue;
     }
-    if (found || !ciEq(line, "loop_")) continue;
-    const columns = loopColumns(text, at);
-    if (columns.length > 0 && ciStartsWith(columns[0], "_atom_site.")) found = true;
+    if (found) continue;
+    const columns = loopColumns(text, raw, lineStart, at);
+    if (columns !== null && columns.length > 0 && ciStartsWith(columns[0], "_atom_site.")) found = true;
   }
   return found ? text.slice(blockStart) : text;
 }
@@ -207,10 +228,7 @@ export function parseCIFAtoms(text) {
         }
       } else {
         const line = trimView(raw);
-        if (line === "") {
-          if (pending.length === 0) break;
-          continue;
-        }
+        if (line === "" || line[0] === "#") continue;
         if (isLoopTerminator(line)) break;
         const fields = splitFields(line);
         for (let f = 0; f < fields.length; f += 1) pending.push(fields[f]);
@@ -275,8 +293,9 @@ export function parseCIFPolySeq(text) {
     if (ce < 0 || cn < 0 || cm < 0) continue;
     const seen = new Set();
     while (at.pos <= text.length) {
-      const line = trimView(nextRawLine(text, at));
-      if (isLoopTerminator(line)) break;
+      const saved = at.pos, line = trimView(nextRawLine(text, at));
+      if (line === "" || line[0] === "#") continue;
+      if (isLoopTerminator(line)) { at.pos = saved; break; }
       const row = splitFields(line);
       if (row.length < columns.length) continue;
       const num = parseInt(row[cn], 10);

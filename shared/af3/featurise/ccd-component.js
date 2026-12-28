@@ -34,6 +34,8 @@
  * correct in the only sense available.
  */
 
+import { cifHeaderLines } from "../../input/mmcif-atoms.js";
+
 /** Where the PDB serves one component. */
 export function ccdUrl(code) {
   const upper = code.trim().toUpperCase();
@@ -103,7 +105,7 @@ function canonicalCcdColumn(name) {
 }
 
 export function loopOf(text, prefix) {
-  const lines = text.split(/\r?\n/);
+  const lines = Array.from(cifHeaderLines(text));
   const columns = [];
   const rows = [];
   // The unlooped form: item -> its value, gathered from `_prefix.item value` (same-line, next-line, or `;...;`).
