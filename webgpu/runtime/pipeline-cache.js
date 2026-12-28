@@ -371,7 +371,7 @@ export function lengthPlan(code) {
         // ...and not where the name is a member access, struct field, case label, or local binding.
         || new RegExp(`\\.\\s*${name}\\b`).test(line)
         || new RegExp(`\\b${name}\\s*:`).test(line)
-        || new RegExp(`\\b(?:var|let|fn|struct)\\s+${name}\\b`).test(line);
+        || new RegExp(`\\b(?:var(?:\\s*<[^>]*>)?|let|fn|struct|alias)\\s+${name}\\b`).test(line);
     }))];
     if (bad.length === 0) return { generic: [...generic], derived: [...derived] };
     // A refused name takes back every literal it is computed from.

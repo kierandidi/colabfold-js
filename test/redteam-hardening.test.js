@@ -21,6 +21,8 @@ import { mergeJobAlignments } from "../shared/input/chains.js";
 import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import { jobFromJson } from "../fold/input/job-json.js";
 import { layerNorm } from "../cpu/af3/trunk/pairformer.js";
+import { createTransitionShader } from "../webgpu/af3/trunk/transition.js";
+import { createConfidenceShaders } from "../webgpu/af3/confidence/confidence.js";
 
 function packBits(bitString) {
   const bytes = new Uint8Array(Math.ceil(bitString.length / 8));
@@ -112,6 +114,19 @@ describe("CJ-2: zip archive hardening", () => {
     const files = await readZip(withComment);
     assert.equal(files.get("a.txt"), "payload");
   });
+
+  it("reads a valid archive with optional records (e.g., ZIP64 locator) between CD and EOCD", async () => {
+    const archive = await writeZip([["a.txt", "payload"]], { compress: false });
+    const eocdOffset = archive.length - 22;
+    const locator = new Uint8Array(20);
+    new DataView(locator.buffer).setUint32(0, 0x07064b50, true);
+    const withGap = new Uint8Array(archive.length + locator.length);
+    withGap.set(archive.subarray(0, eocdOffset), 0);
+    withGap.set(locator, eocdOffset);
+    withGap.set(archive.subarray(eocdOffset), eocdOffset + locator.length);
+    const files = await readZip(withGap);
+    assert.equal(files.get("a.txt"), "payload");
+  });
 });
 
 describe("CJ-3: safetensors bounds validation", () => {
@@ -124,12 +139,13 @@ describe("CJ-3: safetensors bounds validation", () => {
     })()],
     ["negative data_offsets", makeSafetensors({ x: { dtype: "U8", shape: [8], data_offsets: [-8, 0] } }, new Uint8Array(8))],
     ["reversed data_offsets", makeSafetensors({ x: { dtype: "U8", shape: [0], data_offsets: [8, 4] } }, new Uint8Array(8))],
-    ["out-of-bounds unaligned offsets", makeSafetensors({ x: { dtype: "F32", shape: [10], data_offsets: [1, 41] } }, new Uint8Array(8))],
-    ["shape/byte mismatch", makeSafetensors({ x: { dtype: "F32", shape: [10], data_offsets: [0, 8] } }, new Uint8Array(8))],
+    ["out-of-bounds unaligned offsets", makeSafetensors({ x: { dtype: "F32", shape: [10], data_offsets: [1, 41] } }, new Uint8Array(8)), /safetensors/],
+    ["shape/byte mismatch", makeSafetensors({ x: { dtype: "F32", shape: [10], data_offsets: [0, 8] } }, new Uint8Array(8)), /safetensors/],
+    ["prototype property dtype toString", makeSafetensors({ x: { dtype: "toString", shape: [1], data_offsets: [0, 4] } }, new Uint8Array(8)), /unsupported safetensors dtype/],
   ];
-  for (const [label, buf] of cases) {
+  for (const [label, buf, pattern = /safetensors/] of cases) {
     it(`rejects ${label}`, () => {
-      assert.throws(() => parseSafetensors(buf), /safetensors/);
+      assert.throws(() => parseSafetensors(buf), pattern);
     });
   }
 });
@@ -192,6 +208,7 @@ describe("CJ-5: SMILES and RDKit-view hydrogen bounds", () => {
 describe("CJ-6: assembly operation expression expansion cap", () => {
   it("rejects huge ranges and Cartesian blowups while expanding valid expressions", () => {
     assert.throws(() => parseOperationExpression("(1-100000000)"), /exceeds|invalid/);
+    assert.throws(() => parseOperationExpression("(1-4096,1-4096)"), /exceeds 4096 steps/);
     assert.throws(() => parseOperationExpression("(1-100)(1-100)(1-100)(1-100)"), /expands past/);
     assert.throws(() => parseOperationExpression("(5-2)"), /invalid/);
     assert.deepEqual(parseOperationExpression("(1,2)(3-4)"), [["3", "1"], ["3", "2"], ["4", "1"], ["4", "2"]]);
@@ -216,13 +233,26 @@ fn main() { out[0] = DOUBLE; }`;
   });
 
   it("refuses to hoist constants shadowed by struct fields, member access, or local bindings", () => {
-    const wgsl = `const N: u32 = 64u;
+    const cases = [
+      `const N: u32 = 64u;
 struct P { N: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
 @compute @workgroup_size(1)
-fn main() { out[0] = p.N + N; }`;
-    assert.deepEqual(lengthPlan(wgsl).generic, []);
+fn main() { out[0] = p.N + N; }`,
+      `const N: u32 = 64u;
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1)
+fn main() { var<function> N: u32 = 1u; out[0] = N; }`,
+      `const N: u32 = 64u;
+alias N = u32;
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1)
+fn main() { out[0] = N(1); }`,
+    ];
+    for (const wgsl of cases) {
+      assert.deepEqual(lengthPlan(wgsl).generic, []);
+    }
   });
 });
 
@@ -289,8 +319,12 @@ describe("CJ-12: A3M query sequence parity check", () => {
       () => mergeJobAlignments({ unpaired: [">q\nACD\n"], paired: [null] }, ["ACDEFG"], ["protein"]),
       /wrong aligned length/,
     );
-    // Insertions and AF3 ambiguity equivalences (B=D, Z=E, U=C, O/J=X) remain valid.
-    const ok = mergeJobAlignments({ unpaired: [">q\naaaDECXbbb\n"], paired: [null] }, ["BZUO"], ["protein"]);
+    // Insertions, # comment lines, wrapped query lines, and AF3 ambiguity equivalences remain valid.
+    const ok = mergeJobAlignments(
+      { unpaired: ["#4\t1\n>q\naaaDE\nCXbbb\n>h1\nACDE\n"], paired: [null] },
+      ["BZUO"],
+      ["protein"],
+    );
     assert.equal(ok.msaColumnKinds.length, 4);
   });
 });
@@ -323,6 +357,31 @@ describe("CJ-14: fast-variance LayerNorm cancellation clamp", () => {
     assert.ok(out.every((v) => Number.isFinite(v)));
   });
 
+  it("clamps fast-variance expressions in generated transition and confidence WGSL shaders", () => {
+    const hasUnclampedSquareSub = (src) => src.split("\n").some((line) => {
+      if (/^\s*(\/\/|\*)/.test(line)) return false;
+      const m = /-\s*([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)/.exec(line);
+      return m !== null && m[1] === m[2] && !/exp\(-/.test(line) && !/\bmax\s*\(/.test(line);
+    });
+    const transitionFast = createTransitionShader(
+      { rows: 16, channels: 128, factor: 4, width: 64 },
+      { inputLayerNormScale: 0, inputLayerNormOffset: 128, transition1: 256, transition2: 512 },
+      1e-5,
+      "fast",
+    );
+    assert.ok(transitionFast.includes("let variance_0 = max("));
+    assert.equal(hasUnclampedSquareSub(transitionFast), false);
+
+    const zeroOffsets = new Proxy({}, { get: () => 0 });
+    const shape = { tokens: 8, pairChannels: 128, singleChannels: 384, targetFeatWidth: 64, dense: 24 };
+    for (const reembed of [null, zeroOffsets]) {
+      const shaders = createConfidenceShaders(shape, zeroOffsets, zeroOffsets, 1e-5, "fast", reembed);
+      for (const [name, wgsl] of Object.entries(shaders)) {
+        assert.equal(hasUnclampedSquareSub(wgsl), false, `unclamped fast variance in confidence.${name}`);
+      }
+    }
+  });
+
   it("clamps every fast-variance subtraction across cpu/, webgl/, and webgpu/", () => {
     const unclamped = [];
     const walk = (dir) => {
@@ -332,7 +391,9 @@ describe("CJ-14: fast-variance LayerNorm cancellation clamp", () => {
         else if (name.endsWith(".js")) {
           const lines = readFileSync(path, "utf8").split("\n");
           lines.forEach((line, idx) => {
-            if (/-\s*mean\s*\*\s*mean/.test(line) && !/(Math\.max|max)\s*\(/.test(line)) {
+            if (/^\s*(\/\/|\*)/.test(line)) return;
+            const m = /-\s*([A-Za-z_][A-Za-z0-9_$.{}]*)\s*\*\s*([A-Za-z_][A-Za-z0-9_$.{}]*)/.exec(line);
+            if (m && m[1] === m[2] && !/exp\(-/.test(line) && !/(Math\.max|max)\s*\(/.test(line)) {
               unclamped.push(`${path}:${idx + 1}: ${line.trim()}`);
             }
           });

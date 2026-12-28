@@ -173,23 +173,42 @@ export async function readZip(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // ...scanned backwards, because the record ends with a comment of any length.
   let end = -1;
+  let fallback = -1;
   const minEnd = Math.max(0, bytes.length - 22 - 0xffff);
   for (let at = bytes.length - 22; at >= minEnd; at -= 1) {
     if (view.getUint32(at, true) !== SIGNATURE.end) continue;
     if (at + 22 + view.getUint16(at + 20, true) !== bytes.length) continue;
-    if (view.getUint32(at + 16, true) + view.getUint32(at + 12, true) !== at) continue;
-    end = at;
-    break;
+    const entryCount = view.getUint16(at + 10, true);
+    const cdSize = view.getUint32(at + 12, true);
+    const cdOffset = view.getUint32(at + 16, true);
+    const cdEnd = cdOffset + cdSize;
+    if (cdEnd > at) continue;
+    if (entryCount > 0) {
+      if (cdSize < 46 || view.getUint32(cdOffset, true) !== SIGNATURE.central) continue;
+    } else if (cdSize !== 0) {
+      continue;
+    } else if (cdEnd < at) {
+      if (cdEnd + 4 > at) continue;
+      const gapSig = view.getUint32(cdEnd, true);
+      if (gapSig !== 0x06064b50 && gapSig !== 0x07064b50 && gapSig !== 0x05054b50) continue;
+    }
+    if (cdEnd === at) {
+      end = at;
+      break;
+    }
+    if (fallback < 0) fallback = at;
   }
+  if (end < 0) end = fallback;
   if (end < 0) throw new Error("that file is not a zip archive");
 
   const count = view.getUint16(end + 10, true);
   const centralSize = view.getUint32(end + 12, true);
   let at = view.getUint32(end + 16, true);
-  if (at + centralSize > end) throw new Error("this archive's directory is damaged");
+  const centralEnd = at + centralSize;
+  if (centralEnd > end) throw new Error("this archive's directory is damaged");
   const files = new Map();
   for (let index = 0; index < count; index += 1) {
-    if (at + 46 > end || view.getUint32(at, true) !== SIGNATURE.central) {
+    if (at + 46 > centralEnd || view.getUint32(at, true) !== SIGNATURE.central) {
       throw new Error("this archive's directory is damaged");
     }
     const method = view.getUint16(at + 10, true);
@@ -201,7 +220,7 @@ export async function readZip(bytes) {
     const commentLength = view.getUint16(at + 32, true);
     const localAt = view.getUint32(at + 42, true);
     const nextAt = at + 46 + nameLength + extraLength + commentLength;
-    if (nextAt > end) throw new Error("this archive's directory is damaged");
+    if (nextAt > centralEnd) throw new Error("this archive's directory is damaged");
     const name = decoder.decode(bytes.subarray(at + 46, at + 46 + nameLength));
 
     if (localAt + 30 > bytes.length || view.getUint32(localAt, true) !== SIGNATURE.local) {

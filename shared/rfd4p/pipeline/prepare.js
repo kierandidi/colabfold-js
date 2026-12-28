@@ -217,19 +217,28 @@ export function parseOperationExpression(expr, { maxOperations = MAX_ASSEMBLY_OP
   if (!text) return [];
   const groups = text.includes('(') ? [...text.matchAll(/\(([^)]*)\)/g)].map((m) => m[1]) : [text];
   if (groups.length === 0) return [];
-  const expanded = groups.map((g) => g.split(',').flatMap((part) => {
-    const p = part.trim();
-    const range = /^(\d+)-(\d+)$/.exec(p);
-    if (!range) return p ? [p] : [];
-    const lo = Number(range[1]);
-    const hi = Number(range[2]);
-    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi || hi - lo + 1 > maxOperations) {
-      throw new Error(`operation expression range "${p}" is invalid or exceeds ${maxOperations} steps`);
-    }
+  const expanded = groups.map((g) => {
     const out = [];
-    for (let i = lo; i <= hi; i += 1) out.push(String(i));
+    for (const part of g.split(',')) {
+      const p = part.trim();
+      if (!p) continue;
+      const range = /^(\d+)-(\d+)$/.exec(p);
+      if (!range) {
+        if (out.length + 1 > maxOperations) {
+          throw new Error(`operation expression "${text}" expands past ${maxOperations} operations`);
+        }
+        out.push(p);
+        continue;
+      }
+      const lo = Number(range[1]);
+      const hi = Number(range[2]);
+      if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi || out.length + (hi - lo + 1) > maxOperations) {
+        throw new Error(`operation expression range "${p}" is invalid or exceeds ${maxOperations} steps`);
+      }
+      for (let i = lo; i <= hi; i += 1) out.push(String(i));
+    }
     return out;
-  }));
+  });
   let ops = [[]];
   for (const group of expanded.reverse()) {
     if (ops.length * group.length > maxOperations) {

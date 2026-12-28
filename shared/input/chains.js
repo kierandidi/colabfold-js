@@ -637,9 +637,31 @@ function canonicalQueryLetter(ch, kind) {
   return PROTEIN_QUERY_MAP[ch] ?? "X";
 }
 
+function firstA3mRecord(text) {
+  let pos = 0;
+  let started = false;
+  const lines = [];
+  while (pos < text.length) {
+    let nl = text.indexOf("\n", pos);
+    if (nl < 0) nl = text.length;
+    const line = text.slice(pos, nl).trim();
+    pos = nl + 1;
+    if (line === "" || line.startsWith("#")) continue;
+    if (line.startsWith(">")) {
+      if (started) break;
+      started = true;
+      lines.push(line);
+      continue;
+    }
+    if (!started) return text.slice(0, nl);
+    lines.push(line);
+  }
+  return lines.join("\n");
+}
+
 function checkChainA3mQuery(text, expected, kind) {
   if (!text || text.trim() === "") return;
-  const parsed = parseA3m(text, { anyLetter: kind !== "protein" });
+  const parsed = parseA3m(firstA3mRecord(text), { anyLetter: kind !== "protein" });
   if (parsed.length !== expected.length) throw new Error("MSA query has wrong aligned length");
   const query = parsed.sequences[0];
   const want = expected.toUpperCase();

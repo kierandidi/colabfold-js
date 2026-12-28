@@ -401,7 +401,7 @@ ${channels % WORKGROUP === 0 && WORKGROUP <= 128 ? (() => {
     }
     let mean_${g} = reduce_a[0] / ${vector}(f32(CHANNELS));
     ${variance === "fast"
-      ? `let variance_${g} = reduce_b[0] / ${vector}(f32(CHANNELS)) - mean_${g} * mean_${g};`
+      ? `let variance_${g} = max(reduce_b[0] / ${vector}(f32(CHANNELS)) - mean_${g} * mean_${g}, ${zero});`
       : `var centered_total_${g} = ${zero};
     ${overSteps((s) => `{
       let d_${s}_${g} = in_${s}_${g} - mean_${g};

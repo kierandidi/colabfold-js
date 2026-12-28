@@ -49,8 +49,10 @@ export function parseSafetensors(buffer) {
     if (!Array.isArray(info.shape) || !info.shape.every((d) => Number.isSafeInteger(d) && d >= 0)) {
       throw new Error(`${name}: invalid safetensors shape`);
     }
+    if (!Object.hasOwn(DTYPE_BYTES, info.dtype)) {
+      throw new Error(`${name}: unsupported safetensors dtype ${info.dtype}`);
+    }
     const elemBytes = DTYPE_BYTES[info.dtype];
-    if (!elemBytes) throw new Error(`${name}: unsupported safetensors dtype ${info.dtype}`);
     if (!Array.isArray(info.data_offsets) || info.data_offsets.length !== 2) {
       throw new Error(`${name}: invalid safetensors data_offsets`);
     }

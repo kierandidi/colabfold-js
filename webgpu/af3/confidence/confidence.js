@@ -561,7 +561,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
   if (local < 1u) { reduce_a[local] += reduce_a[local + 1u]; reduce_b[local] += reduce_b[local + 1u]; }
   workgroupBarrier();
   let s_mean = reduce_a[0] / f32(C_S);
-  let s_variance = reduce_b[0] / f32(C_S) - s_mean * s_mean;
+  let s_variance = max(reduce_b[0] / f32(C_S) - s_mean * s_mean, 0.0);
   let s_inverse = inverseSqrt(s_variance + EPSILON);
   ${singleChannels % 64 === 0 ? (() => {
     const steps = singleChannels / 64;
@@ -831,9 +831,9 @@ fn reduce_two_stats(v: vec4<f32>, local: u32) -> vec4<f32> {
   workgroupBarrier();
   let s = reduce_v4[0];
   let mean1 = s.x / f32(C_Z);
-  let var1 = s.y / f32(C_Z) - mean1 * mean1;
+  let var1 = max(s.y / f32(C_Z) - mean1 * mean1, 0.0);
   let mean2 = s.z / f32(C_Z);
-  let var2 = s.w / f32(C_Z) - mean2 * mean2;
+  let var2 = max(s.w / f32(C_Z) - mean2 * mean2, 0.0);
   return vec4<f32>(mean1, inverseSqrt(var1 + EPSILON), mean2, inverseSqrt(var2 + EPSILON));
 }
 
