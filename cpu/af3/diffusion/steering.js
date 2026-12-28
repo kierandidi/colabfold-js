@@ -42,6 +42,12 @@ export const STEER_BETA = 2;
 export function steeringEnergy(positions, atomMask, dense, steer) {
   const cutoff = steer.cutoff ?? STEER_CUTOFF;
   const beta = steer.beta ?? STEER_BETA;
+  if (!(beta > 0 && Number.isFinite(beta))) {
+    throw new RangeError(`steering beta must be finite and positive, got ${beta}`);
+  }
+  if (steer.binder.length === 0 || steer.pocket.length === 0) {
+    return { energy: 0, push: [0, 0, 0], largest: 0 };
+  }
   const centroid = (token) => {
     const at = [0, 0, 0];
     let count = 0;

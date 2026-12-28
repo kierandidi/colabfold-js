@@ -29,16 +29,49 @@ export function weightedRigidAlign(x, target, weights, atoms) {
   }
 
   // H = sum w * (target - mu_target) (x - mu_x)^T
-  const h = new Float64Array(9);
+  // Normalize centered coordinates and weights before accumulating H (and H before
+  // H^T H) so large coordinates/weights cannot overflow to Infinity/NaN; the optimal
+  // rotation R is invariant to positive scalar rescaling.
+  let maxW = 0;
+  let scaleX = 0;
+  let scaleTarget = 0;
   for (let atom = 0; atom < atoms; atom += 1) {
     const w = weights[atom];
     if (w === 0) continue;
+    const aw = Math.abs(w);
+    if (aw > maxW) maxW = aw;
     for (let i = 0; i < 3; i += 1) {
-      const a = target[atom * 3 + i] - centreTarget[i];
-      for (let j = 0; j < 3; j += 1) {
-        h[i * 3 + j] += w * a * (x[atom * 3 + j] - centre[j]);
+      const dx = Math.abs(x[atom * 3 + i] - centre[i]);
+      const dt = Math.abs(target[atom * 3 + i] - centreTarget[i]);
+      if (dx > scaleX) scaleX = dx;
+      if (dt > scaleTarget) scaleTarget = dt;
+    }
+  }
+  const invW = maxW > 0 ? 1 / maxW : 0;
+  const invX = scaleX > 0 ? 1 / scaleX : 0;
+  const invTarget = scaleTarget > 0 ? 1 / scaleTarget : 0;
+
+  const h = new Float64Array(9);
+  if (invW > 0 && invX > 0 && invTarget > 0) {
+    for (let atom = 0; atom < atoms; atom += 1) {
+      const w = weights[atom] * invW;
+      if (w === 0) continue;
+      for (let i = 0; i < 3; i += 1) {
+        const a = (target[atom * 3 + i] - centreTarget[i]) * invTarget;
+        for (let j = 0; j < 3; j += 1) {
+          h[i * 3 + j] += w * a * ((x[atom * 3 + j] - centre[j]) * invX);
+        }
       }
     }
+  }
+  let hScale = 0;
+  for (let k = 0; k < 9; k += 1) {
+    const ah = Math.abs(h[k]);
+    if (ah > hScale) hScale = ah;
+  }
+  if (hScale > 0) {
+    const invH = 1 / hScale;
+    for (let k = 0; k < 9; k += 1) h[k] *= invH;
   }
 
   // H = U S V^T, from the eigenvectors of H^T H (= V) and H V = U S.
@@ -143,7 +176,7 @@ export function weightedRigidAlign(x, target, weights, atoms) {
   }
 
   // x_c @ R^T + mu_target.
-  const out = new Float32Array(x.length);
+  const out = x instanceof Float64Array ? new Float64Array(x.length) : new Float32Array(x.length);
   for (let atom = 0; atom < atoms; atom += 1) {
     for (let i = 0; i < 3; i += 1) {
       let sum = 0;

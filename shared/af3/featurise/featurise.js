@@ -2087,7 +2087,12 @@ export function featuriseProtein(sequence, options = {}) {
   }
   if (options.queryOnce === true && sequences > 1) {
     let self = true;
-    for (let at = tokens; at < sequences * tokens && self; at += 1) self = msa[at] === msa[at % tokens];
+    for (let at = tokens; at < sequences * tokens && self; at += 1) {
+      const token = at % tokens;
+      const gapMatch = (token >= polymerTokens && (options.ligandMsaUnk === true || options.ligandResidueRestype === true))
+        || (options.proteinOnlyMsa === true && nucleicToken[token]);
+      self = msa[at] === msa[token] || (gapMatch && msa[at] === MSA_GAP);
+    }
     if (self) {
       sequences = 1;
       msa = msa.slice(0, tokens); msaMask = msaMask.slice(0, tokens); deletionMatrix = deletionMatrix.slice(0, tokens);
