@@ -75,7 +75,7 @@ function ciStartsWith(s, prefix) {
 const ciEq = (s, other) => s.length === other.length && ciStartsWith(s, other);
 
 function isLoopTerminator(line) {
-  return line === "" || line[0] === "#" || line[0] === "_" || ciStartsWith(line, "loop_") || ciStartsWith(line, "data_")
+  return line[0] === "_" || ciStartsWith(line, "loop_") || ciStartsWith(line, "data_")
     || ciStartsWith(line, "stop_") || ciStartsWith(line, "global_") || ciStartsWith(line, "save_");
 }
 

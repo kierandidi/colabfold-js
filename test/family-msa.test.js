@@ -128,3 +128,36 @@ test("query-only paired and duplicate-self MSAs preserve each family's real homo
   assert.deepEqual(rows("openbind0", ["ACDEF", "KKKKK"], repeated, ["", k]), expected);
   assert.deepEqual(rows("openfold3", ["ACDEF", "KKKKK"], repeated, ["", k]), [...expected, "ACDEG-----"]);
 });
+
+test("OpenDDE RNA duplicate-self MSAs keep deletionMean zero and emit no spurious protein-gap row", () => {
+  const dialect = dialectFor("opendde");
+  const run = (chains, chainKinds, unpaired, paired) => {
+    const { alignment, msaColumnKinds } = mergeJobAlignments({ unpaired, paired }, chains, chainKinds);
+    return af3BatchFromA3m(chains.join(":"), alignment, { ...featuriserDialect(dialect), chainKinds, msaColumnKinds }).batch;
+  };
+  const b1 = run(["ACGUA"], ["rna"], [">q\nACGUA\n>dup\nAaaCGUA\n"], [""]);
+  assert.equal(b1.sequences, 1);
+  assert.deepEqual(Array.from(b1.deletionMatrix), [0, 0, 0, 0, 0]);
+  assert.deepEqual(Array.from(b1.deletionMean), [0, 0, 0, 0, 0]);
+
+  const b2 = run(["ACDEF", "ACGUA"], ["protein", "rna"],
+    [">q\nACDEF\n", ">q\nACGUA\n>dup\nAaaCGUA\n"], ["", ""]);
+  assert.equal(b2.sequences, 1);
+  assert.ok(Array.from(b2.deletionMean).every((v) => v === 0));
+});
+
+test("Boltz-2 preserves 3-chain partial pairing and query-only boltzChainMsa without unpaired", () => {
+  assert.equal(boltzChainMsa(">q\nACDEF\n", "").length, 1);
+  const b = af3BatchFromA3m("AA:KK:DD", "").batch;
+  const msas = [
+    boltzChainMsa(">q\nAA\n>p1\nAD\n", ">q\nAA\n>u1\nAC\n"),
+    boltzChainMsa(">q\nKK\n>p1\nKL\n", ">q\nKK\n>u2\nKM\n"),
+    boltzChainMsa(">q\nDD\n>p1\n--\n", ">q\nDD\n>u3\nDE\n"),
+  ];
+  assert.equal(applyBoltzMsa(b, msas, false), true);
+  const rows = Array.from({ length: b.sequences }, (_, r) => Array.from(b.msa.slice(r * b.tokens, (r + 1) * b.tokens),
+    (code) => "ARNDCQEGHILKMFPSTWYVX-"[code]).join(""));
+  const flags = Array.from({ length: b.sequences }, (_, r) => Array.from(b.msaPaired.slice(r * b.tokens, (r + 1) * b.tokens)).join(""));
+  assert.deepEqual(rows, ["AAKKDD", "AAKKDD", "ADKLDE", "ADKL--", "ACKM--"]);
+  assert.deepEqual(flags, ["111111", "111111", "111100", "000000", "000000"]);
+});

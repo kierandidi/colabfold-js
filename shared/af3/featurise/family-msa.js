@@ -119,9 +119,9 @@ export function perChainTexts(alignment, sequences, kinds, coversNucleic, refuse
 /** one chain's sequences as parse_csv leaves them (compute_msa's CSV, then parse_csv; maxSeqs its --max_msa_seqs) */
 export function boltzChainMsa(paired, unpaired, maxSeqs = 8192) {
   const P = fastaRecords(paired).slice(0, 8192), U = fastaRecords(unpaired);
+  const hasPairedRows = P.length > 1;
   const csv = [];
-  P.forEach((record, i) => { if (/[^-]/.test(record.row)) csv.push({ key: i, row: record.row }); });
-  if (csv.length <= 1) csv.length = 0;  // no paired homolog: the unpaired block supplies the query
+  P.forEach((record, i) => { if (/[^-]/.test(record.row)) csv.push({ key: hasPairedRows ? i : -1, row: record.row }); });
   const havePaired = csv.length;
   let un = U.map((record) => record.row);
   if (un.length > 16384 - havePaired) un = un.slice(0, 16384 - havePaired);
@@ -172,7 +172,8 @@ export function applyBoltzMsa(b, msas, if2 = false) {
     }
   }
   const chainsOf = (k) => new Set(taxa.get(k).map((p) => p[0])).size;
-  const kept = keyOrder.filter((k) => taxa.get(k).length > 1);
+  const rawKept = keyOrder.filter((k) => taxa.get(k).length > 1);
+  const kept = rawKept.some((k) => k > 0) ? rawKept : [];
   kept.sort((x, y) => chainsOf(y) - chainsOf(x));       // (Array.prototype.sort is stable)
   const available = [];
   for (let c = 0; c < C; c += 1) {
@@ -541,10 +542,7 @@ function pxFeaturize(m, kind) {
  */
 export function applyProtenixMsa(b, chains, queryOnce = false) {
   const T = b.tokens, C = chains.length, RESTYPES = b.profile.length / T;
-  const hasHits = (text) => {
-    const m = pxParse(text);
-    return m.seqs.length > 1 && (!queryOnce || pxDedup(m).seqs.length > 1);
-  };
+  const hasHits = (text) => pxParse(text).seqs.length > 1;
   if (!chains.some((c) => ((c.kind === "protein" || c.kind === "rna") && hasHits(c.unpaired))
                           || (c.kind === "protein" && hasHits(c.paired)))) return false;
   const needPairing = new Set(chains.filter((c) => c.kind === "protein").map((c) => c.sequence)).size > 1;
@@ -653,9 +651,21 @@ export function applyProtenixMsa(b, chains, queryOnce = false) {
       if (toks.every((t) => msa[r * T + t] === 21)) for (const t of toks) msa[r * T + t] = query[t];
     }
   }
-  const mask = new Uint8Array(R * T).fill(1);
-  for (let t = 0; t < T; t += 1) if (!(b.seqMask[t] > 0)) for (let r = 0; r < R; r += 1) mask[r * T + t] = 0;
-  b.sequences = R; b.msa = msa; b.deletionMatrix = del; b.msaMask = mask; b.pairedRows = maxP;
+  let outRows = R;
+  if (queryOnce && R > 1) {
+    let self = true;
+    for (let r = 1; r < R && self; r += 1) {
+      for (let t = 0; t < T; t += 1) {
+        if (b.seqMask[t] > 0 && msa[r * T + t] !== msa[t]) { self = false; break; }
+      }
+    }
+    if (self) outRows = 1;
+  }
+  const finalMsa = outRows === R ? msa : msa.slice(0, T);
+  const finalDel = outRows === R ? del : del.slice(0, T);
+  const mask = new Uint8Array(outRows * T).fill(1);
+  for (let t = 0; t < T; t += 1) if (!(b.seqMask[t] > 0)) for (let r = 0; r < outRows; r += 1) mask[r * T + t] = 0;
+  b.sequences = outRows; b.msa = finalMsa; b.deletionMatrix = finalDel; b.msaMask = mask; b.pairedRows = Math.min(maxP, outRows);
   for (let t = 0; t < T; t += 1) {
     const c = chainOf[t], k = colOf[t];
     if (c < 0 || k < 0 || k >= up[c].cols || !readsMsa(c)) continue;

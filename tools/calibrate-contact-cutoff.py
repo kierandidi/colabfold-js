@@ -66,10 +66,11 @@ def atom_site(text):
         comp = get("label_comp_id")
         if comp in WATERS:
             continue
+        auth_chain, auth_seq = get("auth_asym_id"), get("auth_seq_id")
         out.append({
             "group": get("group_pdb"), "comp": comp,
-            "chain": get("auth_asym_id") or get("label_asym_id"),
-            "seq": get("auth_seq_id") or get("label_seq_id"),
+            "chain": auth_chain if auth_chain not in ("", "?", ".") else get("label_asym_id"),
+            "seq": auth_seq if auth_seq not in ("", "?", ".") else get("label_seq_id"),
             "name": get("label_atom_id"),
             "xyz": (float(get("cartn_x")), float(get("cartn_y")), float(get("cartn_z"))),
         })

@@ -40,7 +40,9 @@ def ca_from_cif(path, chain=None):
             seen = True
         if row.get("group_pdb", "ATOM") not in ("ATOM", "HETATM") or row["label_atom_id"] != "CA":
             continue
-        if chain and row.get("auth_asym_id", row.get("label_asym_id")) != chain:
+        auth_chain = row.get("auth_asym_id")
+        row_chain = auth_chain if auth_chain not in (None, "", "?", ".") else row.get("label_asym_id")
+        if chain and row_chain != chain:
             continue
         out.append([float(row[key]) for key in ("cartn_x", "cartn_y", "cartn_z")])
     if not seen:
