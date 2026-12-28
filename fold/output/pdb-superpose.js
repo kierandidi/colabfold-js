@@ -12,7 +12,7 @@
  * in order. Two texts with different atom counts come back unmoved.
  */
 
-const isAtom = (line) => line.startsWith("ATOM") || line.startsWith("HETATM");
+const isAtom = (line) => line.startsWith("ATOM  ") || line.startsWith("HETATM");
 const coordinates = (lines) => lines.filter(isAtom).map((line) => [
   Number.parseFloat(line.slice(30, 38)), Number.parseFloat(line.slice(38, 46)), Number.parseFloat(line.slice(46, 54))]);
 
@@ -63,6 +63,7 @@ export function superposePdbOnto(text, reference) {
   const moving = coordinates(lines);
   const fixed = coordinates(reference.split("\n"));
   if (moving.length < 3 || moving.length !== fixed.length) return text;
+  if (!moving.every((p) => p.every(Number.isFinite)) || !fixed.every((p) => p.every(Number.isFinite))) return text;
   const centre = (points) => points.reduce((sum, p) => sum.map((value, k) => value + p[k] / points.length), [0, 0, 0]);
   const cm = centre(moving);
   const cf = centre(fixed);

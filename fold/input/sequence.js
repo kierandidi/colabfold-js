@@ -84,7 +84,7 @@ export function cleanSequenceMap(text) {
         offsets.push(at + i);
       }
     }
-    at += line.length + 1;                 // the newline the split removed
+    at += line.length + (text[at + line.length] === "\r" && text[at + line.length + 1] === "\n" ? 2 : 1);
   });
   return { cleaned, offsets };
 }

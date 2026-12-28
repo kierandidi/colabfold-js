@@ -1297,7 +1297,9 @@ function formatCifAtomName(atomName) {
  * 3-decimal round-half-to-even formatting.
  */
 function formatCifCoord(val) {
+  if (!Number.isFinite(val)) return '?';
   const f = Math.fround(val);
+  if (!Number.isFinite(f)) return '?';
   const scaled = f * 1000.0;
   const fl = Math.floor(scaled);
   const diff = scaled - fl;
@@ -1385,7 +1387,7 @@ export function toMultiModelCifString(models, options = {}) {
       const seqId = a.resId ?? 1;
       const insCode = a.insCode || '.';
       const authSeqId = a.authSeqId ?? seqId;
-      const bIso = Number.isFinite(a.bFactor) ? String(a.bFactor) : 'nan';
+      const bIso = Number.isFinite(a.bFactor) ? String(a.bFactor) : '?';
       const occ = Number.isFinite(a.occupancy) ? a.occupancy.toFixed(1) : '1.0';
       const chargeStr =
         a.charge && a.charge !== 0 ? (a.charge > 0 ? `+${a.charge}` : `${a.charge}`) : '?';
@@ -1480,13 +1482,22 @@ export function toPdbString(atomsOrResult, options = {}) {
     const elem = String(a.element || inferElementSymbol(a.atomName)).trim().toUpperCase();
     const atomField = formatPdbAtomField(a.atomName, elem);
     const resName = String(a.resName || 'UNK').slice(0, 3).padStart(3, ' ');
-    const resSeq = String(a.resId ?? 1).slice(-4).padStart(4, ' ');
+    const rawResId = Math.trunc(Number.isFinite(a.resId) ? a.resId : 1);
+    const resSeq = String(Math.min(9999, Math.max(-999, rawResId))).padStart(4, ' ');
     const insCode = String(a.insCode || ' ').slice(0, 1);
-    const xStr = Number(a.x).toFixed(3).padStart(8, ' ');
-    const yStr = Number(a.y).toFixed(3).padStart(8, ' ');
-    const zStr = Number(a.z).toFixed(3).padStart(8, ' ');
-    const occStr = (Number.isFinite(a.occupancy) ? a.occupancy : 1.0).toFixed(2).padStart(6, ' ');
-    const bVal = Number.isFinite(a.bFactor) ? a.bFactor : 0.0;
+    const formatPdbCoord = (v) => {
+      const num = Number(v);
+      if (!Number.isFinite(num)) {
+        throw new RangeError(`toPdbString: non-finite coordinate (${v}) at atom ${i}`);
+      }
+      return Math.min(9999.999, Math.max(-999.999, num)).toFixed(3).padStart(8, ' ');
+    };
+    const xStr = formatPdbCoord(a.x);
+    const yStr = formatPdbCoord(a.y);
+    const zStr = formatPdbCoord(a.z);
+    const occVal = Number.isFinite(a.occupancy) ? Math.min(999.99, Math.max(-99.99, a.occupancy)) : 1.0;
+    const occStr = occVal.toFixed(2).padStart(6, ' ');
+    const bVal = Number.isFinite(a.bFactor) ? Math.min(999.99, Math.max(-99.99, a.bFactor)) : 0.0;
     const bStr = bVal.toFixed(2).padStart(6, ' ');
     const elemField = elem.slice(0, 2).padStart(2, ' ');
 
@@ -1546,11 +1557,12 @@ function splitCifTokens(line) {
  *   crdSrcComponent: string,
  * }>}
  */
-export function parseAtomSiteCif(cifText) {
+export function parseAtomSiteCif(cifText, options = {}) {
   const lines = String(cifText || '').split(/\r?\n/);
   const headers = [];
   const atoms = [];
   let inAtomSite = false;
+  let selectedModel = options.modelNum != null ? String(options.modelNum) : null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i].trim();
@@ -1576,6 +1588,10 @@ export function parseAtomSiteCif(cifText) {
       const row = {};
       for (let c = 0; c < headers.length; c += 1) {
         row[headers[c]] = cols[c];
+      }
+      if (row.pdbx_PDB_model_num !== undefined && row.pdbx_PDB_model_num !== '.' && row.pdbx_PDB_model_num !== '?') {
+        if (selectedModel === null) selectedModel = row.pdbx_PDB_model_num;
+        if (row.pdbx_PDB_model_num !== selectedModel) continue;
       }
       const seqStr =
         row.label_seq_id !== undefined && row.label_seq_id !== '.' && row.label_seq_id !== '?'

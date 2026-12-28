@@ -180,36 +180,60 @@ export function parseCIFAtoms(text) {
     };
 
     let firstModel = null;
+    const pending = [];
     while (at.pos <= text.length) {
-      const line = trimView(nextRawLine(text, at));
-      if (isLoopTerminator(line)) break;
-      const row = splitFields(line);
-      if (row.length === 0 || row.length < columns.length) continue;
+      const raw = nextRawLine(text, at);
+      if (raw[0] === ";") {
+        const parts = [raw.slice(1).replace(/\r$/, "")];
+        while (at.pos <= text.length) {
+          const next = nextRawLine(text, at);
+          if (next[0] === ";") break;
+          parts.push(next.replace(/\r$/, ""));
+        }
+        pending.push(parts.join("\n").trim());
+      } else {
+        const line = trimView(raw);
+        if (line === "") {
+          if (pending.length === 0) break;
+          continue;
+        }
+        if (isLoopTerminator(line)) break;
+        const fields = splitFields(line);
+        for (let f = 0; f < fields.length; f += 1) pending.push(fields[f]);
+      }
+      while (pending.length >= columns.length) {
+        const row = pending.splice(0, columns.length);
 
-      const model = pick(row, "pdbx_pdb_model_num", "1");
-      if (firstModel === null) firstModel = model;
-      if (model !== firstModel) break;
+        const model = pick(row, "pdbx_pdb_model_num", "1");
+        if (firstModel === null) firstModel = model;
+        if (model !== firstModel) return atoms;
 
-      const iCode = pick(row, "pdbx_pdb_ins_code", "");
-      const altLoc = pick(row, "label_alt_id", "");
-      atoms.push({
-        hetero: pick(row, "group_pdb", "ATOM") === "HETATM",
-        name: pickPresent(row, "auth_atom_id", pickPresent(row, "label_atom_id", "")),
-        altLoc: altLoc === "." || altLoc === "?" ? "" : altLoc,
-        resName: pickPresent(row, "auth_comp_id", pickPresent(row, "label_comp_id", "")).toUpperCase(),
-        chain: pickPresent(row, "auth_asym_id", pickPresent(row, "label_asym_id", "A")),
-        resSeq: parseInt(pickPresent(row, "auth_seq_id", pickPresent(row, "label_seq_id", "0")), 10),
-        // (the position in the entity's FULL sequence, unresolved residues counted - what an AF3 job's
-        // templateIndices index; NaN where the file has none)
-        labelSeq: parseInt(pick(row, "label_seq_id", "."), 10),
-        iCode: iCode === "." || iCode === "?" ? "" : iCode,
-        x: parseFloat(pick(row, "cartn_x", "0")),
-        y: parseFloat(pick(row, "cartn_y", "0")),
-        z: parseFloat(pick(row, "cartn_z", "0")),
-        occupancy: parseFloat(pick(row, "occupancy", "1")) || 0,
-        element: pick(row, "type_symbol", "").toUpperCase(),
-        entity: pick(row, "label_entity_id", ""),
-      });
+        const x = parseFloat(pick(row, "cartn_x", "0"));
+        const y = parseFloat(pick(row, "cartn_y", "0"));
+        const z = parseFloat(pick(row, "cartn_z", "0"));
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+
+        const iCode = pick(row, "pdbx_pdb_ins_code", "");
+        const altLoc = pick(row, "label_alt_id", "");
+        atoms.push({
+          hetero: pick(row, "group_pdb", "ATOM") === "HETATM",
+          name: pickPresent(row, "auth_atom_id", pickPresent(row, "label_atom_id", "")),
+          altLoc: altLoc === "." || altLoc === "?" ? "" : altLoc,
+          resName: pickPresent(row, "auth_comp_id", pickPresent(row, "label_comp_id", "")).toUpperCase(),
+          chain: pickPresent(row, "auth_asym_id", pickPresent(row, "label_asym_id", "A")),
+          resSeq: parseInt(pickPresent(row, "auth_seq_id", pickPresent(row, "label_seq_id", "")), 10),
+          // (the position in the entity's FULL sequence, unresolved residues counted - what an AF3 job's
+          // templateIndices index; NaN where the file has none)
+          labelSeq: parseInt(pick(row, "label_seq_id", "."), 10),
+          iCode: iCode === "." || iCode === "?" ? "" : iCode,
+          x,
+          y,
+          z,
+          occupancy: parseFloat(pick(row, "occupancy", "1")) || 0,
+          element: pick(row, "type_symbol", "").toUpperCase(),
+          entity: pick(row, "label_entity_id", ""),
+        });
+      }
     }
     return atoms;
   }

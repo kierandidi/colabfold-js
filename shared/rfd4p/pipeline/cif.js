@@ -251,11 +251,11 @@ function tokenizeCif(text) {
       continue;
     }
 
-    // Unquoted token
+    // Unquoted token (in mmCIF/STAR, '#' starts a comment only after whitespace/line-start)
     let j = i;
     while (j < n) {
       const c = text[j];
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '#') break;
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
       j++;
     }
     tokens.push({ value: text.slice(i, j), quoted: false });
@@ -274,10 +274,13 @@ export function parseCifBlock(cifText) {
   const block = {};
   let i = 0;
   const n = tokens.length;
+  let seenData = false;
 
   while (i < n) {
     const tok = tokens[i];
-    if (!tok.quoted && tok.value.startsWith('data_')) {
+    if (!tok.quoted && tok.value.toLowerCase().startsWith('data_')) {
+      if (seenData || Object.keys(block).length > 0) break;
+      seenData = true;
       i++;
       continue;
     }
@@ -642,20 +645,23 @@ export function buildBondsForAtomArray(atoms, cifBlock = null, customBondDict = 
     const hasTid = Array.isArray(atoms.transformation_id);
     const useTid = hasTid && sc.ptnr1_transformation_id && sc.ptnr2_transformation_id;
 
+    const isDefaultSym = (sym) => sym === '1_555' || sym === '?' || sym === '.' || sym === '';
     for (let row = 0; row < nRows; row++) {
       const connType = sc.conn_type_id[row];
       if (connType !== 'covale') continue;
-      if (sc.ptnr1_symmetry && sc.ptnr1_symmetry[row] !== '1_555') continue;
-      if (sc.ptnr2_symmetry && sc.ptnr2_symmetry[row] !== '1_555') continue;
+      if (sc.ptnr1_symmetry && !isDefaultSym(sc.ptnr1_symmetry[row])) continue;
+      if (sc.ptnr2_symmetry && !isDefaultSym(sc.ptnr2_symmetry[row])) continue;
 
       const findPartner = (p) => {
         const asym = sc[`ptnr${p}_label_asym_id`]?.[row] ?? '';
-        const comp = sc[`ptnr${p}_label_comp_id`]?.[row] ?? '';
+        const rawComp = sc[`ptnr${p}_label_comp_id`]?.[row] ?? '';
+        const comp = rawComp === '.' || rawComp === '?' ? '' : rawComp;
         let seq = sc[`ptnr${p}_label_seq_id`]?.[row] ?? '';
-        if (seq === '.' && sc[`ptnr${p}_auth_seq_id`]) {
+        if ((seq === '.' || seq === '?') && sc[`ptnr${p}_auth_seq_id`]) {
           seq = sc[`ptnr${p}_auth_seq_id`][row];
         }
-        const seqInt = safeInt(seq, -999999);
+        const hasSeq = seq !== '' && seq !== '.' && seq !== '?';
+        const seqInt = hasSeq ? safeInt(seq, -999999) : null;
         const atomName = sc[`ptnr${p}_label_atom_id`]?.[row] ?? '';
         const tid = useTid ? sc[`ptnr${p}_transformation_id`][row] : null;
         // The insertion code too, when given: two blocks of new residues side by side share a name and a number
@@ -667,8 +673,8 @@ export function buildBondsForAtomArray(atoms, cifBlock = null, customBondDict = 
         for (let i = 0; i < n; i++) {
           if (
             atoms.chain_id[i] === asym &&
-            atoms.res_name[i] === comp &&
-            atoms.res_id[i] === seqInt &&
+            (!comp || atoms.res_name[i] === comp) &&
+            (seqInt === null || atoms.res_id[i] === seqInt) &&
             atoms.atom_name[i] === atomName &&
             (ins === null || (atoms.ins_code?.[i] ?? '') === ins) &&
             (!useTid || atoms.transformation_id[i] === tid)

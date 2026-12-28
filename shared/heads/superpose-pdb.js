@@ -68,13 +68,17 @@ export function coordinateAtoms(pdb) {
   const hetero = [];
   const altLocs = [];
   const occupancies = [];
+  const parseField = (slice) => {
+    const trimmed = slice.trim();
+    return trimmed === "" ? NaN : Number(trimmed);
+  };
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
     const record = line.slice(...RECORD);
     if (record !== "ATOM  " && record !== "HETATM") continue;
-    const x = Number(line.slice(...X));
-    const y = Number(line.slice(...Y));
-    const z = Number(line.slice(...Z));
+    const x = parseField(line.slice(...X));
+    const y = parseField(line.slice(...Y));
+    const z = parseField(line.slice(...Z));
     // A line whose coordinates do not parse is not one to move; leaving it
     // out of `at` leaves it untouched by the rewrite as well.
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
@@ -87,11 +91,11 @@ export function coordinateAtoms(pdb) {
     // ...0 when the column is blank or unparseable, which reads as "no
     // confidence stated" rather than as a confident zero. Only AlphaFold DB
     // puts anything meaningful here.
-    const bFactor = Number(line.slice(...B_FACTOR));
+    const bFactor = parseField(line.slice(...B_FACTOR));
     bFactors.push(Number.isFinite(bFactor) ? bFactor : 0);
     hetero.push(record === "HETATM");
     altLocs.push(line[ALT_LOC] === undefined ? "" : line[ALT_LOC].trim());
-    const occupancy = Number(line.slice(...OCCUPANCY));
+    const occupancy = parseField(line.slice(...OCCUPANCY));
     occupancies.push(Number.isFinite(occupancy) ? occupancy : 1);
   }
   return { lines, at, points, names, chains, residueNames, residues, bFactors, hetero, altLocs, occupancies };

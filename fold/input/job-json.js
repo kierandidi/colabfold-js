@@ -408,8 +408,9 @@ function copiesOf(body, where) {
   // copies of one chain, which is the only place that dialect says how many -
   // read as a name it would fold a monomer where a dimer was asked for.
   if (Array.isArray(body.id)) {
+    if (body.id.length === 0) refuse(`${where}: id list is empty`);
     if (body.id.length > MAX_COPIES) refuse(`${where}: ${body.id.length} chain ids exceeds limit (${MAX_COPIES})`);
-    return Math.max(1, body.id.length);
+    return body.id.length;
   }
   return 1;
 }
@@ -570,7 +571,12 @@ function readEntry(entry, index, state) {
     // would fold the same atoms as separate molecules, so the row keeps them
     // together, comma-separated, and the featuriser builds the chain
     // (shared/af3/featurise/ccd-component.js, ligandChain).
-    const code = list.map((one) => String(one).trim().toUpperCase().replace(/^CCD_/, "")).join(",");
+    const code = list.map((one) => {
+      if (typeof one !== "string") refuse(`${where}: ligand CCD code must be a string`);
+      const cleaned = one.trim().toUpperCase().replace(/^CCD_/, "");
+      if (!cleaned) refuse(`${where}: empty ligand CCD code`);
+      return cleaned;
+    }).join(",");
     // The codes the job's userCCD defines, which need not look like the dictionary's.
     const userCodes = code.split(",").filter((one) => state.userCodes.includes(one));
     return { type: "ligand", value: code, copies, modifications: [], ids: idsOf(body),
@@ -730,8 +736,28 @@ function refuseCrop(job) {
   const numbering = job.modelResidueNumbering;
   if (numbering === undefined || numbering === null) return;
   if (typeof numbering !== "object" || Array.isArray(numbering)) refuse("modelResidueNumbering must map chain IDs to residue numbers");
+  const chainLengths = new Map();
+  for (const entry of Array.isArray(job.sequences) ? job.sequences : []) {
+    if (!entry || typeof entry !== "object") continue;
+    for (const body of Object.values(entry)) {
+      if (!body || typeof body !== "object" || typeof body.sequence !== "string") continue;
+      const ids = Array.isArray(body.id) ? body.id : body.id !== undefined ? [body.id] : [];
+      for (const id of ids) chainLengths.set(String(id), body.sequence.trim().length);
+    }
+  }
   for (const [chain, values] of Object.entries(numbering)) {
-    if (!Array.isArray(values)) refuse(`modelResidueNumbering for chain ${chain} is not a list of residue numbers`);
+    if (!Array.isArray(values) || values.length === 0) {
+      refuse(`modelResidueNumbering for chain ${chain} is not a non-empty list of residue numbers`);
+    }
+    for (const value of values) {
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99999) {
+        refuse(`modelResidueNumbering for chain ${chain} must contain integers in 1..99999`);
+      }
+    }
+    const expectedLen = chainLengths.get(chain);
+    if (expectedLen !== undefined && values.length !== expectedLen) {
+      refuse(`modelResidueNumbering for chain ${chain} has ${values.length} positions for a chain of length ${expectedLen}`);
+    }
     for (let i = 1; i < values.length; i += 1) {
       if (values[i] !== values[i - 1] + 1) {
         refuse(`modelResidueNumbering crops chain ${chain} (model position ${values[i - 1]} then ${values[i]}):`
@@ -892,9 +918,17 @@ export function jobFromJson(text) {
   }
   let seed;
   if (list.length > 0) {
-    const first = Number(list[0]);
-    if (!Number.isFinite(first) || first < 0) refuse(`seed ${list[0]}`);
-    seed = Math.floor(first);
+    const raw = list[0];
+    let first;
+    if (typeof raw === "number") {
+      first = raw;
+    } else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+      first = Number(raw.trim());
+    } else {
+      refuse(`seed ${raw}`);
+    }
+    if (!Number.isInteger(first) || first < 0 || first > Number.MAX_SAFE_INTEGER) refuse(`seed ${raw}`);
+    seed = first;
   }
   // 🔴 THE FILE'S OWN ALIGNMENTS, per polymer chain COPY in the order the
   // entities expand to chains - the reader above reorders entities, so the
