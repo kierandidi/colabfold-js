@@ -682,12 +682,23 @@ export function featuriseProtein(sequence, options = {}) {
       if (source !== null && !protein && options.modifiedNucleotideKeepsOp3 === true) {
         source = { ...source, atoms: source.atoms.map((atom) => (atom.name === "OP3" ? { ...atom, leaving: false } : atom)) };
       }
+      // (chai-1 drops protein terminal OXT/OXT' on modified residues too - `chaiConformers` / `terminalAtoms: "nucleic"`,
+      // matching chai-lab's conformer cache `drop_atoms=('OXT',)` while keeping modified nucleotides' OP3)
+      const dropsProteinTerminal = protein && (options.chaiConformers === true || options.terminalAtoms === "nucleic");
+      if (source !== null && dropsProteinTerminal) {
+        source = {
+          ...source,
+          atoms: source.atoms.map((atom) => (
+            atom.name === "OXT" || atom.name === "OXT'" ? { ...atom, leaving: true } : atom
+          )),
+        };
+      }
       // (ESMFold2, `modifiedTerminalLast`: esm's prepare_input keeps a modified residue's leaving atoms only where it ENDS
       // the chain, a nucleotide's too - a 5' 2-methylguanosine loses its OP3)
       const endsHere = options.modifiedTerminalLast === true ? at === chain.length - 1
         : protein ? at === chain.length - 1 : at === 0;
       const modification = asked === null ? null
-        : polymerResidue(source, endsHere && !dropsTerminal
+        : polymerResidue(source, endsHere && !dropsTerminal && !dropsProteinTerminal
           && options.modifiedAsOneToken !== true && !atEnds, protein ? "OXT" : "OP3");
       if (modification !== null && asked.standard === true) modification.standard = true;
       residues.push({
@@ -2086,12 +2097,21 @@ export function featuriseProtein(sequence, options = {}) {
     }
   }
   if (options.queryOnce === true && sequences > 1) {
+    // A one-token modified residue (Boltz-2) has its query row overwritten with UNK while the alignment's
+    // duplicate query row holds the parent residue's code; treat that pair as matching the query itself.
+    const oneTokenParent = new Int32Array(tokens).fill(-1);
+    for (const span of modifiedSpans) {
+      if (span.oneToken === true) {
+        oneTokenParent[span.from] = parentAatype(residues[span.residue].kind, residues[span.residue].code);
+      }
+    }
     let self = true;
     for (let at = tokens; at < sequences * tokens && self; at += 1) {
       const token = at % tokens;
       const gapMatch = (token >= polymerTokens && (options.ligandMsaUnk === true || options.ligandResidueRestype === true))
         || (options.proteinOnlyMsa === true && nucleicToken[token]);
-      self = msa[at] === msa[token] || (gapMatch && msa[at] === MSA_GAP);
+      const modMatch = oneTokenParent[token] >= 0 && msa[token] === UNK_AATYPE && msa[at] === oneTokenParent[token];
+      self = msa[at] === msa[token] || modMatch || (gapMatch && msa[at] === MSA_GAP);
     }
     if (self) {
       sequences = 1;

@@ -99,9 +99,10 @@ export function loopOf(text, prefix) {
   let fields = [];   // (the row so far: it may run over several lines)
   let inHeader = false;
   let inBody = false;
+  const lowerPrefix = `${prefix.toLowerCase()}.`;
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith(`${prefix}.`)) {
+    if (trimmed.slice(0, lowerPrefix.length).toLowerCase() === lowerPrefix) {
       if (inBody) break;              // a second loop with the same prefix
       const [item, ...value] = trimmed.slice(prefix.length + 1).split(/\s+/);
       columns.push(item);
@@ -146,6 +147,20 @@ export function loopOf(text, prefix) {
  *            x: number, y: number, z: number}[],
  *           bonds: {from: number, to: number, order: number}[]}}
  */
+// Read a `_chem_comp.<field>` value from either the scalar key-value form (same-line horizontal whitespace,
+// so a `loop_` column header followed by the next `_chem_comp.*` header on the next line is never mistaken
+// for a value) or a `_chem_comp` `loop_` table's first row.
+function chemCompValue(text, field) {
+  const scalar = text.match(
+    new RegExp(`^[ \\t]*_chem_comp\\.${field}[ \\t]+(?:"([^"]*)"|'([^']*)'|([^\\s#]\\S*))`, "im"),
+  );
+  if (scalar !== null) return scalar[1] ?? scalar[2] ?? scalar[3];
+  const loop = loopOf(text, "_chem_comp");
+  const target = field.toLowerCase();
+  const index = loop.columns.findIndex((col) => col.toLowerCase() === target);
+  return index >= 0 && loop.rows.length > 0 ? loop.rows[0][index] : undefined;
+}
+
 /**
  * The components a job's `userCCD` defines (each `data_` block one, named by its
  * `_chem_comp.id`, as parseCcdComponent reads it), upper-cased - the codes AlphaFold 3
@@ -155,9 +170,10 @@ export function loopOf(text, prefix) {
  * @returns {string[]}
  */
 export function userCcdCodes(text) {
-  return text.split(/^(?=data_)/m).filter((b) => b.trim().startsWith("data_"))
-    .map((block) => block.match(/_chem_comp\.id\s+(\S+)/)?.[1]?.replace(/['"]/g, ""))
-    .filter((code) => code !== undefined).map((code) => code.toUpperCase());
+  return text.split(/^(?=data_)/im).filter((b) => /^data_/i.test(b.trim()))
+    .map((block) => chemCompValue(block, "id"))
+    .filter((code) => code !== undefined && code !== "" && code !== "?" && code !== ".")
+    .map((code) => code.toUpperCase());
 }
 
 // Python's int(float(text)) for a CCD charge, 0 where float() refuses it (strtod's grammar: a decimal or exponent number)
@@ -168,8 +184,10 @@ function ccdCharge(text) {
 }
 
 export function parseCcdComponent(text) {
-  const code = text.match(/_chem_comp\.id\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  if (code === undefined) throw new Error("this mmCIF has no _chem_comp.id");
+  const code = chemCompValue(text, "id");
+  if (code === undefined || code === "" || code === "?" || code === ".") {
+    throw new Error("this mmCIF has no _chem_comp.id");
+  }
 
   const atomLoop = loopOf(text, "_chem_comp_atom");
   const at = (row, name) => {
@@ -272,16 +290,16 @@ export function parseCcdComponent(text) {
   // component and takes its restype from `mon_nstd_parent_comp_id`, so a modification on a
   // position whose letter is another residue still reads as its own parent - AlphaFold 3's own
   // modified_rna example puts 2'-O-methylguanosine on a C, and its tokens are G's.
-  const named = text.match(/_chem_comp\.mon_nstd_parent_comp_id\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  const parent = named === undefined || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
+  const named = chemCompValue(text, "mon_nstd_parent_comp_id");
+  const parent = named === undefined || named === "" || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
   // 🔴 A GLYCAN IS WHAT THE DICTIONARY'S TYPE SAYS IT IS: AF3's chemical_component_sets_gen.py calls a component a
   // glycan when `_chem_comp.type` has the word "saccharide" in it ("D-saccharide, beta linking"), and drops such a
   // ligand residue's O1 unless O1 is itself bonded (glycanO1Leaving). The value is usually QUOTED, with a comma in it.
-  const type = text.match(/_chem_comp\.type\s+(?:"([^"]*)"|'([^']*)'|(\S+))/);
-  const glycan = type !== null && /\bsaccharide\b/.test((type[1] ?? type[2] ?? type[3]).toLowerCase());
+  const rawType = chemCompValue(text, "type");
+  const glycan = rawType !== undefined && /\bsaccharide\b/.test(rawType.toLowerCase());
   // (its one-letter code, which IntelliFold reads through the PROTEIN table whatever the chain: modifiedProteinLetter)
-  const letter = text.match(/_chem_comp\.one_letter_code\s+(\S+)/)?.[1]?.replace(/['"]/g, "");
-  const oneLetter = letter === undefined || letter === "?" || letter === "." ? null : letter.toUpperCase();
+  const letter = chemCompValue(text, "one_letter_code");
+  const oneLetter = letter === undefined || letter === "" || letter === "?" || letter === "." ? null : letter.toUpperCase();
   // (the whole bond graph, HYDROGENS INCLUDED, for rf3's charge on an atom a declared bond forms on: atomworks counts
   // the bonds it still has, a hydrogen's among them - declaredBondCharge in featurise)
   const graph = {
@@ -301,7 +319,7 @@ export function parseCcdComponent(text) {
   };
   // (its _chem_comp.type as cifValue reads it - the first word, unquoted, upper-cased - for the Protenix family's
   // restype: ccdRestype in featurise.js)
-  const typeWord = text.match(/_chem_comp\.type\s+(\S+)/)?.[1]?.replace(/['"]/g, "").toUpperCase() ?? "";
+  const typeWord = rawType === undefined ? "" : rawType.trim().split(/\s+/)[0].toUpperCase();
   const ccdType = typeWord === "?" || typeWord === "." ? "" : typeWord;
   return { code, atoms, bonds, parent, glycan, oneLetter, graph, type: ccdType };
 }
