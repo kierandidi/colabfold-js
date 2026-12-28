@@ -21,6 +21,42 @@
  * the result exactly as af3-any-model's load_potentials does.
  */
 
+function splitFlow(inner, where) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const c = inner[i];
+    if (quote) {
+      if (c === quote) {
+        if (quote === "'" && inner[i + 1] === "'") { i += 1; continue; }
+        quote = null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "[" || c === "{") depth += 1;
+    else if (c === "]" || c === "}") {
+      depth -= 1;
+      if (depth < 0) throw new Error(`${where}: unmatched "${c}" in flow collection`);
+    } else if (c === "," && depth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote) throw new Error(`${where}: an unclosed quoted string`);
+  if (depth !== 0) throw new Error(`${where}: an unclosed flow collection`);
+  parts.push(inner.slice(start));
+  return parts;
+}
+
+function unquoteScalar(t) {
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1);
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replaceAll("''", "'");
+  return null;
+}
+
 function scalar(text, where) {
   const t = text.trim();
   if (t === "" || t === "~" || t === "null" || t === "Null" || t === "NULL") return null;
@@ -28,23 +64,26 @@ function scalar(text, where) {
   if (t === "false" || t === "False" || t === "FALSE") return false;
   if (/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(t)) return Number(t);
   if (/^[-+]?\.(inf|Inf|INF)$/.test(t)) return t.startsWith("-") ? -Infinity : Infinity;
-  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) return t.slice(1, -1);
+  const unquoted = unquoteScalar(t);
+  if (unquoted !== null) return unquoted;
   if (t.startsWith("[")) {
     if (!t.endsWith("]")) throw new Error(`${where}: an unclosed flow list`);
     const inner = t.slice(1, -1).trim();
-    return inner === "" ? [] : inner.split(",").map((v) => scalar(v, where));
+    return inner === "" ? [] : splitFlow(inner, where).map((v) => scalar(v, where));
   }
   if (t.startsWith("{")) {
     // a flat flow mapping of scalars, `{guidance_weight: 0.3, buffer: 0.2}`
     if (!t.endsWith("}")) throw new Error(`${where}: an unclosed flow mapping`);
     const inner = t.slice(1, -1).trim();
-    if (/[{[]/.test(inner)) throw new Error(`${where}: a nested flow collection; write it as a block`);
     const out = {};
     if (inner === "") return out;
-    for (const part of inner.split(",")) {
+    for (const part of splitFlow(inner, where)) {
       const colon = part.indexOf(":");
       if (colon < 0) throw new Error(`${where}: "${part.trim()}" in a flow mapping is not "key: value"`);
-      out[part.slice(0, colon).trim().replace(/^['"]|['"]$/g, "")] = scalar(part.slice(colon + 1), where);
+      const rawKey = part.slice(0, colon).trim();
+      const key = unquoteScalar(rawKey) ?? rawKey;
+      if (Object.hasOwn(out, key)) throw new Error(`${where}: ${key} given twice`);
+      out[key] = scalar(part.slice(colon + 1), where);
     }
     return out;
   }
@@ -84,8 +123,8 @@ export function parseSimpleYaml(text) {
   const keyValue = (line, text) => {
     const colon = text.search(/:(\s|$)/);
     if (colon < 0) throw new Error(`line ${line.number}: expected "key: value", got "${text}"`);
-    let key = text.slice(0, colon).trim();
-    if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) key = key.slice(1, -1);
+    const rawKey = text.slice(0, colon).trim();
+    const key = unquoteScalar(rawKey) ?? rawKey;
     return [key, text.slice(colon + 1).trim()];
   };
   function mapping(indent) {
@@ -94,7 +133,7 @@ export function parseSimpleYaml(text) {
       const line = lines[at];
       const [key, rest] = keyValue(line, line.text);
       at += 1;
-      if (key in out) throw new Error(`line ${line.number}: ${key} given twice`);
+      if (Object.hasOwn(out, key)) throw new Error(`line ${line.number}: ${key} given twice`);
       if (rest === "") {
         // a block below it - or a sequence at the KEY'S OWN indent (`potentials:` then `- _target_: ...`), which YAML
         // allows for a list and the vendor's files use
@@ -117,7 +156,7 @@ export function parseSimpleYaml(text) {
       if (rest === "") {
         at += 1;
         out.push(at < lines.length && lines[at].indent > indent ? block(lines[at].indent) : null);
-      } else if (/:(\s|$)/.test(rest) && !rest.startsWith("[") && !/^['"]/.test(rest)) {
+      } else if (/:(\s|$)/.test(rest) && !rest.startsWith("[") && !rest.startsWith("{") && !/^['"]/.test(rest)) {
         // `- key: value` opens a mapping whose further keys sit two columns in
         const childIndent = indent + 2 + (rest.length - rest.trimStart().length);
         lines[at] = { ...line, indent: childIndent, text: rest };

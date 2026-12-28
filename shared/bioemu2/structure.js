@@ -17,7 +17,30 @@ const STANDARD = new Set(["ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY"
  * the job's declared bonds (`links`, its `bondedAtomPairs`: a crosslink's two, a covalent ligand's), which is what the
  * viewer draws the stick between a side chain and a ligand from (see shared/af3/structure/pdb.js).
  */
+const PDB_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
 export function bioemu2Pdb(atomKeys, topology, coords, { bFactors, links } = {}) {
+  const chainMap = new Map();
+  const usedChains = new Set();
+  for (const [rawChain] of atomKeys) {
+    const key = String(rawChain ?? "");
+    if (key.length === 1) { chainMap.set(key, key); usedChains.add(key); }
+  }
+  const pdbChainOf = (rawChain) => {
+    const key = String(rawChain ?? "");
+    if (chainMap.has(key)) return chainMap.get(key);
+    let ch;
+    if (key.length === 0) ch = " ";
+    else if (!usedChains.has(key[0])) ch = key[0];
+    else ch = [...PDB_CHAINS].find((c) => !usedChains.has(c)) ?? key[0];
+    if (ch !== " ") usedChains.add(ch);
+    chainMap.set(key, ch);
+    return ch;
+  };
+  const formatCoord = (v, atomIndex) => {
+    if (!Number.isFinite(v)) throw new RangeError(`bioemu2Pdb: non-finite coordinate (${v}) at atom ${atomIndex}`);
+    return Math.min(9999.999, Math.max(-999.999, v)).toFixed(3).padStart(8);
+  };
   const lines = [];
   let serial = 1;
   let previousChain = null;
@@ -29,18 +52,24 @@ export function bioemu2Pdb(atomKeys, topology, coords, { bFactors, links } = {})
     const record = STANDARD.has(resName) && topology.molType[a] !== 3 ? "ATOM  " : "HETATM";
     const element = (ELEMENT_SYMBOLS[topology.element[a] - 1] ?? "X");
     const symbol = element.length === 1 ? element : element[0] + element[1].toLowerCase();
-    const atomName = name.length < 4 && symbol.length === 1 ? ` ${name}` : name;
-    const x = coords[a * 3].toFixed(3).padStart(8);
-    const y = coords[a * 3 + 1].toFixed(3).padStart(8);
-    const z = coords[a * 3 + 2].toFixed(3).padStart(8);
-    const b = (bFactors?.[a] ?? 0).toFixed(2).padStart(6);
-    lines.push(`${record}${String(serial).padStart(5)} ${atomName.padEnd(4)} ${resName.padStart(3)} ${chain.slice(0, 1)}`
-      + `${String(residue).padStart(4)}    ${x}${y}${z}  1.00${b}          ${symbol.padStart(2)}`);
+    const rawAtomName = name.length < 4 && symbol.length === 1 ? ` ${name}` : name;
+    const atomName = rawAtomName.slice(0, 4).padEnd(4);
+    const x = formatCoord(coords[a * 3], a);
+    const y = formatCoord(coords[a * 3 + 1], a);
+    const z = formatCoord(coords[a * 3 + 2], a);
+    const rawB = bFactors?.[a] ?? 0;
+    const b = (Number.isFinite(rawB) ? Math.min(999.99, Math.max(-99.99, rawB)) : 0).toFixed(2).padStart(6);
+    const resNum = Math.min(99999, Math.max(-999, Math.trunc(residue)));
+    lines.push(`${record}${String(serial % 100000).padStart(5)} ${atomName} ${resName.padStart(3)} ${pdbChainOf(chain)}`
+      + `${String(resNum).padStart(4).padEnd(8)}${x}${y}${z}  1.00${b}          ${symbol.padStart(2)}`);
     serial += 1;
   }
   lines.push("TER", "END");
-  // (the record's chain column is the id's first character, so an end is named the same way)
-  const bonds = (links ?? []).map((pair) => pair.map(([chain, residue, atom]) => [String(chain).slice(0, 1), residue, atom]));
+  const bonds = (links ?? []).map((pair) => pair.map(([chain, residue, atom]) => [
+    pdbChainOf(chain),
+    Math.min(99999, Math.max(-999, Math.trunc(residue))),
+    String(atom).slice(0, 4).trim(),
+  ]));
   return `${[...pdbLinkRecords(lines, bonds), ...lines].join("\n")}\n`;
 }
 

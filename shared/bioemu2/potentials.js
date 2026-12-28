@@ -17,16 +17,27 @@ export const SIGMA_MIN = 0.0004;
 export const SIGMA_MAX = 160.0;
 export const RHO = 7;
 
-export const exponential = (start, end, alpha) => (t) => (alpha !== 0
-  ? start + ((end - start) * (Math.exp(alpha * t) - 1)) / (Math.exp(alpha) - 1)
-  : start + (end - start) * t);
-export const piecewise = (thresholds, values) => (t) => {
-  let i = 0;
-  while (i < thresholds.length && t > thresholds[i]) i += 1;
-  return values[i];
+export const exponential = (start, end, alpha) => (t) => {
+  if (alpha === 0) return start + (end - start) * t;
+  const ea = Math.exp(alpha);
+  if (!Number.isFinite(ea)) {
+    const em = Math.exp(-alpha);
+    return start + ((end - start) * (Math.exp(alpha * (t - 1)) - em)) / (1 - em);
+  }
+  return start + ((end - start) * (Math.exp(alpha * t) - 1)) / (ea - 1);
+};
+export const piecewise = (thresholds, values) => {
+  if (!Array.isArray(thresholds) || !Array.isArray(values) || values.length !== thresholds.length + 1) {
+    throw new Error(`piecewise schedule needs values.length === thresholds.length + 1 (got ${values?.length} vs ${thresholds?.length})`);
+  }
+  return (t) => {
+    let i = 0;
+    while (i < thresholds.length && t > thresholds[i]) i += 1;
+    return values[i];
+  };
 };
 export const linear = (startT, endT, startVal, endVal) => (t) => (t > startT || t < endT
-  ? 0.0 : startVal - ((startVal - endVal) * (startT - t)) / (startT - endT));
+  ? 0.0 : startT === endT ? startVal : startVal - ((startVal - endVal) * (startT - t)) / (startT - endT));
 
 /** get_default_potentials, as specs: [type, {parameter: value or schedule}, {constructor argument: value}]. */
 export const DEFAULT_SPECS = Object.freeze([
@@ -69,16 +80,28 @@ const SCHEDULES = {
  * Only BioEmu2's own potential and schedule classes can be named.
  */
 export function potentialSpecs(raw) {
-  if (!raw || typeof raw !== "object" || !("potentials" in raw)) throw new Error("no potentials: list");
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.potentials)) throw new Error("no potentials: list");
   if (!raw.potentials.length) throw new Error("the potentials list is empty; use the edm sampler");
   return raw.potentials.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("each potential entry must be a mapping");
+    }
     const { _target_: target, parameters = {}, ...rest } = entry;
+    if (typeof target !== "string" || !target.trim()) {
+      throw new Error("each potential entry needs a string _target_");
+    }
     const kind = target.split(".").pop();
     if (!TYPES.includes(kind)) throw new Error(`${kind} is not one of BioEmu2's ported potentials ${TYPES}`);
+    if (parameters !== null && (typeof parameters !== "object" || Array.isArray(parameters))) {
+      throw new Error(`${kind} parameters must be a mapping`);
+    }
     const params = {};
     for (const [k, v] of Object.entries(parameters ?? {})) {
-      if (v && typeof v === "object") {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
         const { _target_: schedule, ...args } = v;
+        if (typeof schedule !== "string" || !schedule.trim()) {
+          throw new Error(`${kind} parameters[${k}] schedule needs a string _target_`);
+        }
         const name = schedule.split(".").pop();
         if (!(name in SCHEDULES)) throw new Error(`unknown schedule ${name}`);
         params[k] = SCHEDULES[name](args);
@@ -176,32 +199,34 @@ function dihedral(c, i, j, k, l, grad, gFn) {
   const n2 = cross(rkj, rkl);
   const m = cross(n1, n2);
   const L = Math.sqrt(dot(rkj, rkj));
-  const sin = dot(rkj, m) / L;
+  const sin = L === 0 ? 0 : dot(rkj, m) / L;
   const cos = dot(n1, n2);
   const theta = Math.atan2(sin, cos);
   const g = gFn ? gFn(theta) : 0;
-  if (grad && g !== 0) {
+  if (grad && g !== 0 && L > 0) {
     const denom = sin * sin + cos * cos;
-    const gs = (g * cos) / denom;
-    const gc = (-g * sin) / denom;
-    let gn1 = scale(n2, gc);
-    let gn2 = scale(n1, gc);
-    let grkj = [m[0] * gs / L, m[1] * gs / L, m[2] * gs / L];
-    const proj = (gs * dot(rkj, m)) / (L * L * L);
-    grkj = [grkj[0] - proj * rkj[0], grkj[1] - proj * rkj[1], grkj[2] - proj * rkj[2]];
-    const gm = scale(rkj, gs / L);
-    const a = cross(n2, gm);
-    const b = cross(gm, n1);
-    gn1 = [gn1[0] + a[0], gn1[1] + a[1], gn1[2] + a[2]];
-    gn2 = [gn2[0] + b[0], gn2[1] + b[1], gn2[2] + b[2]];
-    const grij = cross(rkj, gn1);
-    const t1 = cross(gn1, rij);
-    const t2 = cross(rkl, gn2);
-    grkj = [grkj[0] + t1[0] + t2[0], grkj[1] + t1[1] + t2[1], grkj[2] + t1[2] + t2[2]];
-    const grkl = cross(gn2, rkj);
-    addTo(grad, i, grij); addTo(grad, j, grij, -1);
-    addTo(grad, k, grkj); addTo(grad, j, grkj, -1);
-    addTo(grad, k, grkl); addTo(grad, l, grkl, -1);
+    if (denom > 0) {
+      const gs = (g * cos) / denom;
+      const gc = (-g * sin) / denom;
+      let gn1 = scale(n2, gc);
+      let gn2 = scale(n1, gc);
+      let grkj = [m[0] * gs / L, m[1] * gs / L, m[2] * gs / L];
+      const proj = (gs * dot(rkj, m)) / (L * L * L);
+      grkj = [grkj[0] - proj * rkj[0], grkj[1] - proj * rkj[1], grkj[2] - proj * rkj[2]];
+      const gm = scale(rkj, gs / L);
+      const a = cross(n2, gm);
+      const b = cross(gm, n1);
+      gn1 = [gn1[0] + a[0], gn1[1] + a[1], gn1[2] + a[2]];
+      gn2 = [gn2[0] + b[0], gn2[1] + b[1], gn2[2] + b[2]];
+      const grij = cross(rkj, gn1);
+      const t1 = cross(gn1, rij);
+      const t2 = cross(rkl, gn2);
+      grkj = [grkj[0] + t1[0] + t2[0], grkj[1] + t1[1] + t2[1], grkj[2] + t1[2] + t2[2]];
+      const grkl = cross(gn2, rkj);
+      addTo(grad, i, grij); addTo(grad, j, grij, -1);
+      addTo(grad, k, grkj); addTo(grad, j, grkj, -1);
+      addTo(grad, k, grkl); addTo(grad, l, grkl, -1);
+    }
   }
   return theta;
 }

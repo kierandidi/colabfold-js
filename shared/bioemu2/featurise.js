@@ -458,8 +458,25 @@ export function addPropagation(features, x0, lagNs) {
 // --- MSA (msa/colabfold.tokenize_msa + msa/features.process_msa_features) -----
 
 export function a3mRows(a3m) {
-  return a3m.trim().split(/\r?\n/).map((line) => line.trim())
-    .filter((line) => line && !line.startsWith(">") && !line.startsWith("#"));
+  const rows = [];
+  let current = "";
+  let sawHeader = false;
+  for (const raw of a3m.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith(">")) {
+      if (current) { rows.push(current); current = ""; }
+      sawHeader = true;
+      continue;
+    }
+    if (sawHeader) {
+      current += line;
+    } else {
+      rows.push(line);
+    }
+  }
+  if (current) rows.push(current);
+  return rows;
 }
 
 function queryOf(row) {
@@ -469,8 +486,8 @@ function queryOf(row) {
 }
 
 /** _build_msa_from_colabfold_seqs: (residue tokens, {position: deletions}) per row. */
-function encodeRows(rows) {
-  return rows.map((row) => {
+function encodeRows(rows, chainId, expectedLen) {
+  return rows.map((row, index) => {
     const res = [];
     const dels = new Map();
     let count = 0;
@@ -480,6 +497,9 @@ function encodeRows(rows) {
       const code = PROT[c];
       if (code === undefined) throw new Error(`BioEmu2: ${c} is not an MSA residue`);
       res.push(code);
+    }
+    if (expectedLen !== undefined && res.length !== expectedLen) {
+      throw new Error(`BioEmu2: MSA of chain ${chainId} row ${index + 1} has aligned length ${res.length}, expected ${expectedLen}`);
     }
     return { res, dels };
   });
@@ -517,7 +537,7 @@ function msaFeatures(chainInfo, residueOfAtom, tokenOfAtom, T, maxSeqs = MAX_SEQ
       const u = unpaired.get(i);
       const start = u.length && u[0].replaceAll("-", "").toUpperCase() === seqs.get(i).toUpperCase() ? 1 : 0;
       combined.push(...u.slice(start, start + maxSeqs - combined.length));
-      msas.set(i, encodeRows(combined));
+      msas.set(i, encodeRows(combined, chainInfo[i].chain.id, seqs.get(i).length));
     }
     pairing.push(all(0));
     isPaired.push(all(1));
@@ -534,7 +554,7 @@ function msaFeatures(chainInfo, residueOfAtom, tokenOfAtom, T, maxSeqs = MAX_SEQ
       if (pairing.length >= maxSeqs) break;
     }
   } else {
-    for (const i of protein) msas.set(i, encodeRows(unpairedRows(i).slice(0, maxSeqs)));
+    for (const i of protein) msas.set(i, encodeRows(unpairedRows(i).slice(0, maxSeqs), chainInfo[i].chain.id, seqs.get(i).length));
     const homomeric = distinct.size === 1 && protein.length > 1;
     const nSeqs = Math.min(protein.length ? Math.min(...protein.map((c) => msas.get(c).length)) : 1, maxSeqs);
     for (let k = 0; k < nSeqs; k += 1) {
@@ -703,10 +723,10 @@ export function bioemu2JobFromAf3Json(json, { a3mGiven = false, pairedA3mGiven =
   const modificationsOf = (e, id, kind) => (e.modifications ?? []).map((m) => {
     const field = kind === "protein" ? "ptmPosition" : "basePosition";
     const at = m[field];
-    if (typeof at !== "number" || !(at >= 1) || at > (e.sequence ?? "").length) {
-      throw new Error(`BioEmu2: a modification of chain ${id} needs a ${field}, a number from 1 to ${(e.sequence ?? "").length}`);
+    if (typeof at !== "number" || !Number.isInteger(at) || at < 1 || at > (e.sequence ?? "").length) {
+      throw new Error(`BioEmu2: a modification of chain ${id} needs a ${field}, an integer from 1 to ${(e.sequence ?? "").length}`);
     }
-    return { code: kind === "protein" ? m.ptmType : m.modificationType, position: Math.trunc(at) };
+    return { code: kind === "protein" ? m.ptmType : m.modificationType, position: at };
   });
   for (const entry of json.sequences) {
     const [[kind, e]] = Object.entries(entry);

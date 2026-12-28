@@ -89,16 +89,36 @@ export async function smilesTemplates(job) {
  */
 export function splitA3mByChains(a3m, lengths) {
   const out = lengths.map(() => []);
+  const records = [];
   let header = null;
+  let seq = "";
+  let sawHeader = false;
+  const flush = () => {
+    if (seq.length > 0) records.push([header ?? ">row", seq]);
+    seq = "";
+  };
   for (const raw of a3m.split(/\r?\n/)) {
     const line = raw.trim();
-    if (line === "") continue;
-    if (line.startsWith(">")) { header = line; continue; }
-    if (line.startsWith("#")) continue;
+    if (line === "" || line.startsWith("#")) continue;
+    if (line.startsWith(">")) {
+      flush();
+      header = line;
+      sawHeader = true;
+      continue;
+    }
+    if (sawHeader) {
+      seq += line;
+    } else {
+      records.push([">row", line]);
+    }
+  }
+  flush();
+  for (const [recHeader, recSeq] of records) {
     const pieces = lengths.map(() => "");
     let chain = 0;
     let column = 0;
-    for (const c of line) {
+    for (const c of recSeq) {
+      if (c === ".") continue;
       const insertion = c >= "a" && c <= "z";
       if (!insertion) {
         while (chain < lengths.length - 1 && column >= lengths[chain]) { chain += 1; column = 0; }
@@ -106,7 +126,7 @@ export function splitA3mByChains(a3m, lengths) {
       }
       pieces[chain] += c;
     }
-    pieces.forEach((piece, at) => out[at].push(`${header ?? ">row"}\n${piece}`));
+    pieces.forEach((piece, at) => out[at].push(`${recHeader}\n${piece}`));
   }
   return out.map((rows) => `${rows.join("\n")}\n`);
 }

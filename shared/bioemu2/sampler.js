@@ -27,7 +27,9 @@ import { energies, stepParameters, guidanceInterval, PARAMS, DEFAULT_SPECS, SIGM
 
 /** edm_sample_schedule: num_steps Karras levels (x sigma_data), then 0, in float32 as the vendor's. */
 export function schedule(numSteps) {
-  if (numSteps < 2) throw new Error(`BioEmu2 samples with at least 2 steps, got ${numSteps}`);
+  if (!Number.isInteger(numSteps) || numSteps < 2) {
+    throw new Error(`BioEmu2 samples with at least 2 integer steps, got ${numSteps}`);
+  }
   const f = Math.fround;
   const inv = 1.0 / RHO;
   const hi = f(f(SIGMA_MAX) ** inv);
@@ -45,7 +47,7 @@ const centreAndRotate = (x, mask, rot, trans) => {
   let w = 0;
   const centre = [0, 0, 0];
   for (let a = 0; a < n; a += 1) if (mask[a]) { w += 1; for (let d = 0; d < 3; d += 1) centre[d] += x[a * 3 + d]; }
-  for (let d = 0; d < 3; d += 1) centre[d] /= w;
+  if (w > 0) for (let d = 0; d < 3; d += 1) centre[d] /= w;
   const out = new Float64Array(x.length);
   for (let a = 0; a < n; a += 1) {
     const v = [x[a * 3] - centre[0], x[a * 3 + 1] - centre[1], x[a * 3 + 2] - centre[2]];
@@ -69,6 +71,11 @@ export function groupedSoftmax(logw, group) {
   for (let g = 0; g < logw.length; g += group) {
     let max = -Infinity;
     for (let i = g; i < g + group; i += 1) max = Math.max(max, logw[i]);
+    if (max === -Infinity) {
+      const uniform = 1 / group;
+      for (let i = g; i < g + group; i += 1) out[i] = uniform;
+      continue;
+    }
     let sum = 0;
     for (let i = g; i < g + group; i += 1) { out[i] = Math.exp(logw[i] - max); sum += out[i]; }
     for (let i = g; i < g + group; i += 1) out[i] /= sum;
