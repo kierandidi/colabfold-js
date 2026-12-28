@@ -48,6 +48,7 @@ export function reduceTmScore(term, tokens, selects) {
     if (count === 0) continue;
     anyAnchor = true;
     const alignment = total / count;
+    if (Number.isNaN(alignment)) return Number.NaN;
     if (alignment > best) best = alignment;
   }
   return anyAnchor ? best : Number.NaN;
@@ -418,17 +419,19 @@ export function tokenFrameMask({ tokens, dense, isLigand, asymId, residueIndex, 
     }
     if (local.length < 3) { ok[t] = 0; continue; }
     const xt = at(t);
+    if (xt === null) { ok[t] = 0; continue; }
     const cost = local.map((u) => {
       const xu = at(u);
-      let d = xu !== null && xt !== null ? Math.hypot(xu[0] - xt[0], xu[1] - xt[1], xu[2] - xt[2]) : 0;
+      let d = xu !== null ? Math.hypot(xu[0] - xt[0], xu[1] - xt[1], xu[2] - xt[2]) : 0;
       if (xu === null) d += 1e8;
       if (u === t) d += 1e8;
       return [d, u];
     });
     cost.sort((x, y) => x[0] - y[0]);      // (ties in token order; AF3's argsort leaves them to its sort - real distances do not tie)
-    const xa = at(cost[0][1]) ?? [0, 0, 0];
-    const xc = at(cost[1][1]) ?? [0, 0, 0];
-    const base = xt ?? [0, 0, 0];
+    const xa = at(cost[0][1]);
+    const xc = at(cost[1][1]);
+    if (xa === null || xc === null) { ok[t] = 0; continue; }
+    const base = xt;
     const v1 = [0, 1, 2].map((d) => xa[d] - base[d]);
     const v2 = [0, 1, 2].map((d) => xc[d] - base[d]);
     const n1 = Math.hypot(...v1);
