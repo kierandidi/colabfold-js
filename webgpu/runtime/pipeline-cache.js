@@ -367,7 +367,11 @@ export function lengthPlan(code) {
         || new RegExp(`workgroup_size\\([^)]*\\b${name}\\b`).test(line)
         // ...and not into a float: `x / f32(C)` folds to an exact constant,
         // and a GPU's run-time division is not exact.
-        || new RegExp(`\\bf(32|16)\\([^;]*\\b${name}\\b`).test(line);
+        || new RegExp(`\\bf(32|16)\\([^;]*\\b${name}\\b`).test(line)
+        // ...and not where the name is a member access, struct field, case label, or local binding.
+        || new RegExp(`\\.\\s*${name}\\b`).test(line)
+        || new RegExp(`\\b${name}\\s*:`).test(line)
+        || new RegExp(`\\b(?:var|let|fn|struct)\\s+${name}\\b`).test(line);
     }))];
     if (bad.length === 0) return { generic: [...generic], derived: [...derived] };
     // A refused name takes back every literal it is computed from.
@@ -395,7 +399,7 @@ export function lengthSkeleton(code, plan = lengthPlan(code)) {
   const values = new Map();
   const moving = new Set(plan.generic);
   const skeleton = code.split("\n").map((line) => {
-    const match = MODULE_CONSTANT.exec(line);
+    const match = MODULE_CONSTANT.exec(line.replace(/\/\/.*$/, ""));
     if (match === null || !moving.has(match[1])) return line;
     values.set(match[1], U32_LITERAL.exec(match[3])[1]);
     return `const ${match[1]}: u32 = ?;`;
@@ -412,7 +416,7 @@ export function genericLengthSource(code, plan = lengthPlan(code)) {
   const at = new Map(plan.generic.map((name, index) => [name, index]));
   const derived = new Map();
   let lines = code.split("\n").filter((line) => {
-    const match = MODULE_CONSTANT.exec(line);
+    const match = MODULE_CONSTANT.exec(line.replace(/\/\/.*$/, ""));
     if (match === null) return true;
     if (plan.derived.includes(match[1])) {
       derived.set(match[1], match[2] === undefined ? `(${match[3]})` : `${match[2]}(${match[3]})`);
@@ -424,11 +428,11 @@ export function genericLengthSource(code, plan = lengthPlan(code)) {
   // ...derived constants as their expressions, until none is left.
   for (let round = 0; round < 16 && derived.size > 0; round += 1) {
     const before = body;
-    body = body.replace(new RegExp(`\\b(${[...derived.keys()].join("|")})\\b`, "g"),
+    body = body.replace(new RegExp(`(?<![.\\w])(${[...derived.keys()].join("|")})\\b(?!\\s*:)`, "g"),
       (name) => derived.get(name));
     if (body === before) break;
   }
-  body = body.replace(new RegExp(`\\b(${plan.generic.join("|")})\\b`, "g"),
+  body = body.replace(new RegExp(`(?<![.\\w])(${plan.generic.join("|")})\\b(?!\\s*:)`, "g"),
     (name) => `localfold_lengths[${at.get(name) >> 2}].${"xyzw"[at.get(name) & 3]}`);
   return `${body}\n@group(1) @binding(0) var<uniform> localfold_lengths: `
     + `array<vec4<u32>, ${Math.ceil(plan.generic.length / 4)}>;\n`;

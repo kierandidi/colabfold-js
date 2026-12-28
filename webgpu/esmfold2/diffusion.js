@@ -398,6 +398,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  * `channels` further along rather than at `head * headDim`.
  */
 export function createTokenAttentionShader({ tokens, channels, heads }) {
+  if (!Number.isSafeInteger(channels) || channels <= 0 || !Number.isSafeInteger(heads) || heads <= 0
+    || channels % heads !== 0) {
+    throw new RangeError(`createTokenAttentionShader requires positive integer channels divisible by heads; got channels=${channels}, heads=${heads}`);
+  }
   const headDim = channels / heads;
   const vecDim = headDim / 4;
   return `

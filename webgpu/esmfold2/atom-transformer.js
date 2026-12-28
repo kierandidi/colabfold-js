@@ -408,14 +408,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  * coarse, which is a different sixth of a millionth.
  */
 export function createSwaPrepareShader({ atoms, channels, heads }, precision) {
+  if (!Number.isSafeInteger(channels) || channels <= 0 || !Number.isSafeInteger(heads) || heads <= 0
+    || channels % heads !== 0) {
+    throw new RangeError(`createSwaPrepareShader requires positive integer channels divisible by heads; got channels=${channels}, heads=${heads}`);
+  }
   const headDim = channels / heads;
+  if (headDim % 2 !== 0) {
+    throw new RangeError(`createSwaPrepareShader requires even headDim for RoPE; got ${headDim}`);
+  }
   const half = headDim >> 1;
   const narrow = precision === "bf16" ? "bf16" : "";
   const reduceSteps = [];
-  for (let s = headDim >> 1; s >= (headDim >= 8 ? 8 : 1); s >>= 1) {
+  const isPow2 = (headDim & (headDim - 1)) === 0;
+  const pow2 = isPow2 ? headDim : (1 << (31 - Math.clz32(headDim - 1)));
+  if (!isPow2) {
+    reduceSteps.push(`  if (d + ${pow2}u < ${headDim}u) { squaresQ[d] += squaresQ[d + ${pow2}u]; squaresK[d] += squaresK[d + ${pow2}u]; } workgroupBarrier();`);
+  }
+  for (let s = pow2 >> 1; s >= (pow2 >= 8 ? 8 : 1); s >>= 1) {
     reduceSteps.push(`  if (d < ${s}u) { squaresQ[d] += squaresQ[d + ${s}u]; squaresK[d] += squaresK[d + ${s}u]; } workgroupBarrier();`);
   }
-  if (headDim >= 8) {
+  if (pow2 >= 8) {
     reduceSteps.push(`  if (d == 0u) {
     squaresQ[d] = ((squaresQ[0] + squaresQ[4]) + (squaresQ[2] + squaresQ[6]))
                 + ((squaresQ[1] + squaresQ[5]) + (squaresQ[3] + squaresQ[7]));
@@ -489,6 +501,10 @@ ${reduceSteps.join("\n")}
  * reading and a different model.
  */
 export function createSwaAttendShader({ atoms, channels, heads, window }) {
+  if (!Number.isSafeInteger(channels) || channels <= 0 || !Number.isSafeInteger(heads) || heads <= 0
+    || channels % heads !== 0) {
+    throw new RangeError(`createSwaAttendShader requires positive integer channels divisible by heads; got channels=${channels}, heads=${heads}`);
+  }
   const headDim = channels / heads;
   // 🔴 THE KEYS ARE WALKED IN FIXED CHUNKS WITH AN ONLINE SOFTMAX, so workgroup
   // memory does not scale with the window. It used to hold `heads * window`

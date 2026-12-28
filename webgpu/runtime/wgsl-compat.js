@@ -162,7 +162,7 @@ export function withUnrolledLoops(source, factor = 8) {
     // pass, two barriers and a 4x4 tile of accumulators an iteration) went 2.7 ms to 16 unrolled eight times.
     if (/\b(for|while|loop|break|continue|return|discard|workgroupBarrier)\b/.test(body)
       || body.length > UNROLLED_BODY_LIMIT) continue;
-    if (new RegExp(`(^|[^\\w.])${name}\\s*(=(?!=)|\\+=|-=|\\*=|\\+\\+|--)|&\\s*${name}\\b`).test(body)) continue;
+    if (new RegExp(`(^|[^\\w.])${name}\\s*(=(?!=)|\\+=|-=|\\*=|/=|%=|<<=|>>=|&=|\\|=|\\^=|\\+\\+|--)|&\\s*${name}\\b`).test(body)) continue;
     const start = integer(startText), bound = integer(boundText), step = integer(stepText ?? (type === "i32" ? "1" : "1u"));
     if (start === null || bound === null || step === null || step.value === 0) continue;
     const unsigned = type === undefined ? start.unsigned : type === "u32";
@@ -263,8 +263,9 @@ export function withSmallWorkgroupArrays(source) {
       if (close < 0) { ok = false; break; }
       const index = text.slice(open + 1, close);
       const rest = text.slice(close + 1);
-      const assigned = /^\s*(\+|-|\*|\/)?=(?!=)/.exec(rest);
-      if (/^\s*\.\s*\w+\s*(\+|-|\*|\/)?=(?!=)/.test(rest)) { ok = false; break; }
+      const assigned = /^\s*(\+|-|\*|\/|%|&|\||\^|<<|>>)?=(?!=)/.exec(rest);
+      if (/^\s*\.\s*\w+\s*(\+|-|\*|\/|%|&|\||\^|<<|>>)?=(?!=)/.test(rest)
+        || /^\s*(?:\.\s*\w+\s*)?(?:\+\+|--)/.test(rest)) { ok = false; break; }
       if (assigned === null) {
         text = `${text.slice(0, at)}${name}_get(u32(${index}))${rest}`;
         continue;

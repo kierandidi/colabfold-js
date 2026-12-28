@@ -312,7 +312,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  * means three copies of a tensor that is read once.
  */
 export function createPrepareShader({ rows, model, heads }, epsilon, base) {
+  if (!Number.isSafeInteger(model) || model <= 0 || !Number.isSafeInteger(heads) || heads <= 0
+    || model % heads !== 0) {
+    throw new RangeError(`createPrepareShader requires positive integer model divisible by heads; got model=${model}, heads=${heads}`);
+  }
   const headDim = model / heads;
+  if (headDim % 2 !== 0) {
+    throw new RangeError(`createPrepareShader requires even headDim for RoPE; got ${headDim}`);
+  }
   return `
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
 @group(0) @binding(1) var<storage, read> qScale: array<f32>;
