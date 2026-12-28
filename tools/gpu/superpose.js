@@ -1,12 +1,13 @@
 /**
  * Superposing a model on a crystal, and the two numbers that come out of it.
  *
- * 🔴 LIFTED VERBATIM OUT OF fold-opendde.js, NOT REWRITTEN. A first attempt at
- * a complex scorer hand-rolled this again and garbled the Newton polar
- * iteration - the rotation is `R <- (R + (R^-1)^T) / 2` and the reinvention had
- * the transpose in the wrong place, which returns a plausible matrix and a
- * plausible RMSD. Numerics that already exist and are already trusted get
- * imported.
+ * 🔴 PROPER SO(3) ROTATION BY HORN'S 4x4 QUATERNION KABSCH (cyclic Jacobi).
+ * Previous 3x3 normal-equations / Newton polar iterations could accept improper
+ * reflections (det(R) = -1) on chiral mirror clouds or diverge to NaN on planar
+ * and collinear point sets. Extracting the leading unit eigenvector of Horn's
+ * symmetric 4x4 Davenport/Kabsch matrix guarantees det(R) = +1 and stays
+ * finite on degenerate clouds; displacements are pre-scaled before forming the
+ * covariance so extreme-magnitude clouds (e.g. 1e160) never overflow.
  *
  * 🔴 AND `superposeInto` EXISTS FOR COMPLEXES. Fitting each chain separately
  * reports two perfect chains that are nowhere near each other as a perfect
@@ -94,10 +95,23 @@ export function superpose(model, truth) {
   };
   const cm = centre(0);
   const ct = centre(1);
-  const covariance = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  let maxM = 0;
+  let maxT = 0;
   for (const [a, b] of pairs) {
-    for (let i = 0; i < 3; i += 1) {
-      for (let j = 0; j < 3; j += 1) covariance[i][j] += (a[i] - cm[i]) * (b[j] - ct[j]);
+    for (let d = 0; d < 3; d += 1) {
+      maxM = Math.max(maxM, Math.abs(a[d] - cm[d]));
+      maxT = Math.max(maxT, Math.abs(b[d] - ct[d]));
+    }
+  }
+  const invM = maxM > 0 && Number.isFinite(maxM) ? 1 / maxM : 0;
+  const invT = maxT > 0 && Number.isFinite(maxT) ? 1 / maxT : 0;
+  const covariance = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  if (invM > 0 && invT > 0) {
+    for (const [a, b] of pairs) {
+      for (let i = 0; i < 3; i += 1) {
+        const ai = (a[i] - cm[i]) * invM;
+        for (let j = 0; j < 3; j += 1) covariance[i][j] += ai * ((b[j] - ct[j]) * invT);
+      }
     }
   }
   const rotation = properRotation(covariance);
@@ -111,17 +125,29 @@ export function superpose(model, truth) {
       rotation[2][0] * dx + rotation[2][1] * dy + rotation[2][2] * dz + ct[2],
     ];
   };
-  let squared = 0;
   let tm = 0;
+  let maxDev = 0;
   const deviations = [];
   for (const [a, b] of pairs) {
     const moved = place(a);
-    const d2 = (moved[0] - b[0]) ** 2 + (moved[1] - b[1]) ** 2 + (moved[2] - b[2]) ** 2;
-    squared += d2;
-    deviations.push(Math.sqrt(d2));
-    tm += 1 / (1 + d2 / (d0 * d0));
+    const dev = Math.hypot(moved[0] - b[0], moved[1] - b[1], moved[2] - b[2]);
+    deviations.push(dev);
+    if (dev > maxDev) maxDev = dev;
+    const ratio = dev / d0;
+    tm += 1 / (1 + ratio * ratio);
   }
-  return { rmsd: Math.sqrt(squared / n), tm: tm / n, pairs: n, deviations,
+  let rmsd = 0;
+  if (maxDev > 0 && Number.isFinite(maxDev)) {
+    let scaledSq = 0;
+    for (const dev of deviations) {
+      const s = dev / maxDev;
+      scaledSq += s * s;
+    }
+    rmsd = maxDev * Math.sqrt(scaledSq / n);
+  } else if (!Number.isFinite(maxDev)) {
+    rmsd = maxDev;
+  }
+  return { rmsd, tm: tm / n, pairs: n, deviations,
            // The fitted transform, so a caller can score SUBSETS of the same
            // pairing in this one frame - see the note above on complexes.
            place,

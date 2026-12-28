@@ -273,6 +273,7 @@ function tokenizeCif(text) {
 // while preserving the mixed-case spellings expected by downstream readers and the annotation registry.
 const CANONICAL_CIF_NAMES = new Map([
   'group_PDB', 'pdbx_PDB_model_num', 'pdbx_PDB_ins_code', 'B_iso_or_equiv',
+  'pdbx_ptnr1_PDB_ins_code', 'pdbx_ptnr2_PDB_ins_code',
   'Cartn_x', 'Cartn_y', 'Cartn_z', 'database_PDB_rev',
   'model_Cartn_x', 'model_Cartn_y', 'model_Cartn_z',
   'pdbx_model_Cartn_x_ideal', 'pdbx_model_Cartn_y_ideal', 'pdbx_model_Cartn_z_ideal',

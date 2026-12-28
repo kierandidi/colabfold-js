@@ -404,10 +404,15 @@ export function interfaceTmTerm(logits, tokens, info) {
 export function tokenFrameMask({ tokens, dense, isLigand, asymId, residueIndex, refPos, refMask }) {
   const ok = new Uint8Array(tokens).fill(1);
   if (isLigand === undefined || refPos === undefined) return ok;
-  const at = (t) => {     // a ligand token's one atom: its first live slot
+  const at = (t) => {     // a ligand token's one atom: its first live slot with finite coordinates
     for (let s = 0; s < dense; s += 1) {
       const k = t * dense + s;
-      if (refMask[k] > 0) return [refPos[k * 3], refPos[k * 3 + 1], refPos[k * 3 + 2]];
+      if (refMask[k] > 0) {
+        const x = refPos[k * 3];
+        const y = refPos[k * 3 + 1];
+        const z = refPos[k * 3 + 2];
+        return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? [x, y, z] : null;
+      }
     }
     return null;
   };
@@ -438,7 +443,7 @@ export function tokenFrameMask({ tokens, dense, isLigand, asymId, residueIndex, 
     const n2 = Math.hypot(...v2);
     if (n1 < 1e-8 || n2 < 1e-8) { ok[t] = 0; continue; }
     const cos = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2);
-    ok[t] = 1 - Math.abs(cos) < 0.0937 ? 0 : 1;
+    ok[t] = !Number.isFinite(cos) || 1 - Math.abs(cos) < 0.0937 ? 0 : 1;
   }
   return ok;
 }

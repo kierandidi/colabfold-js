@@ -90,47 +90,137 @@ function cifFields(line) {
  * atoms or bonds (colabfold-cpp e305c75, ccd.h loopOf). A row with the wrong number of values is refused rather than
  * ending the table. (files.rcsb.org ends ATP's atom loop with the line "# #": a comment.)
  */
+// Canonical CCD column casing: lowercase everything except the 6 standard mixed-case coordinate columns
+// expected by downstream callers (`shared/bioemu2/ligand-tables.js`, `shared/bioemu2/featurise.js`).
+const CANONICAL_CCD_COLUMNS = new Map([
+  "model_Cartn_x", "model_Cartn_y", "model_Cartn_z",
+  "pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal",
+].map((col) => [col.toLowerCase(), col]));
+
+function canonicalCcdColumn(name) {
+  const lower = name.toLowerCase();
+  return CANONICAL_CCD_COLUMNS.get(lower) ?? lower;
+}
+
 export function loopOf(text, prefix) {
   const lines = text.split(/\r?\n/);
   const columns = [];
   const rows = [];
-  // The unlooped form: item -> its value, gathered from the same lines that name the columns.
+  // The unlooped form: item -> its value, gathered from `_prefix.item value` (same-line, next-line, or `;...;`).
   const single = new Map();
-  let fields = [];   // (the row so far: it may run over several lines)
-  let inHeader = false;
-  let inBody = false;
+  let fields = [];   // (the loop row so far: it may run over several lines)
+  let sawLoop = false;
+  let inLoopHeader = false;
+  let inLoopBody = false;
+  let inUnlooped = false;
+  let pendingSingle = null;
   const lowerPrefix = `${prefix.toLowerCase()}.`;
-  for (const line of lines) {
+
+  const readMultiline = (startIndex) => {
+    const parts = [lines[startIndex].slice(1)];
+    let idx = startIndex + 1;
+    while (idx < lines.length && lines[idx][0] !== ";") {
+      parts.push(lines[idx]);
+      idx += 1;
+    }
+    return { value: parts.join("\n").replace(/^\n/, ""), nextIndex: idx };
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    // Column-0 `;` starts an mmCIF multiline text field. Always consume it completely so text
+    // inside it is never mistaken for headers, keywords, or loop rows.
+    if (line[0] === ";") {
+      const { value, nextIndex } = readMultiline(idx);
+      idx = nextIndex;
+      if (pendingSingle !== null) {
+        single.set(pendingSingle, value);
+        pendingSingle = null;
+      } else if (inLoopHeader || inLoopBody) {
+        fields.push(value);
+        inLoopHeader = false;
+        inLoopBody = true;
+        sawLoop = false;
+        if (fields.length > columns.length) break;
+        if (fields.length === columns.length) { rows.push(fields); fields = []; }
+      }
+      continue;
+    }
+
     const trimmed = line.trim();
-    if (trimmed.slice(0, lowerPrefix.length).toLowerCase() === lowerPrefix) {
-      if (inBody) break;              // a second loop with the same prefix
-      const [item, ...value] = trimmed.slice(prefix.length + 1).split(/\s+/);
-      columns.push(item);
-      if (value.length > 0 && value[0][0] !== "#") single.set(item, value.join(" "));
-      inHeader = true;
+    if (trimmed === "" || trimmed[0] === "#") continue;
+
+    const firstWord = trimmed.split(/\s+/, 1)[0].toUpperCase();
+    if (firstWord === "LOOP_") {
+      pendingSingle = null;
+      if (inLoopBody || inLoopHeader || inUnlooped) break;
+      sawLoop = true;
       continue;
     }
-    if (!inHeader || trimmed === "" || trimmed[0] === "#") continue;
-    const keyword = trimmed.slice(0, 5).toUpperCase();
-    if (keyword === "LOOP_") {
-      if (inBody) break;
+    if (firstWord.startsWith("DATA_") || firstWord === "STOP_" || firstWord === "GLOBAL_" || firstWord.startsWith("SAVE_")) {
+      pendingSingle = null;
+      if (inLoopBody || inLoopHeader || inUnlooped) break;
+      sawLoop = false;
       continue;
     }
-    if (trimmed[0] === "_" || keyword === "DATA_") break;
-    if (single.size > 0) continue;
-    for (const field of cifFields(trimmed)) {
-      if (field[0] === "#") break;
-      fields.push(stripQuotes(field));
+
+    if (trimmed[0] === "_") {
+      pendingSingle = null;
+      if (inLoopBody) break;
+      if (trimmed.slice(0, lowerPrefix.length).toLowerCase() === lowerPrefix) {
+        const rest = trimmed.slice(lowerPrefix.length);
+        const space = rest.search(/\s/);
+        const rawItem = space < 0 ? rest : rest.slice(0, space);
+        const col = canonicalCcdColumn(rawItem);
+        if (sawLoop) {
+          columns.push(col);
+          inLoopHeader = true;
+        } else {
+          if (!columns.includes(col)) columns.push(col);
+          inUnlooped = true;
+          const tail = space < 0 ? "" : rest.slice(space).trim();
+          const vals = tail === "" ? [] : cifFields(tail);
+          if (vals.length > 0 && vals[0][0] !== "#") {
+            single.set(col, stripQuotes(vals[0]));
+          } else {
+            pendingSingle = col;
+          }
+        }
+      } else {
+        if (inLoopHeader || inUnlooped) break;
+        sawLoop = false;
+      }
+      continue;
     }
-    inBody = true;
-    if (fields.length > columns.length) break;
-    if (fields.length === columns.length) { rows.push(fields); fields = []; }
+
+    if (pendingSingle !== null) {
+      const vals = cifFields(trimmed);
+      if (vals.length > 0 && vals[0][0] !== "#") single.set(pendingSingle, stripQuotes(vals[0]));
+      pendingSingle = null;
+      continue;
+    }
+
+    if (inLoopHeader || inLoopBody) {
+      for (const field of cifFields(trimmed)) {
+        if (field[0] === "#") break;
+        fields.push(stripQuotes(field));
+      }
+      inLoopHeader = false;
+      inLoopBody = true;
+      sawLoop = false;
+      if (fields.length > columns.length) break;
+      if (fields.length === columns.length) { rows.push(fields); fields = []; }
+      continue;
+    }
+
+    sawLoop = false;
   }
+
   if (fields.length > 0) {
     throw new Error(`${prefix} row ${rows.length + 1} does not have one value for each of the ${columns.length} columns`);
   }
   if (rows.length === 0 && single.size > 0) {
-    rows.push(columns.map((item) => stripQuotes(single.get(item) ?? "")));
+    rows.push(columns.map((item) => single.get(item) ?? ""));
   }
   return { columns, rows };
 }
@@ -147,18 +237,14 @@ export function loopOf(text, prefix) {
  *            x: number, y: number, z: number}[],
  *           bonds: {from: number, to: number, order: number}[]}}
  */
-// Read a `_chem_comp.<field>` value from either the scalar key-value form (same-line horizontal whitespace,
-// so a `loop_` column header followed by the next `_chem_comp.*` header on the next line is never mistaken
-// for a value) or a `_chem_comp` `loop_` table's first row.
-function chemCompValue(text, field) {
-  const scalar = text.match(
-    new RegExp(`^[ \\t]*_chem_comp\\.${field}[ \\t]+(?:"([^"]*)"|'([^']*)'|([^\\s#]\\S*))`, "im"),
-  );
-  if (scalar !== null) return scalar[1] ?? scalar[2] ?? scalar[3];
-  const loop = loopOf(text, "_chem_comp");
+function loopField(loop, field) {
   const target = field.toLowerCase();
   const index = loop.columns.findIndex((col) => col.toLowerCase() === target);
   return index >= 0 && loop.rows.length > 0 ? loop.rows[0][index] : undefined;
+}
+
+function chemCompValue(text, field) {
+  return loopField(loopOf(text, "_chem_comp"), field);
 }
 
 /**
@@ -184,15 +270,17 @@ function ccdCharge(text) {
 }
 
 export function parseCcdComponent(text) {
-  const code = chemCompValue(text, "id");
+  const compLoop = loopOf(text, "_chem_comp");
+  const code = loopField(compLoop, "id");
   if (code === undefined || code === "" || code === "?" || code === ".") {
     throw new Error("this mmCIF has no _chem_comp.id");
   }
 
   const atomLoop = loopOf(text, "_chem_comp_atom");
+  const atomCol = new Map(atomLoop.columns.map((col, i) => [col.toLowerCase(), i]));
   const at = (row, name) => {
-    const index = atomLoop.columns.indexOf(name);
-    return index < 0 ? undefined : row[index];
+    const index = atomCol.get(name.toLowerCase());
+    return index === undefined ? undefined : row[index];
   };
   // The ideal conformer is the one with no crystal contacts in it. A component
   // occasionally lacks it, and then the model coordinates are what there is.
@@ -271,9 +359,10 @@ export function parseCcdComponent(text) {
   if (atoms.length === 0) throw new Error(`${code} has no heavy atoms`);
 
   const bondLoop = loopOf(text, "_chem_comp_bond");
+  const bondCol = new Map(bondLoop.columns.map((col, i) => [col.toLowerCase(), i]));
   const bondAt = (row, name) => {
-    const index = bondLoop.columns.indexOf(name);
-    return index < 0 ? undefined : row[index];
+    const index = bondCol.get(name.toLowerCase());
+    return index === undefined ? undefined : row[index];
   };
   const bonds = [];
   for (const row of bondLoop.rows) {
@@ -284,21 +373,22 @@ export function parseCcdComponent(text) {
     // guanine's imidazole is written SING/DOUB with pdbx_aromatic_flag Y, and the reference's bond
     // order for those five bonds is AROMATIC - what boltz2's bond-type plane reads.
     const aromatic = (bondAt(row, "pdbx_aromatic_flag") ?? "N").toUpperCase() === "Y";
-    bonds.push({ from, to, order: aromatic ? 4 : (BOND_ORDERS[bondAt(row, "value_order") ?? "SING"] ?? 1) });
+    const orderKey = (bondAt(row, "value_order") ?? "SING").toUpperCase();
+    bonds.push({ from, to, order: aromatic ? 4 : (BOND_ORDERS[orderKey] ?? 1) });
   }
   // 🔴 THE PARENT IS THE DICTIONARY'S, NOT THE SEQUENCE'S. AF3 replaces the residue with the
   // component and takes its restype from `mon_nstd_parent_comp_id`, so a modification on a
   // position whose letter is another residue still reads as its own parent - AlphaFold 3's own
   // modified_rna example puts 2'-O-methylguanosine on a C, and its tokens are G's.
-  const named = chemCompValue(text, "mon_nstd_parent_comp_id");
+  const named = loopField(compLoop, "mon_nstd_parent_comp_id");
   const parent = named === undefined || named === "" || named === "?" || named === "." ? null : named.split(",")[0].toUpperCase();
   // 🔴 A GLYCAN IS WHAT THE DICTIONARY'S TYPE SAYS IT IS: AF3's chemical_component_sets_gen.py calls a component a
   // glycan when `_chem_comp.type` has the word "saccharide" in it ("D-saccharide, beta linking"), and drops such a
   // ligand residue's O1 unless O1 is itself bonded (glycanO1Leaving). The value is usually QUOTED, with a comma in it.
-  const rawType = chemCompValue(text, "type");
+  const rawType = loopField(compLoop, "type");
   const glycan = rawType !== undefined && /\bsaccharide\b/.test(rawType.toLowerCase());
   // (its one-letter code, which IntelliFold reads through the PROTEIN table whatever the chain: modifiedProteinLetter)
-  const letter = chemCompValue(text, "one_letter_code");
+  const letter = loopField(compLoop, "one_letter_code");
   const oneLetter = letter === undefined || letter === "" || letter === "?" || letter === "." ? null : letter.toUpperCase();
   // (the whole bond graph, HYDROGENS INCLUDED, for rf3's charge on an atom a declared bond forms on: atomworks counts
   // the bonds it still has, a hydrogen's among them - declaredBondCharge in featurise)

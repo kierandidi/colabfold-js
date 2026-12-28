@@ -165,6 +165,23 @@ export function parsePDBModres(text) {
   return out;
 }
 
+function stripCifComment(line) {
+  let quote = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote && (i + 1 === line.length || /\s/.test(line[i + 1]))) quote = "";
+      continue;
+    }
+    if ((c === "'" || c === '"') && (i === 0 || /\s/.test(line[i - 1]))) {
+      quote = c;
+      continue;
+    }
+    if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
 /** The same, from mmCIF. Handles both the loop and the key-value spelling. */
 export function parseCIFModres(text) {
   const out = new Map();
@@ -179,19 +196,19 @@ export function parseCIFModres(text) {
     // Key-value form: one record, `_cat.key value` per line.
     const single = {};
     const prefixRe = new RegExp(`^\\s*${prefix.replace(".", "\\.")}(\\S+)\\s+(\\S.*)$`, "i");
-    for (const line of lines) {
-      const m = line.match(prefixRe);
+    for (const rawLine of lines) {
+      const m = stripCifComment(rawLine).match(prefixRe);
       if (m) single[m[1].toLowerCase()] = clean(m[2].trim());
     }
     if (single[idKey] && single[parentKey]) out.set(single[idKey], single[parentKey]);
 
     // Loop form.
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].trim().toLowerCase() !== "loop_") continue;
+      if (stripCifComment(lines[i]).trim().toLowerCase() !== "loop_") continue;
       let j = i + 1;
       const columns = [];
       while (j < lines.length && lines[j].trim().startsWith("_")) {
-        columns.push(lines[j].trim().split(/\s+/)[0].toLowerCase());
+        columns.push(stripCifComment(lines[j]).trim().split(/\s+/)[0].toLowerCase());
         j++;
       }
       if (!columns[0]?.startsWith(prefix)) continue;
@@ -199,8 +216,9 @@ export function parseCIFModres(text) {
       const parentAt = columns.indexOf(prefix + parentKey);
       if (idAt < 0 || parentAt < 0) continue;
       for (; j < lines.length; j++) {
-        const line = lines[j].trim();
-        if (line === "" || line.startsWith("#") || line.toLowerCase().startsWith("loop_")) break;
+        const line = stripCifComment(lines[j]).trim();
+        const lower = line.toLowerCase();
+        if (line === "" || lower.startsWith("loop_") || lower.startsWith("data_") || line.startsWith("_")) break;
         const row = line.match(/'[^']*'|"[^"]*"|\S+/g);
         if (!row || row.length < columns.length) continue;
         const id = clean(row[idAt]);

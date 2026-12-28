@@ -11,7 +11,7 @@ import { potentialSpecs } from "../shared/bioemu2/potentials.js";
 import { makeQueryOnlyFeatures } from "../shared/input/query-only-features.js";
 import { makeA3mFeatures } from "../shared/input/a3m-features.js";
 import { parseCIFAtoms } from "../shared/input/mmcif-atoms.js";
-import { parseAtoms as mpnnParseAtoms, parseCIFAtoms as mpnnParseCIFAtoms, parsePDBAtoms as mpnnParsePDBAtoms } from "../cpu/design/mpnn/pdb.js";
+import { parseAtoms as mpnnParseAtoms, parseCIFAtoms as mpnnParseCIFAtoms, parseCIFModres as mpnnParseCIFModres, parsePDBAtoms as mpnnParsePDBAtoms } from "../cpu/design/mpnn/pdb.js";
 import { parseCifBlock, parseCifToAtomArray } from "../shared/rfd4p/pipeline/cif.js";
 import { alphaCarbons, coordinateAtoms } from "../shared/heads/superpose-pdb.js";
 import { chainResidues } from "../shared/af3/featurise/template-input.js";
@@ -177,6 +177,78 @@ O1 O 0 1.4 0.0 0.0
       assert.equal(job.userCcd, cif, label);
     }
   });
+
+  it("handles multiline semicolon _chem_comp fields and next-line wrapped scalar values", () => {
+    const wrapped = [
+      "data_MYW",
+      "_chem_comp.id MYW",
+      "_chem_comp.name",
+      ";",
+      "a long multiline name",
+      "loop_",
+      "_chem_comp_atom.atom_id",
+      ";",
+      "_chem_comp.type",
+      '"D-saccharide, beta linking"',
+      "_chem_comp.mon_nstd_parent_comp_id ?",
+      "_chem_comp.one_letter_code ?",
+      "loop_",
+      "_chem_comp_atom.atom_id",
+      "_chem_comp_atom.type_symbol",
+      "_chem_comp_atom.charge",
+      "_chem_comp_atom.model_Cartn_x",
+      "_chem_comp_atom.model_Cartn_y",
+      "_chem_comp_atom.model_Cartn_z",
+      "C1 C 0 0.0 0.0 0.0",
+      "O1 O 0 1.4 0.0 0.0",
+      "loop_",
+      "_chem_comp_bond.atom_id_1",
+      "_chem_comp_bond.atom_id_2",
+      "_chem_comp_bond.value_order",
+      "C1 O1 SING",
+    ].join("\n") + "\n";
+
+    assert.deepEqual(userCcdCodes(wrapped), ["MYW"]);
+    const comp = parseCcdComponent(wrapped);
+    assert.equal(comp.code, "MYW");
+    assert.equal(comp.glycan, true);
+    assert.equal(comp.atoms.length, 2);
+    assert.deepEqual(comp.bonds, [{ from: 0, to: 1, order: 1 }]);
+  });
+
+  it("parses all-uppercase DATA_MYU with uppercase _CHEM_COMP_ATOM and _CHEM_COMP_BOND headers", () => {
+    const allUpper = [
+      "DATA_MYU",
+      "_CHEM_COMP.ID MYU",
+      '_CHEM_COMP.TYPE "D-saccharide, beta linking"',
+      "LOOP_",
+      "_CHEM_COMP_ATOM.ATOM_ID",
+      "_CHEM_COMP_ATOM.TYPE_SYMBOL",
+      "_CHEM_COMP_ATOM.CHARGE",
+      "_CHEM_COMP_ATOM.PDBX_LEAVING_ATOM_FLAG",
+      "_CHEM_COMP_ATOM.MODEL_CARTN_X",
+      "_CHEM_COMP_ATOM.MODEL_CARTN_Y",
+      "_CHEM_COMP_ATOM.MODEL_CARTN_Z",
+      "C1 C 0 N 0.0 0.0 0.0",
+      "O1 O -1 Y 1.4 0.0 0.0",
+      "LOOP_",
+      "_CHEM_COMP_BOND.ATOM_ID_1",
+      "_CHEM_COMP_BOND.ATOM_ID_2",
+      "_CHEM_COMP_BOND.VALUE_ORDER",
+      "_CHEM_COMP_BOND.PDBX_AROMATIC_FLAG",
+      "C1 O1 DOUB N",
+    ].join("\n") + "\n";
+
+    assert.deepEqual(userCcdCodes(allUpper), ["MYU"]);
+    const comp = parseCcdComponent(allUpper);
+    assert.equal(comp.code, "MYU");
+    assert.equal(comp.glycan, true);
+    assert.deepEqual(comp.atoms.map((a) => [a.name, a.element, a.charge, a.leaving]), [
+      ["C1", 6, 0, false],
+      ["O1", 8, -1, true],
+    ]);
+    assert.deepEqual(comp.bonds, [{ from: 0, to: 1, order: 2 }]);
+  });
 });
 
 describe("W5P-04a & W5P-04c: MSA query-row deduplication for boltz2 modified residues and protenix2 query-only heteromers", () => {
@@ -340,6 +412,28 @@ describe("W5P-10: MPNN PDB/mmCIF parser parity with shared/input/mmcif-atoms.js"
     assert.equal(atoms[1].resName, "SER");
     assert.equal(atoms[1].occupancy, 0);
   });
+
+  it("strips inline # comments outside quotes in parseCIFModres (key-value and loop)", () => {
+    const kv = [
+      "data_kv",
+      "_chem_comp.id MSE # inline comment",
+      "_chem_comp.mon_nstd_parent_comp_id MET # parent",
+    ].join("\n") + "\n";
+    assert.equal(mpnnParseCIFModres(kv).get("MSE"), "MET");
+
+    const looped = [
+      "data_loop",
+      "loop_ # comment",
+      "_pdbx_struct_mod_residue.details",
+      "_pdbx_struct_mod_residue.comp_id",
+      "_pdbx_struct_mod_residue.parent_comp_id",
+      '"note # inside quotes" SEP SER # trailing comment',
+      ". TPO THR # second row",
+    ].join("\n") + "\n";
+    const modres = mpnnParseCIFModres(looped);
+    assert.equal(modres.get("SEP"), "SER");
+    assert.equal(modres.get("TPO"), "THR");
+  });
 });
 
 describe("W5P-11: RFD4P CIF parser canonicalizes mixed-case category and column names", () => {
@@ -370,6 +464,52 @@ describe("W5P-11: RFD4P CIF parser canonicalizes mixed-case category and column 
     const arr = parseCifToAtomArray(cif);
     assert.equal(arr.nAtoms, 1);
     assert.deepEqual(arr.coord[0], [1, 2, 3]);
+  });
+
+  it("preserves _struct_conn insertion-code disambiguation between A:CYS:98 and A:CYS:98A", () => {
+    const cif = [
+      "data_inscode_conn",
+      "loop_",
+      "_atom_site.group_PDB",
+      "_atom_site.id",
+      "_atom_site.type_symbol",
+      "_atom_site.label_atom_id",
+      "_atom_site.label_comp_id",
+      "_atom_site.label_asym_id",
+      "_atom_site.label_seq_id",
+      "_atom_site.pdbx_PDB_ins_code",
+      "_atom_site.Cartn_x",
+      "_atom_site.Cartn_y",
+      "_atom_site.Cartn_z",
+      "_atom_site.pdbx_PDB_model_num",
+      "ATOM 1 S SG CYS A 98 ? 0.0 0.0 0.0 1",
+      "ATOM 2 S SG CYS A 98 A 10.0 0.0 0.0 1",
+      "ATOM 3 S SG CYS B 20 ? 0.0 2.0 0.0 1",
+      "loop_",
+      "_struct_conn.id",
+      "_struct_conn.conn_type_id",
+      "_struct_conn.ptnr1_label_asym_id",
+      "_struct_conn.ptnr1_label_comp_id",
+      "_struct_conn.ptnr1_label_seq_id",
+      "_struct_conn.ptnr1_label_atom_id",
+      "_struct_conn.pdbx_ptnr1_PDB_ins_code",
+      "_struct_conn.ptnr2_label_asym_id",
+      "_struct_conn.ptnr2_label_comp_id",
+      "_struct_conn.ptnr2_label_seq_id",
+      "_struct_conn.ptnr2_label_atom_id",
+      "_struct_conn.pdbx_ptnr2_pdb_ins_code",
+      "disulf1 covale A CYS 98 SG ? B CYS 20 SG ?",
+    ].join("\n") + "\n";
+
+    const block = parseCifBlock(cif);
+    assert.deepEqual(block.struct_conn.pdbx_ptnr1_PDB_ins_code, ["?"]);
+    assert.deepEqual(block.struct_conn.pdbx_ptnr2_PDB_ins_code, ["?"]);
+
+    const arr = parseCifToAtomArray(cif);
+    // Atom 0 is A:CYS:98 (no ins code), Atom 1 is A:CYS:98A, Atom 2 is B:CYS:20.
+    // The bond must connect 0 <-> 2, NOT 1 <-> 2.
+    assert.ok(arr.bonds.some(([u, v]) => u === 0 && v === 2), "expected bond between A:CYS:98 (0) and B:CYS:20 (2)");
+    assert.ok(!arr.bonds.some(([u, v]) => u === 1 && v === 2), "must not bond A:CYS:98A (1) to B:CYS:20 (2)");
   });
 });
 
@@ -438,11 +578,23 @@ describe("W5P-13: tools/gpu/superpose.js enforces proper SO(3) rotation, handles
       assert.ok(res.d0 >= 0.5, `n=${n} d0=${res.d0}`);
     }
   });
+
+  it("pre-scales displacements so 1e160 coordinate clouds do not overflow covariance", () => {
+    const scale = 1e160;
+    const base = [[0, 0, 0], [3, 0, 0], [0, 4, 0], [1, 1, 5]];
+    const target = base.map(([x, y, z]) => [x * scale, y * scale, z * scale]);
+    // 90-degree proper rotation around Z: (x, y, z) -> (-y, x, z)
+    const model = target.map(([x, y, z]) => [-y, x, z]);
+    const res = gpuSuperpose(model, target);
+    assert.ok(Number.isFinite(res.rmsd), `expected finite rmsd, got ${res.rmsd}`);
+    assert.ok(res.rmsd < 1e-12 * scale, `expected near-zero relative rmsd, got ${res.rmsd}`);
+    assert.ok(Number.isFinite(res.tm), `expected finite tm, got ${res.tm}`);
+  });
 });
 
 describe("W5P-15 & W5P-16: tokenFrameMask dead ligand atoms and reduceTmScore NaN propagation", () => {
-  it("returns 0 frame mask for dead ligand atoms and ligands with <3 live atoms (W5P-15)", () => {
-    const mask = tokenFrameMask({
+  it("returns 0 frame mask for dead ligand atoms, non-finite refPos coords, and ligands with <3 live atoms (W5P-15)", () => {
+    const dead = tokenFrameMask({
       tokens: 3,
       dense: 1,
       isLigand: new Float32Array([1, 1, 1]),
@@ -451,7 +603,18 @@ describe("W5P-15 & W5P-16: tokenFrameMask dead ligand atoms and reduceTmScore Na
       refPos: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
       refMask: new Float32Array([1, 1, 0]),
     });
-    assert.deepEqual(Array.from(mask), [0, 0, 0]);
+    assert.deepEqual(Array.from(dead), [0, 0, 0]);
+
+    const nonFinite = tokenFrameMask({
+      tokens: 3,
+      dense: 1,
+      isLigand: new Float32Array([1, 1, 1]),
+      asymId: new Int32Array([1, 1, 1]),
+      residueIndex: new Int32Array([0, 0, 0]),
+      refPos: new Float32Array([1, 0, 0, 0, 1, 0, NaN, 0, 1]),
+      refMask: new Float32Array([1, 1, 1]),
+    });
+    assert.deepEqual(Array.from(nonFinite), [0, 0, 0]);
   });
 
   it("propagates NaN in reduceTmScore instead of silently discarding corrupted anchor rows (W5P-16)", () => {
