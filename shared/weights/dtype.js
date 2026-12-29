@@ -1,3 +1,5 @@
+import { halfToFloat } from "./float16.js";
+
 /**
  * Reading a stored tensor, whatever it was stored as.
  *
@@ -83,7 +85,10 @@ function view(Kind, buffer, byteOffset, length) {
  * page waits for it before the first fold.
  */
 function rangeHalves(buffer, byteOffset, firstGroup, lastGroup) {
-  return halves(buffer, byteOffset + firstGroup * 2, Math.max(0, lastGroup - firstGroup));
+  const raw = halves(buffer, byteOffset + firstGroup * 2, Math.max(0, lastGroup - firstGroup));
+  // Widen the small per-group scale/zero table to Float32Array once so inner
+  // decode loops read unboxed floats rather than Float16Array elements (~10x on V8).
+  return raw instanceof Float32Array ? raw : new Float32Array(raw);
 }
 
 /**
@@ -99,16 +104,132 @@ function halves(buffer, byteOffset, length) {
   if (typeof Float16Array === "function") return view(Float16Array, buffer, byteOffset, length);
   const bits = view(Uint16Array, buffer, byteOffset, length);
   const out = new Float32Array(length);
-  for (let index = 0; index < length; index += 1) {
-    const h = bits[index];
-    const exponent = (h >> 10) & 31;
-    const mantissa = h & 1023;
-    const magnitude = exponent === 0 ? mantissa * 2 ** -24
-      : exponent === 31 ? (mantissa === 0 ? Infinity : NaN)
-        : (1024 + mantissa) * 2 ** (exponent - 25);
-    out[index] = h & 32768 ? -magnitude : magnitude;
-  }
+  for (let index = 0; index < length; index += 1) out[index] = halfToFloat(bits[index]);
   return out;
+}
+
+// L1-sized staging chunk for narrowing into Float16Array targets.
+// Every JS arithmetic result (value * scale + zero) is already IEEE-754 float64,
+// so storing into Float64Array performs zero rounding and Float16Array.set()
+// narrows directly in one rounding step (bit-identical to output[i] = ...),
+// avoiding slow per-element Float16Array indexed stores on V8 (~8x faster).
+const F16_STAGE = new Float64Array(4096);
+
+function decodeInt8Slice(codes, scales, block, firstBlock, lastBlock, elements, base, output) {
+  for (let block_ = firstBlock; block_ < lastBlock; block_ += 1) {
+    const scale = scales[block_ - firstBlock];
+    const start = block_ * block;
+    const end = Math.min(start + block, elements);
+    let out = start - base;
+    for (let index = start; index < end; index += 1, out += 1) output[out] = codes[index] * scale;
+  }
+}
+
+function decodeInChunks(block, firstGroup, lastGroup, elements, outputBase, output, decodeSlice) {
+  if (output instanceof Float32Array) {
+    decodeSlice(firstGroup, lastGroup, elements, outputBase, output);
+    return;
+  }
+  const step = Math.max(1, Math.floor(F16_STAGE.length / block));
+  for (let g = firstGroup; g < lastGroup; g += step) {
+    const gEnd = Math.min(lastGroup, g + step);
+    const subStart = g * block;
+    const subEnd = Math.min(elements, gEnd * block);
+    const len = subEnd - subStart;
+    const stage = len <= F16_STAGE.length ? F16_STAGE : new Float64Array(len);
+    decodeSlice(g, gEnd, subEnd, subStart, stage);
+    output.set(len === stage.length ? stage : stage.subarray(0, len), subStart - outputBase);
+  }
+}
+
+function decodeInt5Group32(codes, scales, zeros, firstGroup, lastGroup, elements, outputBase, output) {
+  for (let group = firstGroup; group < lastGroup; group += 1) {
+    const scale = scales[group - firstGroup];
+    const zero = zeros[group - firstGroup];
+    const groupBase = group * INT5_GROUP_BYTES;
+    const start = group * 32;
+    const end = Math.min(start + 32, elements);
+    let index = start;
+    let at = groupBase;
+    for (let chunk = 0; chunk < 4 && index + 8 <= end; chunk += 1) {
+      const b0 = codes[at];
+      const b1 = codes[at + 1];
+      const b2 = codes[at + 2];
+      const b3 = codes[at + 3];
+      const b4 = codes[at + 4];
+      const out = index - outputBase;
+      output[out] = (b0 & 31) * scale + zero;
+      output[out + 1] = ((b0 >> 5) | ((b1 & 3) << 3)) * scale + zero;
+      output[out + 2] = ((b1 >> 2) & 31) * scale + zero;
+      output[out + 3] = ((b1 >> 7) | ((b2 & 15) << 1)) * scale + zero;
+      output[out + 4] = ((b2 >> 4) | ((b3 & 1) << 4)) * scale + zero;
+      output[out + 5] = ((b3 >> 1) & 31) * scale + zero;
+      output[out + 6] = ((b3 >> 6) | ((b4 & 7) << 2)) * scale + zero;
+      output[out + 7] = (b4 >> 3) * scale + zero;
+      index += 8;
+      at += 5;
+    }
+    let bit = (index - start) * 5;
+    for (; index < end; index += 1) {
+      const byteAt = groupBase + (bit >> 3);
+      const pair = codes[byteAt] | (codes[byteAt + 1] << 8);
+      output[index - outputBase] = ((pair >> (bit & 7)) & 31) * scale + zero;
+      bit += 5;
+    }
+  }
+}
+
+/** Eight 3-bit codes out of three bytes (24 bits), for any block multiple of 8. */
+function decodeInt3(codes, scales, zeros, block, groupBytes, firstGroup, lastGroup, elements, outputBase, output) {
+  const wholeChunks = block >>> 3;
+  for (let group = firstGroup; group < lastGroup; group += 1) {
+    const scale = scales[group - firstGroup];
+    const zero = zeros[group - firstGroup];
+    const groupBase = group * groupBytes;
+    const start = group * block;
+    const end = Math.min(start + block, elements);
+    let index = start;
+    let at = groupBase;
+    for (let chunk = 0; chunk < wholeChunks && index + 8 <= end; chunk += 1) {
+      const word = codes[at] | (codes[at + 1] << 8) | (codes[at + 2] << 16);
+      const out = index - outputBase;
+      output[out] = (word & 7) * scale + zero;
+      output[out + 1] = ((word >>> 3) & 7) * scale + zero;
+      output[out + 2] = ((word >>> 6) & 7) * scale + zero;
+      output[out + 3] = ((word >>> 9) & 7) * scale + zero;
+      output[out + 4] = ((word >>> 12) & 7) * scale + zero;
+      output[out + 5] = ((word >>> 15) & 7) * scale + zero;
+      output[out + 6] = ((word >>> 18) & 7) * scale + zero;
+      output[out + 7] = ((word >>> 21) & 7) * scale + zero;
+      index += 8;
+      at += 3;
+    }
+    let bit = (index - start) * 3;
+    for (; index < end; index += 1) {
+      const byteAt = groupBase + (bit >> 3);
+      const pair = codes[byteAt] | (codes[byteAt + 1] << 8);
+      output[index - outputBase] = ((pair >> (bit & 7)) & 7) * scale + zero;
+      bit += 3;
+    }
+  }
+}
+
+function decodePackedGeneric(codes, scales, zeros, bits, block, groupBytes, firstGroup, lastGroup, elements, outputBase, output) {
+  const mask = (1 << bits) - 1;
+  for (let group = firstGroup; group < lastGroup; group += 1) {
+    const scale = scales[group - firstGroup];
+    const zero = zeros[group - firstGroup];
+    const groupBase = group * groupBytes;
+    const start = group * block;
+    const end = Math.min(start + block, elements);
+    let bit = 0;
+    for (let index = start; index < end; index += 1) {
+      const byte = groupBase + (bit >> 3);
+      const value = ((codes[byte] | (codes[byte + 1] << 8)) >> (bit & 7)) & mask;
+      output[index - outputBase] = value * scale + zero;
+      bit += bits;
+    }
+  }
 }
 
 /** The element count, which the callers all need alongside the byte length. */
@@ -219,45 +340,25 @@ export function readTensorRange(record, buffer, byteOffset, first, count, copy =
 
   if (record.dtype === "int8") {
     const { block } = record;
-    // ...the scale offset is absolute in the manifest, but the shard may be a
-    // view into a larger buffer, so it is rebased the same way byteOffset was.
     const scaleAt = byteOffset + (record.scaleOffset - (record.byteOffset ?? 0));
     const codes = view(Int8Array, buffer, byteOffset, elements);
     const blocks = Math.ceil(elements / block);
     const firstBlock = Math.floor(first / block);
     const lastBlock = Math.min(blocks, Math.ceil((first + count) / block));
-    // ...only the range's own scales (see `rangeHalves`), indexed from its first block
     const scales = rangeHalves(buffer, scaleAt, firstBlock, lastBlock);
     const base = firstBlock * block;
     const output = new Output(Math.min(elements, lastBlock * block) - base);
-    // SYMMETRIC, so a code is just a multiple of its block's scale. There is no
-    // zero point: at eight bits the bias one would correct measures 0.1 pLDDT,
-    // which is noise. tools/quantize_model.py has the numbers.
-    // ...the same hoist as int5 below: one Float16Array read a block, not one
-    // an element, and no division per element.
-    for (let block_ = firstBlock; block_ < lastBlock; block_ += 1) {
-      const scale = scales[block_ - firstBlock];
-      const start = block_ * block;
-      const end = Math.min(start + block, elements);
-      for (let index = start; index < end; index += 1) output[index - base] = codes[index] * scale;
-    }
+    decodeInChunks(block, firstBlock, lastBlock, elements, base, output,
+      (g, gEnd, subEnd, subStart, dst) => decodeInt8Slice(
+        codes, scales.subarray(g - firstBlock, gEnd - firstBlock), block, g, gEnd, subEnd, subStart, dst,
+      ));
     return output.subarray(first - base, first - base + count);
   }
 
-  // 🔴 THE GENERAL PATH, FOR EVERY PACKED WIDTH BUT FIVE. int5's loop below is
-  // hand-unrolled - eight codes out of exactly five bytes - and hoisting it took
-  // decoding a bundle from 5.3 s to 1.5. That unrolling is per width, so rather
-  // than write it four times this reads a running bit position: about two more
-  // operations an element, on a path a page walks once. The group loop is
-  // hoisted the same way, which is where nearly all of that 3.8 s came from.
+  // Packed asymmetric sub-byte dtypes (int1..int7): unified setup, specialised
+  // unrolled inner loops for int5@32 (8 codes / 5 bytes) and int3 (8 codes / 3 bytes).
   const bits = packedBits(record.dtype);
-  // 🔴 AND int5 AT ANY GROUP BUT 32 COMES HERE TOO, rather than to the refusal
-  // below. The unrolled path is int5-at-32 and nothing else; the refusal was
-  // right while it was the only int5 reader, and the general loop beside it has
-  // always been able to read the others. `check-quantised-upload.js --codecs=5:64`
-  // holds this against the DEVICE decoder at zero differing elements, which is
-  // the comparison that caught the 20-byte stride in the first place.
-  if (bits !== null && (bits !== 5 || record.block !== 32)) {
+  if (bits !== null) {
     const { block } = record;
     const base = record.byteOffset ?? 0;
     const scaleAt = byteOffset + (record.scaleOffset - base);
@@ -270,121 +371,25 @@ export function readTensorRange(record, buffer, byteOffset, first, count, copy =
     if (!Number.isInteger(groupBytes)) {
       throw new Error(`${record.dtype} at group ${block} does not pack into whole bytes`);
     }
-    const codes = new Uint8Array(buffer, byteOffset, groups * groupBytes + 1);
-    const mask = (1 << bits) - 1;
+    const codes = new Uint8Array(buffer, byteOffset, Math.min(groups * groupBytes + 1, buffer.byteLength - byteOffset));
     const firstGroup = Math.floor(first / block);
     const lastGroup = Math.min(groups, Math.ceil((first + count) / block));
     const scales = rangeHalves(buffer, scaleAt, firstGroup, lastGroup);
     const zeros = rangeHalves(buffer, zeroAt, firstGroup, lastGroup);
     const outputBase = firstGroup * block;
     const output = new Output(Math.min(elements, lastGroup * block) - outputBase);
-    for (let group = firstGroup; group < lastGroup; group += 1) {
-      const scale = scales[group - firstGroup];
-      const zero = zeros[group - firstGroup];
-      const start = group * block;
-      const end = Math.min(start + block, elements);
-      let bit = group * groupBytes * 8;
-      for (let index = start; index < end; index += 1) {
-        const byte = bit >> 3;
-        const value = ((codes[byte] | (codes[byte + 1] << 8)) >> (bit & 7)) & mask;
-        output[index - outputBase] = value * scale + zero;
-        bit += bits;
-      }
-    }
-    return output.subarray(first - outputBase, first - outputBase + count);
-  }
-
-  if (record.dtype === "int5") {
-    const { block } = record;
-    const base = record.byteOffset ?? 0;
-    const scaleAt = byteOffset + (record.scaleOffset - base);
-    const zeroAt = byteOffset + (record.zeroOffset - base);
-    if (!Number.isInteger(record.zeroOffset)) {
-      throw new Error("int5 tensor has no zero offset; it is asymmetric and needs one");
-    }
-    // 🔴 THIS PATH IS int5 AT A GROUP OF 32 AND NOTHING ELSE. INT5_GROUP_BYTES
-    // is 20 because 32 x 5 is 160 bits, and the loop below strides by it - so a
-    // bundle exported at any other group would be read at the wrong stride and
-    // decode into a finite, plausible, wrong tensor. The GENERIC branch above
-    // handles any (bits, group) that packs into whole bytes and is only skipped
-    // here because five bits at 32 has an unrolled fast path worth 3.8 s on a
-    // bundle. Caught by tools/gpu/check-quantised-upload.js, which found the
-    // GPU decoder and this one disagreeing by 104,170 of 131,072 elements at
-    // int5 group 64 - and it was this side that was wrong.
-    if (block !== 32) {
-      // Unreachable: the general path above now takes every int5 group but 32.
-      // Kept because a reader arriving at the unrolled loop with the wrong
-      // group decodes a finite, plausible, WRONG tensor, and a guard that
-      // cannot fire costs nothing beside that.
-      throw new Error(`int5 at group ${block} reached the 20-byte unrolled path`);
-    }
-    const groups = Math.ceil(elements / block);
-    const codes = new Uint8Array(buffer, byteOffset,
-                                 groups * INT5_GROUP_BYTES + 1);
-    const firstGroup = Math.floor(first / block);
-    const lastGroup = Math.min(groups, Math.ceil((first + count) / block));
-    const scales = rangeHalves(buffer, scaleAt, firstGroup, lastGroup);
-    const zeros = rangeHalves(buffer, zeroAt, firstGroup, lastGroup);
-    const outputBase = firstGroup * block;
-    const output = new Output(Math.min(elements, lastGroup * block) - outputBase);
-    // 🔴 ASYMMETRIC: a code is an offset from the group's zero point, not a
-    // multiple of its scale. Reading it as symmetric loses the zero and shifts
-    // every group by its own low value - which stays finite, stays smooth, and
-    // is a different model.
-    //
-    // 🔴 A CODE NEVER SPANS MORE THAN TWO BYTES. Five bits starting at bit
-    // offset at most 7 ends by bit 12, so two bytes always suffice - and the
-    // packer leaves one byte of slack so the last code of a tensor can take its
-    // second byte without walking off the buffer.
-    // 🔴 GROUP OUTSIDE, ELEMENT INSIDE, AND THE SCALES READ ONCE EACH. Written
-    // as one flat loop this re-read scales[group] and zeros[group] for EVERY
-    // element - and those are Float16Array, so each read is an f16-to-f64
-    // conversion, `block` times more of them than the data has. It also divided
-    // and took a modulo per element to recover a group index the loop already
-    // knows. Same arithmetic, same output, hoisted: decoding the int5 bundle
-    // went from 5.3 s to 1.5 s, which the page pays once and the user waits
-    // through all of.
-    // 🔴 EIGHT CODES OUT OF FIVE BYTES, WITH THE SHIFTS WRITTEN OUT. Forty bits
-    // is exactly five bytes, and a group of 32 codes is exactly four of those -
-    // INT5_GROUP_BYTES is 20 for that reason - so a full group needs no address
-    // arithmetic, no running bit counter and no two-byte straddling read at
-    // all. The general form below still runs for a trailing partial group.
-    const wholeChunks = (block / 8) | 0;
-    for (let group = firstGroup; group < lastGroup; group += 1) {
-      const scale = scales[group - firstGroup];
-      const zero = zeros[group - firstGroup];
-      const groupBase = group * INT5_GROUP_BYTES;
-      const start = group * block;
-      const end = Math.min(start + block, elements);
-      let index = start;
-      let at = groupBase;
-      for (let chunk = 0; chunk < wholeChunks && index + 8 <= end; chunk += 1) {
-        const b0 = codes[at];
-        const b1 = codes[at + 1];
-        const b2 = codes[at + 2];
-        const b3 = codes[at + 3];
-        const b4 = codes[at + 4];
-        const out = index - outputBase;
-        output[out] = (b0 & 31) * scale + zero;
-        output[out + 1] = ((b0 >> 5) | ((b1 & 3) << 3)) * scale + zero;
-        output[out + 2] = ((b1 >> 2) & 31) * scale + zero;
-        output[out + 3] = ((b1 >> 7) | ((b2 & 15) << 1)) * scale + zero;
-        output[out + 4] = ((b2 >> 4) | ((b3 & 1) << 4)) * scale + zero;
-        output[out + 5] = ((b3 >> 1) & 31) * scale + zero;
-        output[out + 6] = ((b3 >> 6) | ((b4 & 7) << 2)) * scale + zero;
-        output[out + 7] = (b4 >> 3) * scale + zero;
-        index += 8;
-        at += 5;
-      }
-      // ...whatever is left of a short final group, the general way.
-      let bit = (index - start) * 5;
-      for (; index < end; index += 1) {
-        const byteAt = groupBase + (bit >> 3);
-        const pair = codes[byteAt] | (codes[byteAt + 1] << 8);
-        output[index - outputBase] = ((pair >> (bit & 7)) & 31) * scale + zero;
-        bit += 5;
-      }
-    }
+    decodeInChunks(block, firstGroup, lastGroup, elements, outputBase, output,
+      (g, gEnd, subEnd, subStart, dst) => {
+        const subScales = scales.subarray(g - firstGroup, gEnd - firstGroup);
+        const subZeros = zeros.subarray(g - firstGroup, gEnd - firstGroup);
+        if (bits === 5 && block === 32) {
+          decodeInt5Group32(codes, subScales, subZeros, g, gEnd, subEnd, subStart, dst);
+        } else if (bits === 3 && (block & 7) === 0) {
+          decodeInt3(codes, subScales, subZeros, block, groupBytes, g, gEnd, subEnd, subStart, dst);
+        } else {
+          decodePackedGeneric(codes, subScales, subZeros, bits, block, groupBytes, g, gEnd, subEnd, subStart, dst);
+        }
+      });
     return output.subarray(first - outputBase, first - outputBase + count);
   }
 

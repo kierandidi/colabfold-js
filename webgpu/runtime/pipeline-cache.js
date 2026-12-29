@@ -450,20 +450,33 @@ function withLengthValues(device, pipeline, numbers) {
   device.queue.writeBuffer(buffer, 0, words);
   const group = device.createBindGroup({ label: `${pipeline.label}.lengths`,
     layout: pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer } }] });
+  ensureLengthPipelinePatch();
   const standIn = { label: pipeline.label, getBindGroupLayout: (index) => pipeline.getBindGroupLayout(index) };
   LENGTH_VALUES.set(standIn, { pipeline, group });
   return standIn;
 }
 
-if (typeof GPUComputePassEncoder !== "undefined") {
-  const setPipeline = GPUComputePassEncoder.prototype.setPipeline;
-  GPUComputePassEncoder.prototype.setPipeline = function setLengthPipeline(pipeline) {
+const PATCHED_PASS_PROTOTYPES = new WeakSet();
+
+/**
+ * Patch `GPUComputePassEncoder.prototype.setPipeline` idempotently, including
+ * when Node installs WebGPU globals after this module is imported.
+ */
+function ensureLengthPipelinePatch() {
+  const proto = globalThis.GPUComputePassEncoder?.prototype;
+  if (!proto || PATCHED_PASS_PROTOTYPES.has(proto)) return;
+  const setPipeline = proto.setPipeline;
+  if (typeof setPipeline !== "function") return;
+  proto.setPipeline = function setLengthPipeline(pipeline) {
     const lengths = LENGTH_VALUES.get(pipeline);
     if (lengths === undefined) return setPipeline.call(this, pipeline);
     setPipeline.call(this, lengths.pipeline);
     this.setBindGroup(1, lengths.group);
   };
+  PATCHED_PASS_PROTOTYPES.add(proto);
 }
+
+ensureLengthPipelinePatch();
 
 export function stripUnusedConstants(code) {
   if (typeof code !== "string" || !code.includes("const ")) return code;
@@ -510,4 +523,16 @@ export function pipelineCacheForDevice(device) {
 export async function settleAll(promises) {
   return Object.fromEntries(await Promise.all(Object.entries(promises)
     .map(async ([name, promise]) => [name, await promise])));
+}
+
+/** Compact 64-bit (two-lane FNV/DJB2) shader cache key hash for WGSL source text. */
+export function hashShaderText(text) {
+  let h1 = 5381;
+  let h2 = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    h1 = ((h1 * 33) ^ c) >>> 0;
+    h2 = Math.imul(h2 ^ c, 16777619) >>> 0;
+  }
+  return `${h1.toString(36)}_${h2.toString(36)}`;
 }

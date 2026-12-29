@@ -43,6 +43,8 @@ export const DAWN_TOGGLES = ["vulkan_enable_f16_on_nvidia", "allow_unsafe_apis"]
  */
 export const DAWN_DISABLE = ["timestamp_quantization"];
 
+const NODE_HANDLES = new WeakMap();
+
 /**
  * @param {{toggles?: string[], disable?: string[], adapter?: string,
  *   powerPreference?: GPUPowerPreference}} [options]
@@ -77,5 +79,9 @@ export async function createNodeDevice(options = {}) {
   if (adapter === null) {
     throw new Error("no WebGPU adapter: Dawn found no usable GPU on this machine");
   }
-  return { device: await requestAlphaFoldDevice(adapter), adapter, gpu };
+  const device = await requestAlphaFoldDevice(adapter);
+  // Keep Dawn's gpu/adapter alive as long as callers hold device: V8 GC on
+  // dropped handles tears down the underlying Vulkan instance mid-flight.
+  NODE_HANDLES.set(device, { gpu, adapter });
+  return { device, adapter, gpu };
 }

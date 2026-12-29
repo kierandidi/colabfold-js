@@ -1,4 +1,4 @@
-import { float32ToFloat16Array } from "../../shared/weights/float16.js";
+import { float32ToFloat16Array, halfToFloat } from "../../shared/weights/float16.js";
 
 /**
  * How an activation tensor is stored on the device.
@@ -92,9 +92,11 @@ export function storedPair(storage, array, pairIndex, low, high) {
  */
 export function packHalfWords(values) {
   const halves = float32ToFloat16Array(values);
+  if ((halves.length & 1) === 0 && halves.byteOffset === 0 && halves.byteLength === halves.buffer.byteLength) {
+    return new Uint32Array(halves.buffer);
+  }
   const words = new Uint32Array(Math.ceil(halves.length / 2));
-  const view = new Uint16Array(words.buffer);
-  view.set(halves);
+  new Uint16Array(words.buffer).set(halves);
   return words;
 }
 
@@ -103,38 +105,12 @@ export function unpackHalfWords(words, count) {
   if (!Number.isSafeInteger(count) || count < 0 || count > words.length * 2) {
     throw new RangeError(`cannot read ${count} halves from ${words.length} words`);
   }
+  if (typeof globalThis.Float16Array === "function") {
+    return new Float32Array(new globalThis.Float16Array(words.buffer, words.byteOffset, count));
+  }
   const halves = new Uint16Array(words.buffer, words.byteOffset, words.length * 2);
   const output = new Float32Array(count);
   for (let index = 0; index < count; index += 1) output[index] = halfToFloat(halves[index]);
   return output;
 }
 
-const scratch = new ArrayBuffer(4);
-const scratchFloat = new Float32Array(scratch);
-const scratchUint = new Uint32Array(scratch);
-
-/**
- * One half's bits to a number.
- *
- * `Float16Array` would do this too, but only where it exists, and the reverse
- * direction in float16.js already carries a scalar path for runtimes without
- * it. Widening is exact in every case, so unlike the narrowing side there is
- * nothing here for a native implementation to disagree about.
- */
-function halfToFloat(bits) {
-  const sign = (bits & 0x8000) << 16;
-  const exponent = (bits >>> 10) & 0x1f;
-  const mantissa = bits & 0x3ff;
-  if (exponent === 0) {
-    // Subnormal halves are ordinary floats: 2^-24 times the mantissa. Zero
-    // falls out of the same expression, sign included.
-    const magnitude = mantissa * 2 ** -24;
-    return sign === 0 ? magnitude : -magnitude;
-  }
-  if (exponent === 0x1f) {
-    scratchUint[0] = sign | 0x7f800000 | (mantissa === 0 ? 0 : 0x400000);
-    return scratchFloat[0];
-  }
-  scratchUint[0] = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
-  return scratchFloat[0];
-}

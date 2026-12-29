@@ -89,4 +89,31 @@ describe("the device prior", () => {
     setDeviceTuning(device, { gridAttendMatrix: true });
     assert.equal(deviceTuning(device).gridAttendMatrix, true);
   });
+
+  it("recognises NVIDIA Hopper both by architecture and from Dawn empty-arch device strings", () => {
+    const explicit = recordAdapter(fakeDevice(), {
+      info: { vendor: "nvidia", architecture: "hopper", subgroupMatrixConfigs: [] },
+    });
+    const inferred = recordAdapter(fakeDevice(), {
+      info: {
+        vendor: "nvidia",
+        architecture: "",
+        device: "nvidia-h100-80gb-hbm3",
+        description: "NVIDIA: 535.216.03",
+        subgroupMatrixConfigs: [],
+      },
+    });
+    const otherNvidia = recordAdapter(fakeDevice(), {
+      info: { vendor: "nvidia", architecture: "", device: "nvidia-unknown", subgroupMatrixConfigs: [] },
+    });
+    for (const device of [explicit, inferred]) {
+      const tuning = deviceTuning(device);
+      assert.equal(tuning.transitionThreadTarget, null);
+      assert.equal(tuning.triangleProjectOutColumns, 64);
+      assert.equal(tuning.fusedPairBias, true);
+      assert.equal(tuning.rfd4pDirectGemm, false);
+    }
+    assert.equal(deviceTuning(otherNvidia).rfd4pDirectGemm, null);
+    assert.equal(deviceTuning(otherNvidia).triangleProjectOutColumns, DEFAULT_TUNING.triangleProjectOutColumns);
+  });
 });

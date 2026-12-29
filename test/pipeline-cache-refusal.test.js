@@ -71,4 +71,36 @@ describe("a pipeline a driver refuses", () => {
     expect(await settled(cache.get("k", SOURCE))).toBe("compiled");
     expect(device.asked).toBe(1);
   });
+
+  it("patches GPUComputePassEncoder.prototype.setPipeline even when installed after import", async () => {
+    vi.stubGlobal("GPUBufferUsage", { UNIFORM: 64, COPY_DST: 8 });
+    const calls = [];
+    class LatePassEncoder {
+      setPipeline(pipeline) { calls.push(["pipeline", pipeline]); }
+      setBindGroup(slot, group) { calls.push(["bindGroup", slot, group]); }
+    }
+    vi.stubGlobal("GPUComputePassEncoder", LatePassEncoder);
+    const device = fakeDevice(0);
+    const cache = pipelineCacheForDevice(device);
+    const standIn = await cache.get("late-10", OF_LENGTH(10));
+    const pass = new LatePassEncoder();
+    pass.setPipeline(standIn);
+    expect(calls.length).toBe(2);
+    expect(calls[0][0]).toBe("pipeline");
+    expect(calls[0][1].id).toBe(1);
+    expect(calls[1][0]).toBe("bindGroup");
+    expect(calls[1][1]).toBe(1);
+    // Swapping GPUComputePassEncoder and restoring the original class must not double-wrap.
+    class OtherPassEncoder {
+      setPipeline() {}
+      setBindGroup() {}
+    }
+    vi.stubGlobal("GPUComputePassEncoder", OtherPassEncoder);
+    await cache.get("late-12", OF_LENGTH(12));
+    vi.stubGlobal("GPUComputePassEncoder", LatePassEncoder);
+    const standIn2 = await cache.get("late-14", OF_LENGTH(14));
+    calls.length = 0;
+    pass.setPipeline(standIn2);
+    expect(calls.length).toBe(2);
+  });
 });

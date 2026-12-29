@@ -1,3 +1,5 @@
+import { halfToFloat } from '../weights/float16.js';
+
 /**
  * Minimal safetensors reader for the browser and Node: typed-array views over one ArrayBuffer (zero-copy when the
  * tensor is aligned, copied otherwise). I64 is narrowed to Int32Array; BF16/F16 are widened to Float32Array.
@@ -5,14 +7,10 @@
 
 const CTORS = { F32: Float32Array, F64: Float64Array, I32: Int32Array, I16: Int16Array, I8: Int8Array, U8: Uint8Array, BOOL: Uint8Array };
 
-function halfToFloat(h) {
-  const s = h & 0x8000 ? -1 : 1;
-  const e = (h >> 10) & 0x1f;
-  const f = h & 0x3ff;
-  if (e === 0) return s * 2 ** -14 * (f / 1024);
-  if (e === 31) return f ? NaN : s * Infinity;
-  return s * 2 ** (e - 15) * (1 + f / 1024);
-}
+
+const bf16Scratch = new ArrayBuffer(4);
+const bf16U32 = new Uint32Array(bf16Scratch);
+const bf16F32 = new Float32Array(bf16Scratch);
 
 /**
  * @param {ArrayBuffer} buffer
@@ -34,12 +32,22 @@ export function parseSafetensors(buffer) {
       const src = new DataView(buffer, at, bytes);
       data = new Int32Array(bytes / 8);
       for (let i = 0; i < data.length; i += 1) data[i] = Number(src.getBigInt64(i * 8, true));
-    } else if (info.dtype === 'F16' || info.dtype === 'BF16') {
+    } else if (info.dtype === 'F16') {
+      const count = bytes / 2;
+      // Safetensors is little-endian; every WebGPU target host is little-endian.
+      if (typeof globalThis.Float16Array === 'function' && at % 2 === 0) {
+        data = new Float32Array(new globalThis.Float16Array(buffer, at, count));
+      } else {
+        const src = new DataView(buffer, at, bytes);
+        data = new Float32Array(count);
+        for (let i = 0; i < count; i += 1) data[i] = halfToFloat(src.getUint16(i * 2, true));
+      }
+    } else if (info.dtype === 'BF16') {
       const src = new DataView(buffer, at, bytes);
       data = new Float32Array(bytes / 2);
       for (let i = 0; i < data.length; i += 1) {
-        const h = src.getUint16(i * 2, true);
-        data[i] = info.dtype === 'F16' ? halfToFloat(h) : new Float32Array(new Uint32Array([h << 16]).buffer)[0];
+        bf16U32[0] = src.getUint16(i * 2, true) << 16;
+        data[i] = bf16F32[0];
       }
     } else {
       const Ctor = CTORS[info.dtype];

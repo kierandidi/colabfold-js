@@ -561,11 +561,10 @@ export class WebGpuExecution {
   }
 
   async addInPlace(encoder, base, update, label) {
-    if (base.elements !== update.elements) throw new RangeError("residual tensors must have equal sizes");
-    const pipeline = await this.pipelines.get("runtime:add-in-place", ADD_IN_PLACE_SHADER);
     if (base.elements !== update.elements) {
       throw new RangeError(`addInPlace over ${base.elements} and ${update.elements} elements`);
     }
+    const pipeline = await this.pipelines.get("runtime:add-in-place", ADD_IN_PLACE_SHADER);
     // 🔴 THE PAIR OUTGROWS A BINDING BEFORE IT OUTGROWS THE CARD. Both tensors
     // were bound WHOLE, and the pair is `L * L * channels * 4` bytes against
     // `maxStorageBufferBindingSize` - 2 GiB on this A100 and on most cards,

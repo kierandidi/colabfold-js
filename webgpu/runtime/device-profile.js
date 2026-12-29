@@ -579,6 +579,10 @@ export const DEFAULT_TUNING = Object.freeze({
   // one step on. Separate from the contraction so either can be measured, or
   // bisected, without the other.
   opmMatrixOutput: null,
+  // RFD4P half-weight GEMM: null/true uses the un-staged direct kernel (faster
+  // on Apple silicon); false uses the workgroup-staged kernel (1.46-1.71x
+  // faster on NVIDIA Hopper H100).
+  rfd4pDirectGemm: null,
 });
 
 /**
@@ -1451,6 +1455,34 @@ PRIORS.set("lovelace", PRIORS.get("ampere"));
 // single cold run is what most visitors make, so it takes the L4's prior.
 PRIORS.set("blackwell", PRIORS.get("lovelace"));
 
+// NVIDIA H100 80GB HBM3, Dawn/Vulkan (webgpu@0.4.0, driver 535.216.03),
+// measured 2026-12-25 across stock (f32) and dev (shader-f16) paths:
+//
+//   AF3 n=128/256/384 (bit-identical 0.00e+0 vs default):
+//     stock  1.70 -> 1.61 / 6.10 -> 5.70 / 14.13 -> 13.36 ms (-5.3% to -6.6%)
+//     dev    1.49 -> 1.41 / 4.89 -> 4.65 / 11.13 -> 10.60 ms (-4.8% to -5.4%)
+//   AF2 n=128 / n=256 (s=32):
+//     stock  2.88 -> 2.41 / 9.87 -> 7.84 ms (1.20x / 1.26x)
+//     dev    2.03 -> 1.86 / 6.95 -> 5.98 ms (1.09x / 1.16x)
+//   RFD4P half GEMM (staged vs direct):
+//     tok_qkv 0.123 -> 0.072 ms (1.71x), tok_ffn 0.122 -> 0.072 ms (1.69x),
+//     pair_proj 0.118 -> 0.081 ms (1.46x); relRms 5.3e-7 stock / 1.8e-4 dev.
+//
+// Inherits ampere's warm settings except `transitionThreadTarget` (which
+// regressed AF3 single-transition by +0.67 ms on H100), plus H100's wider
+// triangle/half tiles and staged RFD4P GEMM.
+PRIORS.set("hopper", {
+  ...PRIORS.get("ampere"),
+  transitionThreadTarget: null,
+  trianglePairProjectTile: { rows: 64, columns: 32, outColumns: 64, workgroup: 16 },
+  triangleProjectOutColumns: 64,
+  linearHalfTile: "16x16x4x8",
+  attentionOutputHalfTile: "16x16x4x8",
+  attentionProjectHalfTile: "16x16x4x2",
+  fusedPairBias: true,
+  rfd4pDirectGemm: false,
+});
+
 // 🔴 AND THE T4 TAKES AMPERE'S KNOBS UNDER ITS OWN, BECAUSE A WHOLE FOLD SAYS
 // SO WHERE A KERNEL BENCH SAID OTHERWISE. The turing entry above was written
 // against a standalone triangle bench on which ampere's entry regressed 40%,
@@ -1538,10 +1570,15 @@ export function identityOfUnnamedAdapter(features, platform) {
  */
 export function recordAdapter(device, adapter) {
   const info = adapter?.info ?? {};
-  const named = {
-    vendor: String(info.vendor ?? "").toLowerCase(),
-    architecture: String(info.architecture ?? "").toLowerCase(),
-  };
+  const vendor = String(info.vendor ?? "").toLowerCase();
+  let architecture = String(info.architecture ?? "").toLowerCase();
+  // Dawn on Vulkan with older NVIDIA drivers leaves `architecture` blank on
+  // Hopper while still populating `device` (e.g. "nvidia-h100-80gb-hbm3").
+  if (vendor === "nvidia" && architecture === ""
+    && /(?:^|[^a-z0-9])(?:h100|h200|h800|h20|gh200)(?:[^a-z0-9]|$)/i.test(`${info.device ?? ""} ${info.description ?? ""}`)) {
+    architecture = "hopper";
+  }
+  const named = { vendor, architecture };
   const identity = named.vendor === "" && named.architecture === ""
     ? (identityOfUnnamedAdapter(adapter?.features, globalThis.navigator?.platform) ?? named) : named;
   RECORDED.set(device, {
