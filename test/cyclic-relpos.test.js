@@ -87,3 +87,33 @@ test("the source helpers refuse a kernel that no longer computes what they wrap"
   assert.throws(() => wgslWithCyclic("fn a() {}", { anchor: "fn a() {}", finds: ["x - y"], period: "1" }), /no longer computes/);
   assert.throws(() => glslWithCyclic("int a;", { anchor: "int b;", finds: ["int a"], period: "1" }), /no longer has/);
 });
+
+// The saved job carries the cyclic chains back: a page's archive and the job it hands the native worker are written
+// by jobRequestJson / jobInputJson, and the server dialect has no cyclic field - so such a job is written open, each
+// cyclic entry `cyclic: true`, and reads back to the same rows (the same chains cyclic, the same chains linear).
+import { jobFromJson, jobInputJson, jobRequestJson } from "../fold/input/job-json.js";
+import { expandEntities } from "../fold/input/entities.js";
+
+test("a cyclic job round-trips through the archive and the worker's job", () => {
+  const job = JSON.stringify({ name: "kalata", modelSeeds: [1], dialect: "alphafold3", version: 1,
+    sequences: [{ protein: { id: "A", sequence: "GLPVCGETCVGGTCNTPGCTCSWPVCTRN", cyclic: true } },
+                { protein: { id: "B", sequence: "GWSTELEKHREELKEFLKKEGITLGFTNAEKQEQAQKLGLGKKVSPELLIKAFAILKK" } },
+                { rna: { id: "C", sequence: "GGACUUCGG" } }],
+    cyclicChains: ["C"] });
+  const read = jobFromJson(job);
+  assert.deepEqual(expandEntities(read.entities).polymerCyclic, [true, false, true]);
+  for (const written of [jobInputJson({ name: "k", seed: 1, entities: read.entities }),
+                         jobRequestJson({ name: "k", seed: 1, entities: read.entities })]) {
+    const parsed = JSON.parse(written);
+    const top = Array.isArray(parsed) ? parsed[0] : parsed;
+    assert.notEqual(top.dialect, "alphafoldserver", "the server dialect would drop the cyclic flag");
+    assert.deepEqual(expandEntities(jobFromJson(written).entities).polymerCyclic, [true, false, true]);
+  }
+  // ...and a job with nothing cyclic is written exactly as before: the server dialect, no `cyclic` key
+  const linear = jobFromJson(JSON.stringify({ name: "l", modelSeeds: [1], dialect: "alphafold3", version: 1,
+    sequences: [{ protein: { id: "A", sequence: "GLPVCGETCVGG" } }] }));
+  const server = jobRequestJson({ name: "l", seed: 1, entities: linear.entities });
+  assert.equal(JSON.parse(server)[0].dialect, "alphafoldserver");
+  assert.equal(server.includes("cyclic"), false);
+  assert.equal(expandEntities(linear.entities).polymerCyclic, undefined);
+});

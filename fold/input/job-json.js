@@ -74,6 +74,11 @@ export function jobRequestJson({ name, seed, entities }) {
   // archive describing a different fold.
   // ...and so does a ligand of several components, which the server's single
   // `ligand` code cannot hold.
+  // ...and a head-to-tail cyclic chain, which the server's dialect has no field for either: written there it would
+  // come back LINEAR, the same sequence folded as a different molecule.
+  if ((entities ?? []).some((entity) => entity.cyclic === true && (entity.value ?? "").trim() !== "")) {
+    return openDialectJson({ name, seed, entities });
+  }
   if ((entities ?? []).some((entity) => (entity.type === "smiles" || entity.type === "bond"
     || entity.type === "crosslink" || CONSTRAINT_TYPES.includes(entity.type)
     || (entity.type === "ligand" && (entity.value ?? "").includes(",")))
@@ -187,7 +192,9 @@ function openDialectJson({ name, seed, entities }) {
           ptmPosition: modification.position,
         }));
       sequences.push({ protein: { id, sequence: cleanSequence(value),
-        ...(modifications.length === 0 ? {} : { modifications }) } });
+        ...(modifications.length === 0 ? {} : { modifications }),
+        // (a cyclic chain, as the job file says it: the entry's own `cyclic`, every copy alike)
+        ...(entity.cyclic === true ? { cyclic: true } : {}) } });
     } else if (entity.type === "dna" || entity.type === "rna") {
       const modifications = (entity.modifications ?? [])
         .filter((modification) => (modification.code ?? "").trim() !== "")
@@ -196,7 +203,8 @@ function openDialectJson({ name, seed, entities }) {
           basePosition: modification.position,
         }));
       sequences.push({ [entity.type]: { id, sequence: cleanSequence(value),
-        ...(modifications.length === 0 ? {} : { modifications }) } });
+        ...(modifications.length === 0 ? {} : { modifications }),
+        ...(entity.cyclic === true ? { cyclic: true } : {}) } });
     } else if (entity.type === "smiles") {
       // 🔴 NOT UPPER-CASED. Case is meaning in a SMILES and this is the whole
       // reason this branch exists.
